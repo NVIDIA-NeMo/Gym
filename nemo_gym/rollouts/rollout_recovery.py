@@ -55,6 +55,7 @@ from nemo_gym.core.failure_kinds import (
     MODEL_SERVER_ERROR,
     MODEL_TRANSPORT_ERROR,
     PROVIDER_FAILURE_KINDS,
+    PROVIDER_STATUS_UNAVAILABLE,
     SESSION_EXPIRED,
     SESSION_LOST,
     TRANSPORT_PEER_DROP,
@@ -78,6 +79,31 @@ from nemo_gym.utils.path_utils import (
 )
 
 
+def _lost_sandbox_ungraded(row: Mapping[str, Any]) -> bool:
+    """Whether the sandbox stopped answering during the agent's run and nothing graded what the agent left.
+
+    The response saved with that failure is then only the transcript up to the loss: the files it produced were in the
+    sandbox. A graded attempt, a failed verification and any other selected failure are not this case.
+    """
+    events, event_id = row.get("_ng_failure_events"), row.get("_ng_failure_id")
+    if (
+        row.get("evaluation_completed") is not False
+        or failure_stage(row) != "agent"
+        or not isinstance(events, Mapping)
+    ):
+        return False
+    seen = set()
+    while isinstance(event_id, str) and event_id not in seen:
+        seen.add(event_id)
+        event = events.get(event_id)
+        if not isinstance(event, Mapping):
+            return False
+        if event.get("boundary") == "sandbox" and event.get("failure_kind") == PROVIDER_STATUS_UNAVAILABLE:
+            return True
+        event_id = event.get("cause_id")
+    return False
+
+
 def has_saved_generation(row: Mapping[str, Any]) -> bool:
     """Recognize retained response data, including a completed response with empty output.
 
@@ -85,6 +111,7 @@ def has_saved_generation(row: Mapping[str, Any]) -> bool:
     one output item or a status: a producer finished it, even with no assistant text. A response object with no
     output and no status is a placeholder, for example from an agent that never ran. So is a response an agent
     marked with ``NG_NO_GENERATION_METADATA``: its empty assistant message was built without any generation.
+    So is the failed attempt's response when its sandbox was lost and nothing graded it (``_lost_sandbox_ungraded``).
     """
     record = row.get("_ng_failure_record")
     failure = record.get("failure") if isinstance(record, Mapping) else None
@@ -98,6 +125,8 @@ def has_saved_generation(row: Mapping[str, Any]) -> bool:
         if stage == "agent" and answer.get("status") == "failed":
             continue
         if is_no_generation_placeholder(answer):
+            continue
+        if key == "_ng_failure_response" and _lost_sandbox_ungraded(row):
             continue
         output = answer.get("output")
         if not isinstance(output, list):

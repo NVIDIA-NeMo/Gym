@@ -230,6 +230,45 @@ async def test_confirmed_preanswer_provider_failure_keeps_its_budget(tmp_path, m
     assert "diagnostic only" not in json.dumps(projected.model_dump())
 
 
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ({}, "resubmit"),
+        ({"evaluation_completed": True}, "stop"),
+        ({"evaluation_completed": None}, "stop"),
+        ({"stage": "verification"}, "stop"),
+        ({"cause": "provider_command_outcome_unknown"}, "stop"),
+        ({"_ng_failure_partial_response": response()}, "stop"),
+    ],
+    ids=["lost_ungraded", "graded", "grade_unknown", "verification", "other_sandbox_failure", "partial_response"],
+)
+async def test_transcript_of_a_lost_sandbox_is_not_an_answer_unless_graded(tmp_path, monkeypatch, change, expected):
+    """The sandbox was lost during the agent's run: the rollout runs again only when nothing graded it."""
+    message = {"id": "m", "type": "message", "role": "assistant", "status": "completed", "content": []}
+    change = dict(change)
+    events = {
+        "run": {"boundary": "harness", "failure_kind": "agent_route_failed", "operation": "harness.run"},
+        "status": {
+            "boundary": "sandbox",
+            "failure_kind": change.pop("cause", "provider_status_unavailable"),
+            "operation": "command status",
+        },
+    }
+    events = {key: value | {"event_id": key, "failure_reason": "controlled"} for key, value in events.items()}
+    events["run"] |= {"cause_id": "status", "stage": change.pop("stage", "agent")}
+    result = {
+        "_ng_failure_class": "agent_route_failed",
+        "failure_kind": "agent_route_failed",
+        "_ng_failure_id": "run",
+        "_ng_failure_events": events,
+        "_ng_failure_response": response([message]) | {"status": None},
+        "evaluation_completed": False,
+    } | change
+    decision, store, _ = await persist_producer_result(tmp_path, monkeypatch, result)
+    assert decision.action.value == expected
+    assert len(store.pending()) == (expected == "resubmit")
+
+
 async def test_current_unrouted_diagnostic_blocks_projected_older_retryable_outcome(tmp_path, monkeypatch):
     from nemo_gym.rollouts.omitted_rollouts import omitted_rollout_record
     from tests.unit_tests.rollouts.test_rollout_recovery import known_pre_answer_provider_failure
