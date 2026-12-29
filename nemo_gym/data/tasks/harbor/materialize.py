@@ -242,9 +242,13 @@ def taskset_mapping(tasks: list[HarborTask], folder: Path) -> dict[str, Any]:
     return mapping
 
 
-def images_digest(image_pins: Mapping[str, Mapping[str, str]]) -> str:
-    """The digest of the image each task starts in each role, which no task digest covers."""
-    return hashlib.sha256(json.dumps(image_pins, sort_keys=True).encode()).hexdigest()
+def images_digest(
+    image_pins: Mapping[str, Mapping[str, str]], image_identities: Mapping[str, Any] | None = None
+) -> str:
+    """The digest of the image each task starts in each role and of what the image records say it starts with
+    (``image_identities``), neither of which any task digest covers."""
+    identity = {"pins": image_pins, "identities": image_identities or {}}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
 def dataset_entry(taskset: str, rows_path: Path, dataset: GymDatasetConfig | None = None) -> dict[str, Any]:
@@ -293,6 +297,7 @@ def run_config(
     dataset_toml_digest: str | None = None,
     dataset: GymDatasetConfig | None = None,
     image_pins: Mapping[str, Mapping[str, str]] | None = None,
+    image_identities: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The run-config blocks that bind one taskset to the ``harbor`` environment server.
 
@@ -303,14 +308,15 @@ def run_config(
     looks for datasets. Rows route to the environment server by taskset. The taskset mapping records the
     dataset digest and the ``dataset.toml`` digest, so the run config says which dataset ran and
     whether the Gym layer or upstream moved between two runs. ``images_digest`` pins the image each task starts in
-    each role (``image_pins``, as prepare records them), so a resume can tell that a moved folder serves the same
-    sandboxes.
+    each role (``image_pins``, as prepare records them) and what the image records say each task starts with
+    (``image_identities``: the recorded identity of each image and the settings resolved from the records), so a
+    resume can tell that a moved folder serves the same sandboxes. Without ``image_pins`` it records none.
     """
     agent_name = agent_instance(taskset)
     environment_name = environment_server_instance(taskset)
     mapping = taskset_mapping(tasks, folder)
     if image_pins is not None:
-        mapping["images_digest"] = images_digest(image_pins)
+        mapping["images_digest"] = images_digest(image_pins, image_identities)
     if dataset_digest is not None:
         mapping["dataset_digest"] = dataset_digest
     if dataset_toml_digest is not None:

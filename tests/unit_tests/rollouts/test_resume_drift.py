@@ -13,8 +13,13 @@ import warnings
 from pathlib import Path
 
 import pytest
+import yaml
 
 from nemo_gym.config.config_types import ConfigError
+from nemo_gym.data.tasks.harbor.build_options import BuildOptions
+from nemo_gym.data.tasks.harbor.dockerfile import RECORD_VERSION
+from nemo_gym.data.tasks.harbor.prepare import AgentSelection, prepare_target, write_run_configs
+from nemo_gym.data.tasks.harbor.records import IMAGE_CONFIGS_FILE
 from nemo_gym.rollouts.rollout_recovery import (
     RunManifest,
     _configuration_identity,
@@ -471,3 +476,61 @@ def test_a_run_saved_before_tasksets_pinned_images_refuses_a_moved_folder(tmp_pa
 
     with pytest.raises(ConfigError, match="saved only a digest of its configuration"):
         validate_resume(path, current, materialized)
+
+
+PINNED_TASK_IMAGE = "registry.example/demo/task@sha256:" + "a" * 64
+
+
+def base_record(**config: object) -> dict:
+    """The ``compose-images.json`` entry of ``python:3.12``, with the configuration Docker starts it with."""
+    return {
+        "os": "linux",
+        "architecture": "amd64",
+        "image": "docker.io/library/python@sha256:" + "b" * 64,
+        "config": config,
+        "config_digest": "sha256:" + "c" * 64,
+        "record_version": RECORD_VERSION,
+    }
+
+
+def prepared_harbor_config(root: Path, base: dict, output_root: Path) -> dict:
+    """The run config prepare writes into ``output_root`` for a dataset at ``root``: one task that declares a digest-pinned image beside a
+    pull-mode Dockerfile (``FROM python:3.12`` then ``WORKDIR project``), with ``base`` recorded for ``python:3.12``."""
+    folder = root / "demo"
+    task = folder / "task-a"
+    (task / "environment").mkdir(parents=True)
+    (task / "tests").mkdir()
+    (task / "task.toml").write_text(f'schema_version = "1.4"\n\n[environment]\ndocker_image = "{PINNED_TASK_IMAGE}"\n')
+    (task / "instruction.md").write_text("Do the thing.\n")
+    (task / "tests" / "test.sh").write_text("#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n")
+    (task / "environment" / "Dockerfile").write_text("FROM python:3.12\nWORKDIR project\n")
+    (folder / IMAGE_CONFIGS_FILE).write_text(json.dumps({"python:3.12": base}))
+    prepared = prepare_target(str(folder), output_root=output_root, build=BuildOptions(enabled=False))
+    agent = AgentSelection(output_root / "agent.yaml", "hermes_agent", "hermes_agent")
+    config_path, _ = write_run_configs(prepared, agent, sandbox=None, benchmark_run=False)
+    written = yaml.safe_load(config_path.read_text())
+    return {**BASE, **{server: written[server] for server in ("harbor_demo_environment", "harbor_demo_agent")}}
+
+
+def test_a_moved_folder_resumes_the_same_environment_and_refuses_a_changed_launch_directory(tmp_path: Path) -> None:
+    # Each job reads the dataset from a new checkout and writes into the same output folder.
+    out = tmp_path / "out"
+    saved = prepared_harbor_config(tmp_path / "a", base_record(WorkingDir="/a"), out)
+    same = prepared_harbor_config(tmp_path / "b", base_record(WorkingDir="/a"), out)
+    moved = prepared_harbor_config(tmp_path / "c", base_record(WorkingDir="/b"), out)
+    tasksets = [
+        config["harbor_demo_environment"]["environment_servers"]["harbor"]["tasksets"]["demo"]
+        for config in (saved, same, moved)
+    ]
+    # The task and the image it pulls are the same in all three folders; only the folder and the record differ.
+    assert tasksets[0]["tasks"] == tasksets[1]["tasks"] == tasksets[2]["tasks"]
+    assert len({taskset["folder"] for taskset in tasksets}) == 3
+    path, materialized = saved_run(tmp_path, saved)
+
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        assert validate_resume(path, current_manifest(tmp_path, same), materialized) is not None
+
+    # `WORKDIR project` now resolves to /b/project rather than /a/project.
+    with pytest.raises(ConfigError, match=r"semantic settings differ: .*tasksets\.demo\.folder"):
+        validate_resume(path, current_manifest(tmp_path, moved), materialized)

@@ -25,8 +25,8 @@ import fnmatch
 import json
 import logging
 import shlex
-from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from collections.abc import Collection, Mapping
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -91,7 +91,7 @@ from nemo_gym.data.tasks.harbor.materialize import (
 from nemo_gym.data.tasks.harbor.package_store import PACKAGE_STORE_SOURCE
 from nemo_gym.data.tasks.harbor.parameterized import is_template_folder, render_template_folder
 from nemo_gym.data.tasks.harbor.prepare_builds import _build_dockerfiles
-from nemo_gym.data.tasks.harbor.records import read_image_configs
+from nemo_gym.data.tasks.harbor.records import read_built_images, read_image_configs, recorded_service_images
 from nemo_gym.data.tasks.harbor.registry import (
     RegistryClient,
     platform_pair,
@@ -169,6 +169,9 @@ class PreparedTaskset:
     images: tuple[str, ...] = ()
     # The image each task starts in each role (``run_image_pins``), which a resume compares.
     image_pins: dict[str, dict[str, str]] = field(default_factory=dict)
+    # What each task starts with beyond those references, as the records next to the tasks say
+    # (``run_image_identities``), which a resume compares too; ``None`` when an image's identity is not recorded.
+    image_identities: dict[str, dict[str, Any]] | None = field(default_factory=dict)
     # The dataset's identity (``manifest.toml``'s ``[dataset].digest``) and the digest of its
     # ``dataset.toml``, recorded in every row and in the run config.
     dataset_digest: str | None = None
@@ -456,7 +459,13 @@ def prepare_target(
     print(f"Dataset digest {identity.digest} ({identity.source})")
     # Every distinct image a run starts, for pre-pulling onto the sandbox hosts before it: the task images, the
     # Compose sidecars' (as recorded, the pinned reference the sandbox gets) and the separate verifiers'.
-    pins = run_image_pins(tasks, read_image_configs(dataset_root), overlay=compose_overlay)
+    image_configs = read_image_configs(dataset_root)
+    pins = run_image_pins(tasks, image_configs, overlay=compose_overlay)
+    built = {
+        image
+        for entry in read_built_images(dataset_root).values()
+        for image in recorded_service_images(entry).values()
+    }
     distinct = tuple(sorted({image for roles in pins.values() for image in roles.values()}))
     (output_dir / IMAGES_FILE).write_text(json.dumps(list(distinct), indent=2) + "\n")
     if distinct:
@@ -472,6 +481,7 @@ def prepare_target(
         skipped={task_id: str(error) for task_id, error in errors.items()},
         images=distinct,
         image_pins=pins,
+        image_identities=run_image_identities(tasks, image_configs, pins, built_images=built),
         dataset_digest=identity.digest,
         dataset_toml_digest=identity.dataset_toml_digest,
         dataset=dataset or GymDatasetConfig(),
@@ -826,6 +836,63 @@ def run_image_pins(
                 )
         pins[task.task_id] = roles
     return pins
+
+
+# The task fields the loader resolves from the records next to the tasks, beside task.toml's own settings: the
+# Dockerfile's WORKDIR, ENV and USER against its base image's recorded configuration, and what Docker starts the
+# image with (entrypoint, healthcheck, shell, each separate verifier's image configuration).
+LAUNCH_FIELDS = (
+    "workdir",
+    "env",
+    "user",
+    "sandbox_user",
+    "overlay",
+    "overlay_workdirs",
+    "entrypoint",
+    "entrypoint_user",
+    "entrypoint_workdir",
+    "image_shell",
+    "image_healthcheck",
+    "verifier_image_config",
+)
+
+
+def run_image_identities(
+    tasks: list[HarborTask],
+    image_configs: Mapping[str, Any],
+    image_pins: Mapping[str, Mapping[str, str]],
+    *,
+    built_images: Collection[str],
+) -> dict[str, dict[str, Any]] | None:
+    """What each task starts with beyond the references of ``image_pins`` (:func:`run_image_pins`), which no task
+    digest covers because it comes from the records next to the tasks (``compose-images.json``,
+    ``built-images.json``), and a new checkout resolves them again: by task id, the settings the task resolved from
+    them (``launch``, :data:`LAUNCH_FIELDS`, each step's separate verifier image configuration included) and, by
+    role, each pinned image's recorded identity (``records``: its ``config_digest`` and configuration).
+
+    ``None`` when the identity of an image prepare built (``built_images``) is not established: a tag without a
+    registry digest whose record names no ``config_digest``. A resume then refuses a moved folder.
+    """
+    by_pin = {
+        str(record["image"]): record
+        for record in image_configs.values()
+        if isinstance(record, dict) and record.get("image")
+    }
+    identities: dict[str, dict[str, Any]] = {}
+    for task in tasks:
+        launch: dict[str, Any] = {name: getattr(task, name) for name in LAUNCH_FIELDS}
+        launch["steps"] = {turn.name: turn.verifier_image_config for turn in task.turns if turn.verifier_image_config}
+        records: dict[str, dict[str, Any]] = {}
+        for role, image in (image_pins.get(task.task_id) or {}).items():
+            record = image_configs.get(image) or by_pin.get(image)
+            config_digest = record.get("config_digest") if isinstance(record, dict) else None
+            if image in built_images and "@" not in image and not config_digest:
+                return None
+            if isinstance(record, dict):
+                records[role] = {"config_digest": config_digest, "config": record.get("config")}
+        # Plain JSON (the dataclass fields as mappings), as the run config's digest hashes it.
+        identities[task.task_id] = json.loads(json.dumps({"launch": launch, "records": records}, default=asdict))
+    return identities
 
 
 def _listed(reasons: Mapping[str, object]) -> str:
@@ -1303,7 +1370,9 @@ def write_run_configs(
         dataset_digest=prepared.dataset_digest,
         dataset_toml_digest=prepared.dataset_toml_digest,
         dataset=dataset,
-        image_pins=prepared.image_pins,
+        # Without the identity of every image the run config records no images digest, so a moved folder refuses.
+        image_pins=prepared.image_pins if prepared.image_identities is not None else None,
+        image_identities=prepared.image_identities,
     )
     # Defaults belong below explicit config files and command-line overrides.
     config["output_jsonl_fpath"] = str(prepared.output_dir / "rollouts.jsonl")
