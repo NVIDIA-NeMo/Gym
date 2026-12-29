@@ -15,6 +15,7 @@ import os
 import random
 import re
 import shlex
+import ssl
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -887,7 +888,8 @@ class OpenSandboxConnectionConfig:
     bodies; lifecycle evidence remains available independently of that response.
     ``tls_verify`` applies to every connection the provider opens (SDK transport
     and PTY sockets) and is off by
-    default; set it for endpoints whose certificate the client can verify.
+    default. A ``ca_bundle_path`` enables verification with that PEM bundle
+    for this provider only, even when ``tls_verify`` is left at its default.
     ``domain`` may carry its scheme (``https://sandbox.example``). The scheme is
     moved into ``protocol`` and takes precedence over a configured ``protocol``,
     so every URL the provider builds itself (the PTY WebSocket target) agrees
@@ -913,6 +915,7 @@ class OpenSandboxConnectionConfig:
     connect_retries: int = 2
     transport_backend: str = "aiohttp"
     tls_verify: bool = False
+    ca_bundle_path: str | None = None
 
     def __post_init__(self) -> None:
         if self.domain is None:
@@ -1372,6 +1375,10 @@ class OpenSandboxProvider:
         setup: OpenSandboxSetupConfig | Mapping[str, Any] | None = None,
     ) -> None:
         self._connection = _coerce_config(connection, OpenSandboxConnectionConfig)
+        bundle = self._connection.ca_bundle_path
+        self._tls: ssl.SSLContext | bool = (
+            ssl.create_default_context(cafile=bundle) if bundle is not None else self._connection.tls_verify
+        )
         self._create = _coerce_config(create, OpenSandboxCreateConfig)
         self._probe = _coerce_config(probe, OpenSandboxProbeConfig)
         self._operations = _coerce_config(operations, OpenSandboxOperationConfig)
@@ -1674,7 +1681,7 @@ class OpenSandboxProvider:
             self._connection.transport_backend == "aiohttp"
             or self._connection.keepalive_expiry_s is not None
             or self._connection.disable_connection_pooling
-            or not self._connection.tls_verify
+            or self._tls is not True
         ):
             kwargs["transport"] = self._get_transport()
         return ConnectionConfig(**kwargs)
@@ -1692,7 +1699,7 @@ class OpenSandboxProvider:
         if self._connection.transport_backend == "aiohttp":
             from nemo_gym.sandbox.providers._http_transport import GymAiohttpTransport
 
-            return GymAiohttpTransport(verify=self._connection.tls_verify, raise_on_rate_limit=True)
+            return GymAiohttpTransport(verify=self._tls, raise_on_rate_limit=True)
 
         import httpx
 
@@ -1704,8 +1711,7 @@ class OpenSandboxProvider:
             max_keepalive_connections=max_keepalive,
             keepalive_expiry=self._connection.keepalive_expiry_s,
         )
-        verify = self._connection.tls_verify
-        return httpx.AsyncHTTPTransport(verify=verify, limits=limits, retries=self._connection.connect_retries)
+        return httpx.AsyncHTTPTransport(verify=self._tls, limits=limits, retries=self._connection.connect_retries)
 
     async def _retire_closed_pty_sessions(self) -> None:
         """Release sessions that ended on their own; their aiohttp client is
@@ -2127,7 +2133,7 @@ class OpenSandboxProvider:
         api_key = connection.get_api_key()
         headers = {"OPEN-SANDBOX-API-KEY": api_key} if api_key else {}
         # Same certificate policy as the SDK transport and the PTY sockets (connection.tls_verify).
-        tls: dict[str, Any] = {} if self._connection.tls_verify else {"ssl": False}
+        tls: dict[str, Any] = {} if self._tls is True else {"ssl": self._tls}
         extra: dict[str, Any] = {"params": dict(params)} if params else {}
         response = await request(
             method,
@@ -3574,7 +3580,7 @@ class OpenSandboxProvider:
             "GET",
             f"{connection.get_base_url()}/sandboxes/{quote(handle.sandbox_id, safe='')}/diagnostics/inspect",
             headers=headers,
-            ssl=self._connection.tls_verify,
+            ssl=self._tls,
             timeout=aiohttp.ClientTimeout(total=2),
             _max_num_tries=1,
         )
@@ -3869,7 +3875,7 @@ class OpenSandboxProvider:
                     _max_num_tries=1,
                     _server_name="opensandbox_control_plane",
                     headers=headers,
-                    ssl=self._connection.tls_verify,
+                    ssl=self._tls,
                     timeout=aiohttp.ClientTimeout(total=remaining),
                 )
                 async with response:
@@ -4477,8 +4483,8 @@ class OpenSandboxProvider:
         """Return the aiohttp client for one PTY session (same ``tls_verify`` as the SDK transport)."""
         import aiohttp
 
-        if not self._connection.tls_verify:
-            return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False))
+        if self._tls is not True:
+            return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=self._tls))
         return aiohttp.ClientSession()
 
     async def _pty_session_missing(

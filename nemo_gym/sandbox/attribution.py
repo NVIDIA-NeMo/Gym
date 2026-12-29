@@ -15,7 +15,7 @@ guessed.
 ``run`` identifies one launch of the creating process so a run's sandboxes can
 be listed or garbage-collected exactly, even when the same user runs the same
 workload twice. It resolves from explicit configuration, then ``NEMO_GYM_RUN_ID``,
-then a per-process generated id.
+then ``SLURM_JOB_ID``, then a per-process generated id.
 """
 
 import getpass
@@ -42,7 +42,7 @@ USER_ENV_VARS = ("NEMO_GYM_USER", "SLURM_JOB_USER")
 # here to keep this module dependency-free) and names the server instance,
 # which is the best automatic description of the workload.
 WORKLOAD_ENV_VARS = ("NEMO_GYM_WORKLOAD", "SLURM_JOB_NAME", "NEMO_GYM_CONFIG_PATH")
-RUN_ENV_VARS = ("NEMO_GYM_RUN_ID",)
+RUN_ENV_VARS = ("NEMO_GYM_RUN_ID", "SLURM_JOB_ID")
 
 # Container images default to running as root, so a "root" login attributes the
 # image, not a person. Treat it as unresolved instead of emitting a false identity.
@@ -120,7 +120,7 @@ def resolve_attribution(
 
 def resolve_run_id(run: str | None = None, environ: Mapping[str, str] | None = None) -> str:
     """Resolve the ``run`` attribution id: explicit value, then ``NEMO_GYM_RUN_ID``,
-    then an id generated once per process.
+    then ``SLURM_JOB_ID``, then an id generated once per process.
 
     Unlike :func:`resolve_attribution` fields, ``run`` is always resolvable. It scopes
     sandboxes to one launch of the creating process, so an interrupted run's sandboxes

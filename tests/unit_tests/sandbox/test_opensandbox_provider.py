@@ -5115,6 +5115,21 @@ async def test_pty_http_client_follows_tls_verify(fake_opensandbox_sdk: None) ->
         await verified.close()
 
 
+@pytest.mark.asyncio
+async def test_ca_bundle_enables_verified_http_and_pty_only_for_its_provider(fake_opensandbox_sdk: None) -> None:
+    import ssl
+
+    import certifi
+
+    provider = opensandbox_provider.OpenSandboxProvider(connection={"ca_bundle_path": certifi.where()})
+    context = provider._build_transport().verify
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    async with provider._pty_http_client() as client:
+        assert client.connector._ssl is context
+    assert opensandbox_provider.OpenSandboxProvider()._build_transport().verify is False
+
+
 def test_split_domain_scheme() -> None:
     split = opensandbox_provider.split_domain_scheme
     assert split("sandbox.example") == ("sandbox.example", None)
