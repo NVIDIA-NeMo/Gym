@@ -2627,8 +2627,8 @@ async def test_caller_assigned_seed_is_serialized_and_binds_all_inputs(setup):
         agent.seed_agent_session(first_request, body), agent.seed_agent_session(retry_request, body)
     )
     assert first.agent_session_id == retry.agent_session_id == body.agent_session_id
-    # One seed ran: the bootstrap, the rg probe and the runtime installer.
-    assert sandbox.exec.await_count == 3
+    # One seed ran: the bootstrap, the rg probe, the runtime installer and the limited rg.
+    assert sandbox.exec.await_count == 4
     changed = body.model_copy(deep=True)
     changed.sandbox_access.workdir = "/different"
     with pytest.raises(HTTPException, match="another seed request"):
@@ -3438,8 +3438,8 @@ def test_explicit_native_model_and_runtime_paths_are_passed_to_the_harness(setup
         assert config["model"] == config["small_model"] == "nemo_gym/gpt-5.5"
         assert set(config["provider"]["nemo_gym"]["models"]) == {"gpt-5.5"}
         assert config["provider"]["nemo_gym"]["models"]["gpt-5.5"]["reasoning"] is True
-        # The runner puts the preinstalled runtime first and keeps the image PATH after it.
-        assert params["setup"].endswith("PATH=/runtime/bin:$PATH\n")
+        # The runner puts the preinstalled runtime after the limited rg and keeps the image PATH after both.
+        assert params["setup"].endswith(f"PATH={sandbox.directory}/limited-ripgrep:/runtime/bin:$PATH\n")
 
 
 def test_a_seed_retries_setup_commands_a_new_sandbox_failed_to_run(setup):

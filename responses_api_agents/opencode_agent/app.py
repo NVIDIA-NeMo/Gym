@@ -469,6 +469,15 @@ _PROBE_RIPGREP = f"""if command -v rg >/dev/null 2>&1 && rg --version >/dev/null
 uname -m
 exit {_RIPGREP_MISSING}
 """
+# Installs "$1" as the rg that OpenCode finds first, in the directory "$2", with the limit of "$3" seconds. "$4" is the
+# rg staged for the session. Exits _RIPGREP_MISSING when there is no rg to run, which would keep OpenCode from
+# downloading one (sandbox_ripgrep_download).
+_LIMITED_RIPGREP_SOURCE = Path(__file__).with_name("limited_ripgrep.sh")
+# task_environment.mjs and the OpenCode 2 plugin take the directory of this name off the PATH of the model's shell.
+_LIMITED_RIPGREP_DIRECTORY = "limited-ripgrep"
+_INSTALL_LIMITED_RIPGREP = f"""command -v rg >/dev/null 2>&1 || [ -x "$4" ] || exit {_RIPGREP_MISSING}
+mkdir -p -- "$2" && cp -- "$1" "$2/rg" && chmod 755 -- "$2/rg" && printf '%s\\n' "$3" >"$2/seconds"
+"""
 # Prints each owner-staged plugin path ("$@") that is not a regular file and exits _INPUT_REJECTED if any.
 _CHECK_PLUGIN_FILES = f"""missing=
 for path in "$@"; do
@@ -974,6 +983,10 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # SHA-256, and uploads it into the session's private cache, so a sandbox without network still gets one. False
     # leaves a missing rg to the installer's package install (or to sandbox_ripgrep_download, which also turns this off).
     sandbox_ripgrep_upload: bool = True
+    # Sandbox sessions only. How long one search of OpenCode's grep or glob tool may run. OpenCode waits for rg without
+    # a limit, so one search of a huge or stuck mount otherwise uses up the rollout. A search stopped here is a tool
+    # error the model reads and goes on from. The rg the model runs in its shell is not limited. Null: no limit.
+    search_timeout_seconds: int | None = Field(default=120, gt=0)
     sandbox_plugin_dependencies_path: str | None = None
     sandbox_plugin_dependencies_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
     # Sandbox sessions only. Instead of that archive, an absolute sandbox folder holding the npm tarballs of the
@@ -2391,6 +2404,31 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         await sandbox.upload(local, upload)
         return _PinnedFile(digest=digest, sandbox_path=upload)
 
+    async def _limit_searches(self, sandbox: AsyncSandbox, directory: str) -> None:
+        """Put an rg that stops at ``search_timeout_seconds`` first on OpenCode's PATH (``_launch_path_prefix``)."""
+        uploaded = f"{directory}/{_LIMITED_RIPGREP_SOURCE.name}"
+        await sandbox.upload(_LIMITED_RIPGREP_SOURCE, uploaded)
+        arguments = (
+            uploaded,
+            f"{directory}/{_LIMITED_RIPGREP_DIRECTORY}",
+            str(self.config.search_timeout_seconds),
+            f"{directory}/cache/opencode/bin/rg",
+        )
+        prefix = ":".join(self.config.sandbox_path_prefix)
+        command = (
+            f"set -- {' '.join(map(quote, arguments))}\n"
+            + (f'PATH={quote(prefix)}:"$PATH"\n' if prefix else "")
+            + _INSTALL_LIMITED_RIPGREP
+        )
+        result = await sandbox.exec(command, cwd="/", timeout_s=60)
+        if result.return_code == _RIPGREP_MISSING and result.error_type is None:
+            LOG.warning(
+                "OpenCode downloads its own rg in this sandbox (sandbox_ripgrep_download), so search_timeout_seconds "
+                "does not apply to its grep and glob tools"
+            )
+            return
+        self._check_sandbox_setup(command, result)
+
     async def _stage_executable(self, sandbox: AsyncSandbox, pin: _PinnedFile, *, target: str, what: str) -> None:
         """Install a pinned executable at ``target`` once a private copy matches its SHA-256 and answers ``--version``."""
         command = (
@@ -2640,6 +2678,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 target=f"{directory}/cache/opencode/bin/rg",
                 what="ripgrep executable",
             )
+        if self.config.search_timeout_seconds is not None:
+            await self._limit_searches(sandbox, directory)
         # With any plugin configured, OpenCode installs @opencode-ai/plugin into XDG_CONFIG_HOME/opencode
         # unless node_modules exists and package-lock.json covers package.json.
         if isinstance(plugin_dependencies, _PluginPackages):
@@ -3603,6 +3643,15 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         launch = self._opencode2_launch if self._opencode2 else self._opencode1_launch
         return launch(state, body, prompt=prompt, system=system)[1]
 
+    def _launch_path_prefix(self, state: OpenCodeSandboxSession) -> list[str]:
+        """The directories first on OpenCode's PATH: the limited rg's, if searches have a limit, then the owner's."""
+        limited = (
+            []
+            if self.config.search_timeout_seconds is None
+            else [f"{state.persistent_directory}/{_LIMITED_RIPGREP_DIRECTORY}"]
+        )
+        return [*limited, *self.config.sandbox_path_prefix]
+
     def _opencode1_launch(
         self, state: OpenCodeSandboxSession, body: NeMoGymResponseCreateParamsNonStreaming, *, prompt: str, system: str
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, list[str]]]:
@@ -3724,7 +3773,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         payload = {
             "instructions": system if self.config.system_prompt_mode == "append" else "",
             "gzip_requests_enabled": self.config.gzip_requests_enabled,
-            "path_prefix": self.config.sandbox_path_prefix,
+            "path_prefix": self._launch_path_prefix(state),
             "cwd": state.session.workdir,
             "command": command,
             "prompt": argv_prompt(prompt) if self.config.argv_prompt_quoting else prompt,
@@ -3801,7 +3850,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         )
         payload = {
             "instructions": system if self.config.system_prompt_mode == "append" else "",
-            "path_prefix": self.config.sandbox_path_prefix,
+            "path_prefix": self._launch_path_prefix(state),
             "cwd": state.session.workdir,
             "command": opencode2_config.run_command(
                 f"{state.runtime}/opencode", session_id=state.harness_session_id, thinking=self.config.thinking
