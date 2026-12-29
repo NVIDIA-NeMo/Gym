@@ -5062,20 +5062,27 @@ class TestGeneralization:
         assert verifier_exec["env"] == {"JUDGE": "sk-judge", "MODE": "strict"}
         assert "sk-from-the-process" not in str(sandbox.execs)
 
-    async def test_failed_trajectory_export_masks_the_turn_before_test_sh(self, tmp_path, monkeypatch):
-        from nemo_gym.trajectory import AtifExportError
-
+    @pytest.mark.parametrize("url", ["https://[bad/crop.png", "https:///crop.png", "https://example.com:bad/crop.png"])
+    async def test_failed_trajectory_export_masks_the_turn_before_test_sh(self, tmp_path, monkeypatch, url):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        turn = agent_response().model_dump(mode="json")
+        turn["output"] = [
+            {"type": "function_call", "call_id": "call-1", "name": "crop", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "call-1",
+                "output": [{"type": "input_image", "image_url": url, "detail": "auto"}],
+            },
+            *turn["output"],
+        ]
+        server.server_client.turn_response = turn
 
-        def broken_export(request, agent_response):
-            raise AtifExportError("transcript[3]: unsupported transcript item")
-
-        monkeypatch.setattr(server, "_export_trajectory", broken_export)
         response = await run_episode(server, task)
 
         result = response.result
+        assert result is not None, response.failure
         assert result.mask_sample is True and result.failure_kind == "harbor:trajectory_export_failed"
-        assert "unsupported transcript item" in result.failure_reason
+        assert "output[0].image_url" in result.failure_reason
         assert result.verifier_mode is None and result.response.id == "response"
         assert not any("test.sh" in call["command"] for call in sandbox.execs)
         assert sandbox.stopped and not server._sandboxes

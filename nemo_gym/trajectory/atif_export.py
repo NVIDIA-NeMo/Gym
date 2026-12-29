@@ -468,8 +468,12 @@ def _image_part(raw: dict[str, Any], *, path: str) -> AtifContentPart:
     inline = _data_url_bytes(url, path=f"{path}.image_url")
     if inline is not None:
         return AtifContentPart(type="image", source=AtifImageSource(media_type=inline[0], path=url))
-    parsed = urlsplit(url)
-    if parsed.scheme.lower() not in ("http", "https"):
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port  # urllib validates the port only when it is read.
+    except ValueError as exc:
+        raise _path_error(f"{path}.image_url", "invalid image URL") from exc
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         raise _path_error(f"{path}.image_url", "expected a base64 data: URL or an http(s) URL")
     media_type = _IMAGE_URL_SUFFIXES.get(PurePosixPath(parsed.path).suffix.lower())
     if media_type is None:
