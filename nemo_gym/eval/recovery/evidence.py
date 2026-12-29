@@ -1392,6 +1392,9 @@ class ManagedRecoveryFact(BaseModel):
     max_attempts: int = Field(ge=1, strict=True)
     pending: bool
     reserved: bool
+    # The failed attempts at which its saved judge failure is not judged again: the saved cap plus the recorded judge
+    # extension (`--extend-judge-attempts`). None from a Store reader that predates that extension.
+    max_judge_attempts: int | None = Field(default=None, ge=1, strict=True)
     # Whether the Store would run it again under some attempt cap (its replay rule without the cap). None from a
     # Store reader that predates attempt extensions (`--extend-attempts`), which then cannot be applied to the run.
     replayable: bool | None = None
@@ -1486,6 +1489,9 @@ class CollectedEvidence(BaseModel):
     attempt_extension: int | None = None
     attempt_extension_state: str = "absent"
     attempt_extension_applied: int | None = None
+    # The judge attempts (`--extend-judge-attempts`) the run's Store reader applied; None from a reader that
+    # predates them.
+    judge_extension_applied: int | None = None
     # True when the run's Store reader applies the approvals of ``RERUN_MASKED_JOURNAL_NAME``; None from a reader
     # that predates them, which would not run an approved result again.
     rerun_masked_applied: bool | None = None
@@ -1657,6 +1663,7 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
                     # saved cap that its own readers (the judge re-judgment budget) apply.
                     max_attempts=coverage["max_rollout_attempts"]
                     - (0 if logical in replayable else store.attempt_extension),
+                    max_judge_attempts=store.judge_attempt_cap,
                     pending=logical in pending,
                     reserved=logical in store.manifest.next_attempt,
                     replayable=logical in replayable,
@@ -1698,6 +1705,7 @@ def select_managed_evidence(collected: CollectedEvidence, job_dir: Path) -> Coll
                 "checkpoint_enabled": checkpoint_enabled,
                 "unresolved_rejudgments": unresolved_rejudgments,
                 "attempt_extension_applied": store.attempt_extension,
+                "judge_extension_applied": store.judge_attempt_extension,
                 "rerun_masked_applied": True,
             }
         )

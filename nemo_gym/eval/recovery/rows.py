@@ -71,6 +71,7 @@ from nemo_gym.eval.recovery.budgets import (
 from nemo_gym.eval.recovery.decision import (
     COUNTS_AS_ZERO,
     EXTEND_ATTEMPTS_HINT,
+    EXTEND_JUDGE_ATTEMPTS_HINT,
     FAILURE_CLASS,
     FAILURE_EVENTS,
     FAILURE_ID,
@@ -578,6 +579,7 @@ def decide_recovery(
             )
         )
 
+    judge_attempts_spent: list[Identity] = []
     for item in evidence:
         fact = managed.get(item.identity)
         if fact is None:
@@ -587,12 +589,12 @@ def decide_recovery(
             item.max_attempts = fact.max_attempts
             continue
         item.attempts, item.max_attempts = fact.attempts, fact.max_attempts
-        if (
-            item.state == IdentityState.JUDGE_RECOVERABLE
-            and item.identity not in saved_results
-            and fact.attempts >= fact.max_attempts
-        ):
-            item.state = IdentityState.EXHAUSTED
+        if item.state == IdentityState.JUDGE_RECOVERABLE and item.identity not in saved_results:
+            # A re-judgment has a cap of its own: the saved one plus the recorded judge attempts.
+            item.max_attempts = fact.max_judge_attempts or fact.max_attempts
+            if fact.attempts >= item.max_attempts:
+                item.state = IdentityState.EXHAUSTED
+                judge_attempts_spent.append(item.identity)
         elif item.state == IdentityState.MISSING and (fact.reserved or not fact.pending):
             # A reservation without an outcome stays unknown while the allocation that held it may be alive or its
             # end is unknown. Once it has ended, no row of that attempt exists and the Store runs it again.
@@ -622,6 +624,7 @@ def decide_recovery(
             action=action,
             reason=reason,
             masked_without_artifact=sorted(masked_without_artifact),
+            judge_attempts_spent=sorted(judge_attempts_spent),
             rerun_masked=sorted(rerun_masked, key=lambda approval: approval.identity),
             expected=len(expected_set),
             counts=counts,
@@ -755,6 +758,7 @@ def decide_recovery(
                     )
                 )
                 + f"; {EXTEND_ATTEMPTS_HINT}"
+                + (f"; {EXTEND_JUDGE_ATTEMPTS_HINT}" if judge_attempts_spent else "")
                 # More attempts alone would stop again on the chain's budget, so name every blocker now.
                 + _chain_blockers_note(budget),
             )

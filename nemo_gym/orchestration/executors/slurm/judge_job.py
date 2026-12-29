@@ -21,12 +21,15 @@ import math
 import os
 import re
 import shlex
+from collections.abc import Sequence
 from pathlib import Path
 
 from nemo_gym.config.global_config import (
     MODEL_ENDPOINT_READINESS_TIMEOUT_KEY_NAME,
 )
 from nemo_gym.eval.recovery.decision import (
+    EXTEND_JUDGE_ATTEMPTS_FLAG,
+    EXTEND_JUDGE_REASON_FLAG,
     IdentityState,
     RecoveryAction,
     RecoveryDecision,
@@ -87,6 +90,7 @@ from nemo_gym.orchestration.jobs import (
     utc_timestamp,
 )
 from nemo_gym.utils.gym_commit import installed_gym_commit
+from nemo_gym.utils.path_utils import judge_extension_journal_path_for
 
 
 # Settings of the run's own collection that a judge-only job's `gym eval reverify` replaces with its own.
@@ -118,6 +122,48 @@ def _stopped(decision: RecoveryDecision, reason: str, refusal: str | None = None
     )
 
 
+# Records the judge attempts an operator adds, before the job is queued: the job reads them when it starts. The journal
+# must still hold the extension the plan read, so two recoveries never add up unseen.
+_APPEND_JUDGE_EXTENSION = """\
+import json, os, sys
+path, line, recorded = sys.argv[1], sys.argv[2], int(sys.argv[3])
+text = open(path).read() if os.path.exists(path) else ""
+if sum(json.loads(entry)["by"] for entry in text.splitlines()) != recorded:
+    raise ValueError("the recorded judge attempt extension changed")
+with open(path, "a") as journal:
+    journal.write(("" if not text or text.endswith("\\n") else "\\n") + line + "\\n")
+"""
+_JUDGE_EXTENSION_JOURNAL = "artifacts/" + judge_extension_journal_path_for(Path("rollouts.jsonl")).name
+# Run by the exit trap: an extension whose job the scheduler did not accept is taken back.
+_RESTORE_JUDGE_EXTENSION = (
+    'if [[ -n "${_gym_judge_extension:-}" ]]; then '
+    f'if [[ "$_gym_judge_extension" == new ]]; then rm -f {_JUDGE_EXTENSION_JOURNAL}; '
+    f'else truncate -s "$_gym_judge_extension" {_JUDGE_EXTENSION_JOURNAL}; fi; fi; '
+)
+
+
+def _judge_extension_commands(extend_judge_attempts: int, reason: str | None, *, recorded: int) -> list[str]:
+    """The locked steps that journal ``extend_judge_attempts`` more judge attempts with their reason, taken back unless
+    the judge-only job is queued. Empty when none are asked for."""
+    if not extend_judge_attempts:
+        return []
+    if not (reason or "").strip():
+        raise ValueError(f"{EXTEND_JUDGE_ATTEMPTS_FLAG} needs a nonempty {EXTEND_JUDGE_REASON_FLAG}")
+    entry = {
+        "at": utc_timestamp(utc_now()),
+        "user": getpass.getuser(),
+        "by": extend_judge_attempts,
+        "reason": (reason or "").strip(),
+    }
+    return [
+        f"if [[ -e {_JUDGE_EXTENSION_JOURNAL} ]]; then _gym_judge_extension=$(stat -c %s {_JUDGE_EXTENSION_JOURNAL}); "
+        "else _gym_judge_extension=new; fi",
+        f"python3 -c {shlex.quote(_APPEND_JUDGE_EXTENSION)} {_JUDGE_EXTENSION_JOURNAL} "
+        f"{shlex.quote(json.dumps(entry, sort_keys=True))} {recorded} "
+        "|| fail 'cannot journal the judge attempt extension'",
+    ]
+
+
 class JudgeJobs:
     """The judge-only jobs of ``SlurmExecutor``: grade a run's saved answers again, never its policy.
 
@@ -137,6 +183,8 @@ class JudgeJobs:
         repin_reason: str | None = None,
         acknowledge_failed_judge_jobs: bool = False,
         acknowledge_reason: str | None = None,
+        extend_judge_attempts: int = 0,
+        extend_judge_reason: str | None = None,
     ) -> RecoveryOutcome:
         """Queue a judge-only job that grades the run's selected saved answers again, never the policy.
 
@@ -148,17 +196,25 @@ class JudgeJobs:
         pool of its own, on that saved pool with those services started and the run's QOS, for the run's segment
         walltime bounded by the partition's MaxTime, at the run's pinned Gym commit or ``repin``.
         ``acknowledge_failed_judge_jobs`` (with ``acknowledge_reason``) lets one more judge-only job queue when the last
-        ones ended without settling a saved answer (see ``_queue_judge_job``). Either way the job settles through
+        ones ended without settling a saved answer (see ``_queue_judge_job``).
+        ``extend_judge_attempts`` (with ``extend_judge_reason``) adds judge attempts for the saved answers whose judge
+        failures used every attempt (see ``_judge_extension_commands``). Either way the job settles through
         ``gym eval reverify --judge-failed-only --settle-into-source``. This never starts a policy service or turns an
         unavailable judge into a model run.
         """
         from nemo_gym.orchestration.executors.utils import flatten_run_args
 
         current, evidence = self.recovery_evidence(
-            record, benchmark, **({"reader_ref": repin} if repin is not None else {})
+            record,
+            benchmark,
+            **({"reader_ref": repin} if repin is not None else {}),
+            **({"extend_judge_attempts": extend_judge_attempts} if extend_judge_attempts else {}),
         )
         if current.action != RecoveryAction.REVERIFY or evidence is None:
             return _stopped(decision, "saved-answer rejudge admission changed; collect the current evidence")
+        extension = _judge_extension_commands(
+            extend_judge_attempts, extend_judge_reason, recorded=evidence.judge_extension_applied or 0
+        )
         job = record.benchmark_job(benchmark)
         job_dir = Path(job.job_dir)
         with get_connection(record.hostname) as conn:
@@ -183,6 +239,7 @@ class JudgeJobs:
                     repin_reason=repin_reason,
                     acknowledge_failed_judge_jobs=acknowledge_failed_judge_jobs,
                     acknowledge_reason=acknowledge_reason,
+                    extension=extension,
                 )
             install = config.driver.gym_install
             if (
@@ -306,7 +363,7 @@ class JudgeJobs:
                 "_gym_release_rejudge_lock() { "
                 'if [[ "$_gym_submit_started" == 1 && "$_gym_submit_confirmed" != 1 ]]; then '
                 "printf '%s\\n' 'GYM_ACCOUNTING_UNKNOWN: rejudge acknowledgement unknown' > .gym_chain_incomplete; fi; "
-                f"rm -f {_RESUBMIT_LOCK}; }}",
+                f"{_RESTORE_JUDGE_EXTENSION}rm -f {_RESUBMIT_LOCK}; }}",
                 "trap _gym_release_rejudge_lock EXIT",
                 *_chain_live_check(evidence.job_chain, "an original allocation is still live"),
                 f"python3 -c {shlex.quote(check)} {shlex.quote(json.dumps(expected))} || fail 'accounting changed or exhausted'",
@@ -315,9 +372,10 @@ class JudgeJobs:
                 # written below, are readable by the run's other readers like the run's other artifacts.
                 f"(umask 077; printf %s {shlex.quote(script)} > {shlex.quote(str(script_path))}) "
                 "|| fail 'cannot stage judge driver'",
+                *extension,
                 "_gym_submit_started=1",
                 _sbatch_command(benchmark, script_path).replace("sbatch --parsable", "sbatch --no-requeue --parsable"),
-                'if [ "$rc" != 0 ]; then fail "judge allocation not admitted: $out"; fi',
+                'if [ "$rc" != 0 ]; then fail "judge allocation not admitted: $out"; fi; _gym_judge_extension=',
                 "jid=$(printf '%s' \"$out\" | awk '{print $NF}' | cut -d';' -f1); [[ $jid =~ ^[0-9]+$ ]] || { printf '%s\\n' 'GYM_ACCOUNTING_UNKNOWN: rejudge submission acknowledgement unknown' > .gym_chain_incomplete; fail 'unknown job identity'; }",
                 'printf "%s\\n" "$jid" >> .gym_job_chain || fail "cannot preserve judge allocation accounting"',
                 "_gym_submit_confirmed=1",
@@ -345,6 +403,7 @@ class JudgeJobs:
         repin_reason: str | None,
         acknowledge_failed_judge_jobs: bool = False,
         acknowledge_reason: str | None = None,
+        extension: Sequence[str] = (),
     ) -> RecoveryOutcome:
         """Queue the judge-only job of a run that is not CPU-only, on the judge execution profile derived from its
         saved config (``judge_profile``), and journal it: the served-judge profile when the run serves services beside
@@ -522,7 +581,8 @@ class JudgeJobs:
             'fail() { echo "Error: $*" >&2; exit 1; }',
             f"cd {shlex.quote(str(job_dir))} || fail 'job directory unavailable'",
             f"(set -o noclobber; : > {_RESUBMIT_LOCK}) 2>/dev/null || fail 'another recovery holds the lock'",
-            f"trap 'rm -f {_RESUBMIT_LOCK}' EXIT",
+            f"_gym_release_rejudge_lock() {{ {_RESTORE_JUDGE_EXTENSION}rm -f {_RESUBMIT_LOCK}; }}",
+            "trap _gym_release_rejudge_lock EXIT",
             # No job of this run, a chain segment or an earlier judge-only job, may wait or run in its job dir.
             "workdirs=$(squeue --me --all --noheader --format=%Z) || fail 'scheduler unknown'",
             'for d in $workdirs; do [ "$d" != "$PWD" ] || '
@@ -539,8 +599,9 @@ class JudgeJobs:
             # the journals written below, are readable by the run's other readers like the run's other artifacts.
             f"(umask 077; printf %s {shlex.quote(script)} > {shlex.quote(str(script_path))}) "
             "|| fail 'cannot stage the judge driver'",
+            *extension,
             _sbatch_command(benchmark, script_path).replace("sbatch --parsable", "sbatch --no-requeue --parsable"),
-            'if [ "$rc" != 0 ]; then fail "judge allocation not admitted: $out"; fi',
+            'if [ "$rc" != 0 ]; then fail "judge allocation not admitted: $out"; fi; _gym_judge_extension=',
             "jid=$(printf '%s' \"$out\" | awk '{print $NF}' | cut -d';' -f1)",
             # The queued job is journaled by id; an acknowledgement without one is journaled as such, so inspect
             # reports it and the next recovery's scheduler check finds the job by its working directory.

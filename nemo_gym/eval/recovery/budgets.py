@@ -46,6 +46,24 @@ def _with_attempt_extension(
     ]
 
 
+def _with_judge_extension(
+    facts: list[ManagedRecoveryFact] | None, extend_judge_attempts: int
+) -> list[ManagedRecoveryFact] | None:
+    """The Store's facts as they read once ``extend_judge_attempts`` more judge attempts are recorded.
+
+    Only the cap of a saved judge failure rises. What the Store would run again keeps its cap and state, so the
+    extension never starts a model attempt.
+    """
+    if not extend_judge_attempts or facts is None:
+        return facts
+    return [
+        fact
+        if fact.max_judge_attempts is None
+        else fact.model_copy(update={"max_judge_attempts": fact.max_judge_attempts + extend_judge_attempts})
+        for fact in facts
+    ]
+
+
 def _saved_attempt_cap(collected: "CollectedEvidence") -> int | None:
     """The run's saved per-rollout attempt cap, from the Store's facts; None when they do not say."""
     applied = collected.attempt_extension_applied
@@ -88,6 +106,18 @@ def _extend_attempts_refusal(collected: "CollectedEvidence") -> str | None:
         )
     if collected.attempt_extension_applied != (collected.attempt_extension or 0):
         return "the recorded attempt extension changed while it was read; inspect again"
+    return None
+
+
+def _extend_judge_attempts_refusal(collected: "CollectedEvidence") -> str | None:
+    """Why this run cannot take a judge attempt extension, or None when it can."""
+    if not collected.managed_store or not collected.managed_selection:
+        return "only a run written by a rollout store, whose saved selection was read, keeps a judge attempt cap"
+    if collected.judge_extension_applied is None:
+        return (
+            "the run's pinned Gym predates judge attempt extensions, so its Store would not judge again; repin the "
+            "run to a Gym that has them (--repin COMMIT --repin-reason TEXT) in the same resubmit"
+        )
     return None
 
 

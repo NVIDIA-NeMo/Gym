@@ -421,7 +421,7 @@ class RolloutStore:
         predecessor_id = rejudge_predecessor_id(failure)
         if predecessor_id is None:
             raise ConfigError(f"Rollout attempt {key!r}: the bound failure has no failure id.")
-        cap = self.manifest.max_rollout_attempts
+        cap = self._state.judge_attempt_cap
         if failure.get("_ng_failure_class") is not None and (cap is None or self._state.failure_count(key[0]) >= cap):
             raise ConfigError(f"Rollout {key[0]!r} has no saved failure attempt left for a re-judgment.")
         pending = PendingRejudge(
@@ -545,7 +545,7 @@ class RolloutStore:
             != pending.predecessor_sha256
         ):
             raise ConfigError(f"Rollout attempt {key!r}: no matching admitted re-judgment for this result.")
-        cap = self.manifest.max_rollout_attempts
+        cap = self._state.judge_attempt_cap
         if failure.get("_ng_failure_class") is not None and (cap is None or self._state.failure_count(key[0]) >= cap):
             raise ConfigError(f"Rollout attempt {key!r}: the saved failure cap does not admit another re-judgment.")
         if (
@@ -825,6 +825,16 @@ class RolloutStore:
 
     def coverage(self) -> dict:
         return self._state.coverage()
+
+    @property
+    def judge_attempt_extension(self) -> int:
+        """Judge attempts explicit recoveries added for the run's saved answers (`--extend-judge-attempts`)."""
+        return self._state.judge_attempt_extension
+
+    @property
+    def judge_attempt_cap(self) -> int | None:
+        """The failed attempts at which a saved judge failure is not judged again; None without a saved cap."""
+        return self._state.judge_attempt_cap
 
     @property
     def attempt_extension(self) -> int:

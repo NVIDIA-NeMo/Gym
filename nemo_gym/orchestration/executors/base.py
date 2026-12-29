@@ -101,6 +101,7 @@ class BaseExecutor(ABC):
         reader_ref: str | None = None,
         extend_retries: int = 0,
         extend_attempts: int = 0,
+        extend_judge_attempts: int = 0,
         max_walltime: str | None = None,
         operator_budget: OperatorBudget | None = None,
         server_spinup_timeout_seconds: int | None = None,
@@ -136,6 +137,8 @@ class BaseExecutor(ABC):
         repin_reason: str | None = None,
         acknowledge_failed_judge_jobs: bool = False,
         acknowledge_reason: str | None = None,
+        extend_judge_attempts: int = 0,
+        extend_judge_reason: str | None = None,
     ) -> RecoveryOutcome:
         """Re-judge the run's saved judge-failed answers; executors without a saved-answer path report that.
 
@@ -144,6 +147,8 @@ class BaseExecutor(ABC):
         ``repin`` (with ``repin_reason``) the Gym commit that job runs; an executor without such a job ignores them.
         ``acknowledge_failed_judge_jobs`` (with ``acknowledge_reason``) lets one more judge-only job queue after earlier ones
         ended without settling a saved answer.
+        ``extend_judge_attempts`` (with ``extend_judge_reason``) adds that many judge attempts for the saved answers whose
+        judge failures used every attempt, journaled when the job is queued.
         """
         return RecoveryOutcome(
             decision=decision,

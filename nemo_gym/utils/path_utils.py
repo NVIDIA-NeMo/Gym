@@ -29,6 +29,15 @@ def attempt_extension_path_for(output_fpath: Path) -> Path:
     return output_fpath.with_name(output_fpath.stem + "_attempt_extension")
 
 
+def judge_extension_journal_path_for(output_fpath: Path) -> Path:
+    """Where `gym eval resubmit --recover --extend-judge-attempts N` journals the judge attempts it added, one line per
+    extension with its reason: beside the rollouts file and named after it, like the attempt extension.
+
+    `results/rollouts.jsonl` -> `results/rollouts_judge_extension_journal.jsonl`.
+    """
+    return output_fpath.with_name(output_fpath.stem + "_judge_extension_journal.jsonl")
+
+
 def rerun_masked_journal_path_for(output_fpath: Path) -> Path:
     """Where `gym eval resubmit --recover --rerun-masked-without-artifact` journals the operator's approval to run again
     masked results that kept a saved answer but have neither a gradeable artifact nor a grade: beside the rollouts file

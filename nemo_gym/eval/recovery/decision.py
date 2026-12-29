@@ -129,6 +129,13 @@ EXTEND_ATTEMPTS_HINT = (
     "gym eval resubmit --recover --extend-attempts N (explicit and journaled); a model failure or a judge failure "
     "that kept its saved answer does not"
 )
+# The option that judges again a saved answer whose judge failures used every attempt; the policy never runs.
+EXTEND_JUDGE_ATTEMPTS_FLAG = "--extend-judge-attempts"
+EXTEND_JUDGE_REASON_FLAG = "--extend-judge-reason"
+EXTEND_JUDGE_ATTEMPTS_HINT = (
+    "a saved answer whose judge failures used every attempt is judged up to N more times, without a model call, "
+    f"with gym eval resubmit --recover {EXTEND_JUDGE_ATTEMPTS_FLAG} N {EXTEND_JUDGE_REASON_FLAG} TEXT"
+)
 # The most attempts one recovery may add to every rollout's cap.
 MAX_EXTEND_ATTEMPTS = 100
 
@@ -334,6 +341,9 @@ class RecoveryDecision(BaseModel):
     # (``masked_without_artifact_kind``), that a resume keeps: they rerun only with ``RERUN_MASKED_FLAGS``. Their
     # state stays MASKED.
     masked_without_artifact: list[Identity] = Field(default_factory=list)
+    # The exhausted identities that are judge failures with a saved answer: more judge attempts
+    # (``--extend-judge-attempts``) judge them again, ``--extend-attempts`` does not.
+    judge_attempts_spent: list[Identity] = Field(default_factory=list)
     # The results of that kind this recovery asks to run again (``rerun_masked_without_artifact``) and plans as
     # retries: what the resubmit journals as the approval.
     rerun_masked: list[RerunMaskedApproval] = Field(default_factory=list)

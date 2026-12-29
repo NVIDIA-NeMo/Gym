@@ -1564,7 +1564,8 @@ def bind_judge_failures(
     """Snapshot the source run's selected judge failures and provenance before any judge call; the caller holds run_lock.
 
     A failed re-judgment spends the run's failure budget (``attempt_counts`` against the saved
-    ``max_rollout_attempts``); a rollout that has spent it, or a run without a saved cap, is refused before judging.
+    ``max_rollout_attempts`` plus the judge attempts `--extend-judge-attempts` recorded); a rollout that has spent
+    it, or a run without a saved cap, is refused before judging.
     With ``skip_spent`` a rollout that has spent it is left out of the binding, and the others are bound. An admitted
     re-judgment with no saved outcome is refused, unless ``withdraw_unresolved``: the caller ruled out a live job of
     the run, so the pass that admitted it died, and it is withdrawn and its row bound again.
@@ -1584,7 +1585,7 @@ def bind_judge_failures(
                 "whether its judge ran is unknown. Nothing was judged."
             )
         store.close_rejudgment(identity, pending.operation_id)  # its outcome was saved before the close
-    cap = store.manifest.max_rollout_attempts
+    cap = store.judge_attempt_cap
     if cap is None:
         raise ConfigError(f"{source} has no saved failure cap; judge-only settlement needs one. Nothing was judged.")
     # Keep only the rows we will re-judge. A single judge failure can trigger a scan of a whole run.
@@ -1661,7 +1662,7 @@ def due_judge_failures(output: Path) -> List[str]:
     store = RolloutStore.read(output, import_legacy=False)
     if store is None or store.manifest.legacy_import or store.manifest.max_rollout_attempts is None:
         return []
-    cap = store.manifest.max_rollout_attempts
+    cap = store.judge_attempt_cap
     # Saved rows are read one at a time: this runs after every collection, whose results are often not retained.
     return sorted(
         {
