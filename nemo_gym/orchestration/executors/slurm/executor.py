@@ -205,6 +205,15 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
             with get_connection(compute.hostname) as conn:
                 _validate_mounts(config, conn)
                 _validate_env_file(compute, conn)
+                if otel_active(config) and not config.otel.remote_export and not config.otel.container:
+                    # Check on the submission host. A container supplies its own binary inside the Slurm step.
+                    binary = shlex.quote(config.otel.binary)
+                    output = conn.run([f"command -v -- {binary} >/dev/null || echo __GYM_MISSING_COLLECTOR"])
+                    if "__GYM_MISSING_COLLECTOR" in output.splitlines():
+                        raise ValueError(
+                            f"Cannot find otel.binary {config.otel.binary!r} on the submission host. "
+                            "Supply a shared executable path or set otel.container."
+                        )
                 ref_check.result()
                 conn.copy(staging, remote_run_dir)
                 token_export = [f"export {config.otel.token_env}={shlex.quote(token)}"] if token is not None else []

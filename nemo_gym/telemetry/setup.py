@@ -44,6 +44,7 @@ every instrumentation site stays a no-op through :mod:`nemo_gym.telemetry._fallb
 import logging
 import os
 import threading
+import time
 from typing import TYPE_CHECKING, Any, Optional, Union
 from uuid import uuid4
 
@@ -72,6 +73,8 @@ _INITIALISED = False
 #: process. Shutting those down would end that library's telemetry too.
 _OWNS_PROVIDERS = False
 _INIT_LOCK = threading.Lock()
+_LOG_PROVIDER = None
+_SHUTDOWN_THREAD: threading.Thread | None = None
 
 #: ``NemoLensConfig.from_env`` reads ``NEMO_GYM_OTEL_<KEY>`` first, then ``NEMO_LENS_<KEY>``.
 #: The fallback is what makes the documented ``NEMO_LENS_ENABLED=1`` work unchanged.
@@ -633,8 +636,15 @@ def init_telemetry(
         if resource_attributes:
             attrs.update(resource_attributes)
 
+        global _LOG_PROVIDER
         try:
+            if config.logs_enabled:
+                from opentelemetry._logs import get_logger_provider
+
+                previous_logs = get_logger_provider()
             handle = setup_telemetry(config, resource_attributes=attrs)
+            if config.logs_enabled and (provider := get_logger_provider()) is not previous_logs:
+                _LOG_PROVIDER = provider
         except Exception:
             logger.warning("nemo-lens: telemetry setup failed; continuing without it", exc_info=True)
             return None
@@ -710,10 +720,39 @@ def shutdown_telemetry(timeout_ms: int = 5000) -> None:
     handle = _TELEMETRY_HANDLE
     if handle is None or not _OWNS_PROVIDERS:
         return
-    try:
-        handle.shutdown(timeout_ms=timeout_ms)
-    except Exception:
-        logger.warning("nemo-lens: error during telemetry shutdown", exc_info=True)
+    global _SHUTDOWN_THREAD
+    deadline = time.monotonic() + timeout_ms / 1000
+    logs = _LOG_PROVIDER
+
+    def finish() -> None:
+        # Lens shuts down tracing and metrics. The SDK otherwise flushes its logs separately at interpreter exit.
+        if logs is not None:
+            try:
+                from inspect import signature
+
+                if "timeout_millis" in signature(logs.shutdown).parameters:
+                    logs.shutdown(timeout_millis=timeout_ms)
+                else:
+                    logs.shutdown()
+            except Exception:
+                logger.warning("Error during log provider shutdown", exc_info=True)
+        try:
+            handle.shutdown(timeout_ms=max(1, int((deadline - time.monotonic()) * 1000)))
+        except Exception:
+            logger.warning("nemo-lens: error during telemetry shutdown", exc_info=True)
+
+    with _INIT_LOCK:
+        if _SHUTDOWN_THREAD is None:
+            thread = threading.Thread(target=finish, daemon=True, name="gym-telemetry-shutdown")
+            try:
+                thread.start()
+            except RuntimeError:
+                # The interpreter can already be finalizing during an atexit call.
+                return
+            _SHUTDOWN_THREAD = thread
+        thread = _SHUTDOWN_THREAD
+    if thread is not threading.current_thread():
+        thread.join(max(0, deadline - time.monotonic()))
 
 
 def _reset_for_testing() -> None:
@@ -723,6 +762,9 @@ def _reset_for_testing() -> None:
     ``_INITIALISED`` enforces.
     """
     global _TELEMETRY_HANDLE, _METRICS_EXPORTING, _TRACES_EXPORTING, _INITIALISED, _OWNS_PROVIDERS
+    global _LOG_PROVIDER, _SHUTDOWN_THREAD
+    _LOG_PROVIDER = None
+    _SHUTDOWN_THREAD = None
     _TELEMETRY_HANDLE = None
     _METRICS_EXPORTING = False
     _TRACES_EXPORTING = False

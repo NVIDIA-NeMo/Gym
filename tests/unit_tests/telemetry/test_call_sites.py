@@ -115,6 +115,7 @@ async def test_sandbox_start_emits_a_span(recorded_spans, started_sandbox):
     start_span = next(span for span in spans if span.name == "gym.sandbox.start")
     assert start_span.attributes["nemo.gym.sandbox.provider"] == "stub"
     assert start_span.attributes["nemo.gym.sandbox.id"] == "handle-1"
+    assert start_span.attributes["nemo.gym.sandbox.duration_ms"] >= 0
 
 
 async def test_sandbox_exec_emits_a_span_with_the_exit_code(recorded_spans, started_sandbox):
@@ -126,6 +127,7 @@ async def test_sandbox_exec_emits_a_span_with_the_exit_code(recorded_spans, star
     assert exec_span.attributes["nemo.gym.sandbox.return_code"] == 3
     assert exec_span.attributes["nemo.gym.sandbox.provider"] == "stub"
     assert exec_span.attributes["nemo.gym.sandbox.id"] == "handle-1"
+    assert exec_span.attributes["nemo.gym.sandbox.duration_ms"] >= 0
 
 
 async def test_sandbox_stop_emits_a_span_for_the_release(recorded_spans, started_sandbox):
@@ -154,6 +156,7 @@ async def test_sandbox_transfers_emit_spans_with_size_but_no_paths(recorded_span
         assert spans[name].attributes["nemo.gym.sandbox.request.id"] == request_id
         assert spans[name].attributes["nemo.gym.sandbox.id"] == "handle-1"
         assert spans[name].attributes["nemo.gym.sandbox.transfer.size_bytes"] == size
+        assert spans[name].attributes["nemo.gym.sandbox.duration_ms"] >= 0
         assert not any("task-secret-name" in str(value) for value in spans[name].attributes.values())
 
 

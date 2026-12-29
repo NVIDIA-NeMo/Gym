@@ -165,6 +165,33 @@ def test_scrape_targets_include_both_tiers_of_a_pd_service():
     assert scrape_targets(config) == {"policy-prefill": 8001, "policy-decode": 8002, "policy": 8000}
 
 
+def test_cpu_pool_disables_dcgm_but_keeps_requested_groups():
+    cpu = {"partition": "cpu", "gpus_per_node": 0}
+    config = _config(
+        compute={"cluster": {"type": "slurm", "account": "acct", "node_pools": {"cpu": cpu}}},
+        services={"head": {"type": "ray", "container": "ray:latest"}},
+        driver={"benchmarks": {"scicode": {}}},
+        otel={"remote_export": False, "gym_span_groups": "default", "vllm_traces": True},
+    )
+    assert not config.otel.vllm_traces
+    assert config.otel.gpu_metrics_port is None
+    assert config.otel.gym_span_groups == "default"
+
+
+def test_hosted_diagnostics_only_writes_local_files(monkeypatch):
+    monkeypatch.delenv("OTEL_TOKEN", raising=False)
+    config = _config(
+        services={}, driver={"benchmarks": {"scicode": {}}}, otel={"remote_export": False, "vllm_traces": True}
+    )
+    assert config.otel.gym_span_groups == "diagnostics"
+    assert config.otel.gpu_metrics_port is None
+    assert not config.otel.vllm_traces
+    assert resolve_token(config) is None
+    doc = _rendered(config)
+    assert doc["exporters"]["file/traces"]["path"].endswith("/traces.jsonl")
+    assert not any("managed" in key for key in doc["exporters"])
+
+
 def test_active_without_a_model_service():
     """Gym's own servers produce telemetry with or without a local model, so the collector runs."""
     driver = {"container": "gym:latest", "benchmarks": {"scicode": {}}}
@@ -177,9 +204,9 @@ def test_collector_without_scrape_targets_has_no_prometheus_receiver():
     doc = _rendered(_config(services={}, driver=driver, otel={"gpu_metrics_port": None, "node_metrics_port": None}))
     assert "prometheus" not in doc["receivers"]
     assert doc["service"]["pipelines"]["metrics"]["receivers"] == ["otlp", "span_metrics"]
-    # With the node exporters on, the scrape jobs alone justify the receiver.
+    # The node exporter alone justifies the receiver for a hosted job.
     doc = _rendered(_config(services={}, driver=driver))
-    assert [s["job_name"] for s in doc["receivers"]["prometheus"]["config"]["scrape_configs"]] == ["dcgm", "node"]
+    assert [s["job_name"] for s in doc["receivers"]["prometheus"]["config"]["scrape_configs"]] == ["node"]
     assert doc["service"]["pipelines"]["metrics"]["receivers"] == ["prometheus", "otlp", "span_metrics"]
 
 
@@ -1221,6 +1248,8 @@ class _FakeConnection(LocalConnection):
         self.commands = []
 
     def run(self, commands):
+        if "__GYM_MISSING_COLLECTOR" in commands[0]:
+            return ""
         self.commands.append(commands)
         return self._replies.pop(0)
 
@@ -1293,6 +1322,15 @@ def test_dry_run_without_a_token_keeps_local_collection(tmp_path, monkeypatch, c
     assert "otlp_http/managed" not in out
     assert "OTEL_TOKEN" not in out
     assert "otel.remote_export=false" in caplog.text
+
+
+def test_missing_local_collector_stops_before_sbatch(tmp_path, monkeypatch):
+    conn = LocalConnection()
+    _install(monkeypatch, conn, tmp_path)
+    config = _executor_config(tmp_path, otel={"remote_export": False, "binary": str(tmp_path / "missing")})
+    with pytest.raises(ValueError, match="otel.binary"):
+        SlurmExecutor().run(config)
+    assert not (tmp_path / "jobs").exists()
 
 
 def test_explicit_local_only_submit_ignores_available_credentials(tmp_path, monkeypatch, caplog):

@@ -21,6 +21,7 @@ non-exporting rank. Each has a test here.
 
 import os
 import sys
+import threading
 
 import pytest
 
@@ -525,6 +526,28 @@ def test_forked_child_inherits_working_telemetry(enabled_console_env):
 # --------------------------------------------------------------------------- #
 # Shutdown
 # --------------------------------------------------------------------------- #
+
+
+def test_shutdown_returns_while_a_log_export_is_stalled(enabled_console_env, monkeypatch):
+    handle = init_telemetry(server_name="weather")
+    release = threading.Event()
+    entered = threading.Event()
+    done = threading.Event()
+
+    class Logs:
+        def shutdown(self, *, timeout_millis):
+            entered.set()
+            release.wait(5)
+
+    monkeypatch.setattr(telemetry_setup, "_LOG_PROVIDER", Logs())
+    monkeypatch.setattr(handle, "shutdown", lambda **kwargs: done.set())
+    try:
+        shutdown_telemetry(timeout_ms=100)
+        assert entered.wait(1)
+        assert not done.is_set()
+    finally:
+        release.set()
+    assert done.wait(1)
 
 
 def test_shutdown_without_init_is_a_no_op(clean_otel_env):

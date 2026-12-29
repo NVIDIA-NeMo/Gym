@@ -830,6 +830,19 @@ class SubmitConfig(_StrictModel):
             total_nodes = 1
             pool_names = set()
 
+        # An unspecified GPU allocation may still include GPUs. Only disable on explicit zero or a hosted job.
+        if isinstance(compute, SlurmComputeConfig):
+            cpu_only = bool(compute.node_pools) and all(
+                pool.gpus_per_node == 0 for pool in compute.node_pools.values()
+            )
+        else:
+            cpu_only = compute.gpus_per_node == 0
+        if cpu_only or not self.services:
+            self.otel.gpu_metrics_port = None
+            self.otel.vllm_traces = False
+        if not self.otel.remote_export and "gym_span_groups" not in self.otel.model_fields_set:
+            self.otel.gym_span_groups = "diagnostics"
+
         for name, service in self.services.items():
             if isinstance(service, VllmPDServiceConfig):
                 taken = sorted(set(service.tiers(name)) & set(self.services))

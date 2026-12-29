@@ -79,6 +79,46 @@ def telemetry(monkeypatch):
     meter_provider.shutdown()
 
 
+@pytest.mark.parametrize("agent", ["hermes", "openclaw", "opencode"])
+def test_capture_and_tool_share_the_dispatch_trace_and_rollout(telemetry, agent, monkeypatch):
+    from nemo_gym.telemetry import _fallbacks
+    from nemo_gym.telemetry.span_groups import GymSpanGroup
+
+    monkeypatch.setattr(_fallbacks, "is_span_group_enabled", lambda group: group == GymSpanGroup.MODEL_CALL)
+    dispatch, spans, _ = telemetry
+    result = _result({**_tool("a", instance=agent), "model_call_id": "model"})
+    result[NG_TRAJECTORY_KEY].update(
+        rollout_id="task-1",
+        model_calls=[
+            {
+                "agent_instance": agent,
+                "model_call_id": "model",
+                "started_at": 90,
+                "completed_at": 92,
+                "duration_ms": 2000,
+                "response_metadata": {
+                    "latency_ttft_ms": 50,
+                    "upstream_status_code": 200,
+                    "model_operations": [{"http_attempts": 2}],
+                },
+                "token_stats": {"prompt_tokens": 35, "completion_tokens": 0},
+                "request": {"input": "private prompt"},
+            }
+        ],
+    )
+    tool_telemetry.record_tool_telemetry(result, dispatch)
+    finished = {span.name: span for span in spans.get_finished_spans()}
+    model, tool = finished["gym.model.capture"], finished["gym.tool"]
+    assert model.context.trace_id == tool.context.trace_id == dispatch.trace_id
+    assert model.attributes["nemo.gym.rollout.id"] == tool.attributes["nemo.gym.rollout.id"] == "task-1"
+    assert model.attributes["nemo.gym.model.call_id"] == tool.attributes["nemo.gym.tool.model_call_id"]
+    assert model.attributes["nemo.gym.model.retries_total"] == 1
+    assert model.attributes["nemo.gym.model.ttft_ms"] == 50
+    assert model.attributes["gen_ai.usage.output_tokens"] == 0
+    assert tool.attributes["nemo.gym.tool.duration_ms"] == 500
+    assert "private prompt" not in str(model.attributes)
+
+
 def test_each_timed_tool_becomes_a_span_with_its_recorded_endpoints_under_its_parent(telemetry) -> None:
     dispatch, spans, _ = telemetry
     result = _result(_tool("child", parent="outer", start=100.1, end=100.2), _tool("outer", name="task"))

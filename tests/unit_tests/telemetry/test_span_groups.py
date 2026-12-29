@@ -89,6 +89,10 @@ def test_per_rollout_adds_request_detail_and_drops_job():
     assert "startup" not in resolved, "startup happens once per run, not once per rollout"
 
 
+def test_diagnostics_joins_requests_and_sandbox_spans():
+    assert GymSpanGroup.resolve("diagnostics") == GymSpanGroup.resolve("default,per_rollout,sandbox")
+
+
 def test_all_preset_is_every_group():
     assert GymSpanGroup.resolve("all") == GymSpanGroup.ALL_GROUPS
 
