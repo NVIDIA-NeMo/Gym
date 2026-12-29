@@ -237,20 +237,20 @@ async def test_confirmed_preanswer_provider_failure_keeps_its_budget(tmp_path, m
         ({"evaluation_completed": True}, "stop"),
         ({"evaluation_completed": None}, "stop"),
         ({"stage": "verification"}, "stop"),
-        ({"cause": "provider_command_outcome_unknown"}, "stop"),
+        ({"sandbox_lost_mid_run": None}, "stop"),
         ({"_ng_failure_partial_response": response()}, "stop"),
     ],
-    ids=["lost_ungraded", "graded", "grade_unknown", "verification", "other_sandbox_failure", "partial_response"],
+    ids=["lost_ungraded", "graded", "grade_unknown", "verification", "agent_had_ended", "partial_response"],
 )
 async def test_transcript_of_a_lost_sandbox_is_not_an_answer_unless_graded(tmp_path, monkeypatch, change, expected):
-    """The sandbox was lost during the agent's run: the rollout runs again only when nothing graded it."""
+    """The rollout runs again only when the agent was still working and nothing graded what it left."""
     message = {"id": "m", "type": "message", "role": "assistant", "status": "completed", "content": []}
     change = dict(change)
     events = {
         "run": {"boundary": "harness", "failure_kind": "agent_route_failed", "operation": "harness.run"},
         "status": {
             "boundary": "sandbox",
-            "failure_kind": change.pop("cause", "provider_status_unavailable"),
+            "failure_kind": "provider_status_unavailable",
             "operation": "command status",
         },
     }
@@ -263,6 +263,7 @@ async def test_transcript_of_a_lost_sandbox_is_not_an_answer_unless_graded(tmp_p
         "_ng_failure_events": events,
         "_ng_failure_response": response([message]) | {"status": None},
         "evaluation_completed": False,
+        "sandbox_lost_mid_run": True,
     } | change
     decision, store, _ = await persist_producer_result(tmp_path, monkeypatch, result)
     assert decision.action.value == expected
