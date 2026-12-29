@@ -3869,14 +3869,14 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 raise HTTPException(502, detail, headers=FailureHeader.encode(failure_report_for(unavailable)))
             raise HTTPException(502, detail)
         # Even with partial work to grade, a rejected model request goes through the outcome policy.
-        # Task-folder runs need its message to distinguish invalid run settings from a malformed tool call.
+        # Preserve the provider's message for run summaries and configuration refusal checks.
         graded_rejection = (
             graded_error is not None
             and status == "failed"
-            and self.classify_outcome(native_result).failure_kind == MODEL_REQUEST_ERROR
+            and _model_request_status(native_result.get("error") or {}) is not None
         )
         reported_message = None
-        if (reported_error and not context_limit) or (graded_rejection and self._configuration_refusals_forwarded()):
+        if (reported_error and not context_limit) or graded_rejection:
             reported_message = _provider_error_message(native_result["error"])
         response = self._make_session_response(
             state,
