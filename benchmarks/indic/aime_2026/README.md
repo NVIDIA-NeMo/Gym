@@ -57,6 +57,7 @@ gym eval prepare --benchmark indic/aime_2026 \
 ```bash
 gym eval run --benchmark indic/aime_2026 \
   --model-type vllm_model \
+  --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
   --model MODEL_NAME \
   --model-url http://HOST:PORT/v1 \
   --model-api-key dummy \

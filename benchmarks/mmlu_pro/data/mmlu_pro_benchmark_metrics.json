@@ -3,9 +3,11 @@
     "type": "benchmark",
     "jsonl_fpath": "benchmarks/mmlu_pro/data/mmlu_pro_benchmark.jsonl",
     "prepare_script": "benchmarks/mmlu_pro/prepare.py",
-    "prompt_config": "benchmarks/mmlu_pro/prompts/default.yaml",
-    "num_repeats": 8,
-    "Number of examples": 0,
+    "prompt_config": "benchmarks/prompts/eval/aai/mcq-10choices.yaml",
+    "num_repeats": 1,
+    "prepare_project": null,
+    "prepare_dependencies": [],
+    "Number of examples": 12032,
     "Number of tools": {
         "Total # non-null values": 0,
         "Average": 0.0,
@@ -33,5 +35,29 @@
         "Min": 0.0,
         "Max": 0.0,
         "Standard deviation": 0.0
+    },
+    "question": {
+        "unique_count": 11801,
+        "total_count": 12032
+    },
+    "options_text": {
+        "unique_count": 12027,
+        "total_count": 12032
+    },
+    "problem": {
+        "unique_count": 12032,
+        "total_count": 12032
+    },
+    "expected_answer": {
+        "unique_count": 10,
+        "total_count": 12032
+    },
+    "category": {
+        "unique_count": 14,
+        "total_count": 12032
+    },
+    "uuid": {
+        "unique_count": 12032,
+        "total_count": 12032
     }
 }

@@ -17,9 +17,15 @@ fi
 
 # Keep this list limited to runner and transport failures. Product assertions, dependency
 # conflicts, and other deterministic failures must remain visible rather than being retried.
-readonly retryable_pattern='(server certificate verification failed|x509: certificate signed by unknown authority|SSL certificate problem|Could not resolve host|Temporary failure in name resolution|Connection reset by peer|Connection timed out|TLS handshake timeout|No space left on device|Insufficient runner disk space|The (self-hosted |hosted )?runner lost communication|The runner has received a shutdown signal)'
+readonly retryable_pattern='(server certificate verification failed|x509: certificate signed by unknown authority|SSL certificate problem|Could not resolve host|Temporary failure in name resolution|Connection reset by peer|Connection timed out|Failed to connect to github\.com port [0-9]+|TLS handshake timeout|No space left on device|Insufficient runner disk space|The (self-hosted |hosted )?runner lost communication|The runner has received a shutdown signal)'
 
-if LC_ALL=C grep -Eiq -- "${retryable_pattern}" "${failed_job_log}"; then
+# pytest prints test node IDs, failure headers and the log records a test captured. Each can quote one of these
+# messages, so those lines are not searched. Traceback lines are: a test that meets a real outage reports it there.
+readonly pytest_output_pattern='(\.py::[A-Za-z_]|_{3,} .+ _{3,}|(DEBUG|INFO|WARNING|ERROR|CRITICAL) +[^ ]+:[^ ]+\.py:[0-9]+ )'
+
+# The second grep reads all of its input: with -q it would exit at the first match and could fail the pipeline.
+if LC_ALL=C grep -aEv -- "${pytest_output_pattern}" "${failed_job_log}" |
+    LC_ALL=C grep -aEi -- "${retryable_pattern}" > /dev/null; then
     echo "Retrying failed jobs after a recognized runner or transport failure."
     exit 0
 fi

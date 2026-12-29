@@ -18,10 +18,12 @@ import shutil
 import tempfile
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from fastapi import HTTPException
+from pydantic import Field
 
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.sandbox import AsyncSandbox, SandboxConfig, resolve_provider_config
@@ -54,6 +56,8 @@ def sandbox_path(path: str, workdir: Optional[str] = None) -> str:
 class GDPValSandboxConfig(SandboxConfig):
     # An OCI image built from containers/Dockerfile; see README.md.
     image: Optional[str] = None
+    # Containers started with each task sandbox, such as the model sidecar of an agent that borrows it.
+    sidecars: list[dict[str, Any]] = Field(default_factory=list)
 
 
 async def start_task_sandbox(
@@ -80,6 +84,7 @@ async def start_task_sandbox(
         metadata={"task_id": task_id},
         named_configs=global_config_dict,
     )
+    spec = replace(spec, sidecars=sandbox_config.sidecars)
     sandbox = AsyncSandbox(resolve_provider_config(sandbox_provider, global_config_dict))
     await sandbox.start(spec)
     return sandbox

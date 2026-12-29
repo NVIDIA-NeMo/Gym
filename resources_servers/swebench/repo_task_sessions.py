@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Checkpoints for the servers whose task is a repository and whose verdict grades the agent's patch.
 
-swe_rebench, swemer_v1, swemer_v2 and swe_next share one session shape: the row names an image, the seed starts it
-and prepares the repository, the agent edits the checkout, and ``/verify`` captures the agent's patch once and grades
+The repository-task servers share one session shape: the row names an image, the seed starts it and prepares the
+repository, the agent edits the checkout, and ``/verify`` captures the agent's patch once and grades
 it in a fresh sandbox. Each server keeps its own seed and verify; ``RepoTaskSessionResourcesServer`` holds what they
 would otherwise repeat to take part in partial-rollout checkpoints, on ``CheckpointedSandboxSessionResourcesServer``:
 

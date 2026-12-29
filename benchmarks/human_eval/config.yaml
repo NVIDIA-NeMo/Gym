@@ -16,6 +16,7 @@ human_eval_evalplus_simple_agent:
       datasets:
       - name: human_eval
         type: benchmark
+        taskset: human_eval
         jsonl_fpath: benchmarks/human_eval/data/human_eval_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/codegen.yaml
         prepare_script: benchmarks/human_eval/prepare.py

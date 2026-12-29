@@ -41,6 +41,7 @@ financebench_simple_agent:
       datasets:
         - name: financebench
           type: benchmark
+          taskset: financebench
           jsonl_fpath: benchmarks/financebench/data/financebench_benchmark.jsonl
           prompt_config: benchmarks/financebench/prompts/default.yaml
           prepare_script: benchmarks/financebench/prepare.py

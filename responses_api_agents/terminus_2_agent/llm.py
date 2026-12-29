@@ -48,6 +48,7 @@ _CONTEXT_LENGTH_ERROR_PHRASES = (
     "context length exceeded",
     "context_length_exceeded",
     "maximum context length",
+    "model's context length",
     "`inputs` tokens + `max_new_tokens`",
 )
 

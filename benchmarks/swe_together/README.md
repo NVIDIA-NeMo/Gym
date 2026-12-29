@@ -129,10 +129,33 @@ simulator activity view require baseline qualification before score comparisons.
 The grading boundary is the initial working directory and repositories discovered
 at setup, including ignored/binary files, Git state, links and deletions. A trusted
 helper seals a checksum-verified archive; the fresh judge sandbox restores it
-from a separate read-only shared mount. Only manifests and receipts cross the
-controller. OS/package changes outside those roots and live services are excluded.
+from a separate read-only shared mount. Normally only manifests and receipts cross
+the controller; accepted judge refusals also retain the sealed archive. OS/package changes outside those roots and live services are excluded.
 The judge receives the withheld rubric/tests after replication and closes before
 the verdict is read. See [environment details](../../environment_servers/swe_together/README.md).
+
+## Judge refusals
+
+Version 0.2.0 keeps all 109 tasks and attempts their verification. The recipe sets
+`swe_together.environment_servers.swe_together.accept_judge_refusals: true`.
+When no verdict exists and the closed judge invocation reports a structured
+`refusal`, the result has `reward: 0`, `mask_sample: true`, and
+`evaluation_completed: false`. Its explicit `evaluation_exclusion` receipt makes
+it settled for completion and recovery and excludes it from the grading health
+and score denominators. The aggregate reports `excluded` separately from `graded`.
+Candidate trajectory, capture and cleanup checks still apply. A valid verdict
+wins over a refusal marker; HTTP errors, invalid verdicts and judge time/turn
+limits remain recoverable failures.
+
+Before accepting a refusal, the controller retains a checksum-verified
+`submission/state.tar.gz` beside the existing manifest and writes
+`regrade-task.json` with the pinned source revision, task and scoring profiles.
+The archive includes ignored and binary files, Git state and deletions; it
+survives sandbox cleanup so a future judge can grade the saved submission.
+Failure to retain it remains a judge failure. Keep the episode artifact directory
+with the rollout records. This does not automatically regrade historical runs or
+add a regrade command. Custom configurations default to refusal recovery unless
+they explicitly enable this policy.
 
 ## Smoke qualification
 
@@ -147,7 +170,8 @@ python -m benchmarks.swe_together.check_smoke \
   --output "$SWE_TOGETHER_WORK_DIR/smoke-health.json"
 ```
 
-The checker requires each of the 109 tasks exactly once, valid frozen-goal grading,
+The checker requires each of the 109 tasks exactly once, valid frozen-goal grading
+or an accepted refusal with a retained submission,
 interaction measurements, ordered activations, a stable native conversation,
 submission replication and confirmed agent/sandbox cleanup. Retain failures and
 all attempt provenance. Smoke health is distinct from benchmark accuracy and

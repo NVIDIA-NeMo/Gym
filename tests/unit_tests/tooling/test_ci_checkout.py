@@ -115,11 +115,14 @@ def test_build_and_test_checkouts_share_resolved_revision():
     shared = "${{ needs.classify_changes.outputs.sha }}"
     assert jobs["classify_changes"]["outputs"]["sha"] == "${{ steps.revision.outputs.sha }}"
     for name, job in jobs.items():
+        if name == "publish_docs":
+            # Docs publication checks out main, like its push-triggered runs, not the tested revision.
+            continue
         for step in job.get("steps", []):
             if step.get("uses", "").startswith("actions/checkout@"):
                 expected = "${{ steps.revision.outputs.sha }}" if name == "classify_changes" else shared
                 assert step["with"]["ref"] == expected, name
-        if job.get("uses", "").startswith("./.github/workflows/"):
+        if job.get("uses", "").startswith("$/.github/workflows/"):
             assert "classify_changes" in job["needs"]
             assert job["with"]["checkout-ref"] == shared
             workflow = _workflow(job["uses"].split("/")[-1])

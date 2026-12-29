@@ -10,7 +10,7 @@ from dataclasses import replace
 import pytest
 from fastapi.testclient import TestClient
 from scripts.harness_conformance.episode import _settings
-from scripts.harness_conformance.probes import ANSWER, PiProbe, Probe
+from scripts.harness_conformance.probes import ANSWER, OpenCodeCompactionProbe, PiProbe, Probe
 from scripts.harness_conformance.scenarios import SCENARIOS
 
 
@@ -182,6 +182,40 @@ def test_miniswe_finishes_using_native_submission_sentinel(tmp_path):
     assert execution.returncode == 0
     assert execution.stdout == f"COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n{ANSWER}\n"
     assert probe.finished and probe.finish_call["id"] == call["call_id"]
+
+
+@pytest.mark.parametrize("evidence", ["matched", "command_only", "wrong_call", "outside_transcript", "policy_request"])
+def test_opencode_summary_witness_requires_matching_call_and_output(tmp_path, evidence):
+    scenario = SCENARIOS_BY_NAME["context_compaction"]
+    probe = OpenCodeCompactionProbe(scenario, tmp_path, responses=[{"kind": "summary"}])
+    name, arguments, _ = probe._tool(
+        {
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "bash", "parameters": {"properties": {"command": {"type": "string"}}}},
+                }
+            ]
+        }
+    )
+    call = probe.tool_calls[0]
+    execution = subprocess.run(arguments["command"], shell=True, capture_output=True, text=True, check=True)
+    invocation = f"[Assistant tool call]: {name}({json.dumps(arguments, separators=(',', ':'))})"
+    result = f"[Tool result]: {execution.stdout}"
+    if evidence == "wrong_call":
+        invocation = "[Assistant tool call]: bash({})"
+    if evidence == "policy_request":
+        probe.responses = [{"kind": "final"}]
+    lines = ["<conversation>", invocation]
+    if evidence != "command_only" and evidence != "outside_transcript":
+        lines.append(result)
+    lines.append("</conversation>")
+    if evidence == "outside_transcript":
+        lines.extend([invocation, result])
+    probe._observe_tool_results({"messages": [{"role": "user", "content": "History:\n" + "\n".join(lines)}]})
+    assert call["executed"]
+    assert call["result_seen"] is (evidence == "matched")
+    assert call["outputs"] == ([execution.stdout] if evidence == "matched" else [])
 
 
 def test_pi_overflow_preserves_error_and_resumes_scripted_replies(tmp_path):

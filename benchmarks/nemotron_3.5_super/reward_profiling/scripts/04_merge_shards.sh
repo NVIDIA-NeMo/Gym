@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # 04 - Unshard: concatenate every shard's rollouts back into the parent sweep.
 #
 # Run after individually-launched shards, or before resharding. 03_run_sharded.sh does it for you.

@@ -14,8 +14,10 @@ from pathlib import Path
 from string import ascii_letters, digits
 from typing import Iterator
 
+from nemo_gym.trajectory.row_media import restore_row_media, row_media_dirs
+
 from . import __version__
-from .checker import NAMES, PROFILE, EvidenceScope, inspect_record
+from .checker import NAMES, PROFILE, EvidenceScope, PayloadsUnresolved, inspect_record, unresolved_payload_refs
 from .contracts import SCHEMA_VERSION
 
 
@@ -44,6 +46,21 @@ def digest_file(path: Path) -> str:
 
 def _json(value: object) -> str:
     return json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n"
+
+
+def _with_resolved_payloads(record: dict, capture_dirs: list[Path]) -> dict:
+    """``record`` with the model-call requests it keeps by reference read back from ``capture_dirs``.
+
+    A row without references, or a run without a capture dir, is returned as it is; references that stay
+    unresolved make ``inspect_record`` refuse the row with the capture lines it could not read.
+    """
+    trajectory = record.get("ng_trajectory")
+    if not capture_dirs or not isinstance(trajectory, dict) or not unresolved_payload_refs(record):
+        return record
+    # Lazy: the capture reader pulls in the model-server stack, which inline rows never need.
+    from nemo_gym.rollouts.model_calls import resolve_model_call_payloads
+
+    return {**record, "ng_trajectory": resolve_model_call_payloads(trajectory, capture_dirs)}
 
 
 def inspect_bundle(
@@ -75,10 +92,17 @@ def inspect_bundle(
             )
         bundle = matches[0]
     sources = [bundle]
+    # Images a row keeps by reference (`row_media: reference`) come back from the capture dir given, or from the
+    # directories the run's saved config names; requests it keeps by reference only from the capture dir given, whose
+    # capture files are part of this report's sources.
+    media_capture_dirs = [capture_dir] if capture_dir is not None else row_media_dirs(bundle)[0]
+    capture_dirs: list[Path] = []
     if capture_dir is not None:
         if not capture_dir.is_dir():
             raise ValueError("capture directory does not exist")
         sources.extend(sorted(capture_dir.glob("*.capture.*")))
+        # Rows written with `model_call_payloads: reference` get their requests back from it before inspection.
+        capture_dirs.append(capture_dir)
     hashes = {str(path.resolve()): digest_file(path) for path in sources}
     checker_sources = sorted(Path(__file__).parent.glob("*.py"))
     checker_hash = hashlib.sha256("".join(digest_file(p) for p in checker_sources).encode()).hexdigest()
@@ -98,7 +122,17 @@ def inspect_bundle(
     try:
         with (temporary / "evidence_results.jsonl").open("w") as handle:
             for line, record in json_rows(bundle):
-                result = inspect_record(record, source=f"{bundle.name}:{line}", scope=scope)
+                record = _with_resolved_payloads(record, capture_dirs)
+                # A row written with `row_media: reference` gets its images back from the run's blob directories.
+                # Each blob is checked against the SHA-256 the row names, so the rollouts file's hash in `sources`
+                # binds the media too: other or changed media fails here instead of reusing this report id.
+                record = restore_row_media(
+                    record, capture_dirs=media_capture_dirs, rollouts_dir=bundle.parent, in_place=True
+                )
+                try:
+                    result = inspect_record(record, source=f"{bundle.name}:{line}", scope=scope)
+                except PayloadsUnresolved as exc:
+                    raise PayloadsUnresolved(f"{bundle.name}:{line}: {exc}") from exc
                 count += 1
                 passing_records += result["verdict"] == "fulfilled"
                 for key, verdict in result["evidence"].items():
@@ -263,7 +297,10 @@ def main(argv: list[str] | None = None) -> int:
     inspect.add_argument(
         "--capture-dir",
         type=Path,
-        help="include capture sidecars in input provenance; checks use designated rollout fields",
+        help=(
+            "the run's model_call_capture_dir: its capture files join the input provenance, and rows that keep "
+            "model-call requests by reference (model_call_payloads) are resolved from it before the checks"
+        ),
     )
     inspect.add_argument("--profile", choices=[PROFILE], default=PROFILE)
     matrix = subparsers.add_parser("matrix")
@@ -300,8 +337,15 @@ def main(argv: list[str] | None = None) -> int:
         print(destination / "harness_evidence.md")
         return 0 if all(row["verdict"] == "fulfilled" for row in result["harnesses"].values()) else 1
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
-        print(f"checker_error ({type(exc).__name__}); no matrix published")
+        print(f"{_checker_error(exc)}; no matrix published")
         return 2
+
+
+def _checker_error(exc: BaseException) -> str:
+    """The error line: the type only, except for a refusal whose reason says what to do (it holds no payload)."""
+    if isinstance(exc, PayloadsUnresolved):
+        return f"checker_error ({type(exc).__name__}): {exc}"
+    return f"checker_error ({type(exc).__name__})"
 
 
 def run_inspection(
@@ -318,7 +362,7 @@ def run_inspection(
             bundle, output=output, profile=profile, capture_dir=capture_dir, scope=scope
         )
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
-        print(f"checker_error ({type(exc).__name__}); no report published")
+        print(f"{_checker_error(exc)}; no report published")
         return 2
     print(f"{summary['verdict']}: {destination / 'evidence_summary.json'}")
     return 0 if summary["verdict"] == "fulfilled" else 1

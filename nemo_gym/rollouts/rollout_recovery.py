@@ -47,6 +47,8 @@ from nemo_gym.core.failure_kinds import (
     AGENT_ROUTE_FAILED,
     AGENT_TIMEOUT,
     COLLECTION_RESUME_REFUSED,
+    ENVIRONMENT_SERVER_FAILED,
+    ENVIRONMENT_SERVER_TIMEOUT,
     JUDGE_FAILED,
     JUDGE_FAILURE_KINDS,
     JUDGE_UNPARSEABLE,
@@ -66,6 +68,8 @@ from nemo_gym.core.failure_kinds import (
     is_server_status,
 )
 from nemo_gym.core.outcome_policy import OutcomeAction
+from nemo_gym.data.tasks.harbor.materialize import AGENT_TIMEOUT_METADATA_KEY
+from nemo_gym.data.tasks.harbor.materialize import ENVIRONMENT_SERVER_IMPL as HARBOR_ENVIRONMENT_SERVER
 from nemo_gym.utils.path_utils import (
     attempt_extension_path_for,
     failures_path_for,
@@ -181,6 +185,13 @@ def is_answered_agent_deadline(
 COLLECTED_MODEL_CALLS_KEY = "_ng_collected_model_calls"
 # Faulted model calls own an agent's deadline when they took at least this share of its window.
 AGENT_TIMEOUT_FAULT_SHARE = 0.25
+# What marks a graded Harbor result its agent's own deadline cut (``is_graded_agent_deadline``), beside the Harbor
+# environment server type collection stamps on the row (``_ng_result_type``): the ``stop_reason`` the agent reports in
+# the response's metadata, and the key an operator's rollout stop adds beside it (``ROLLOUT_STOP_METADATA_KEY`` in
+# ``nemo_gym.agents.base_responses_api_agent``, spelled here because that module loads the agent server).
+WALL_TIME_STOP_REASON = "wall_time"
+ROLLOUT_STOP_MARKER = "ng_rollout_stop"
+AGENT_OUTCOME_MARKER = "ng_agent_outcome"
 # Capture error categories of a server-side failure: a 5xx class reply or an upstream error event, and a connection
 # that failed. ``timeout``, ``cancelled``, ``stream_truncated`` and client errors are not: a slow model is the model's
 # result under its time limit, and the agent's own deadline cancels the call it was waiting on.
@@ -195,9 +206,10 @@ _MATERIAL_CALL_FAILURE_KINDS = frozenset(
 def captured_model_calls(row: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The row's captured model calls in capture order, each reduced to the facts a server fault is read from.
 
-    ``status_code``, ``upstream_status_code``, ``error_category``, ``failure_events`` (each failure-report event's
-    ``failure_kind`` and ``http_status``), ``started_at`` and ``duration_ms``. Read from the collector's projection
-    when the row is one, else from ``ng_model_call_capture.calls``, else from ``ng_trajectory.model_calls``.
+    ``status_code``, ``upstream_status_code``, ``local_status_code``, ``error_category``, ``failure_events`` (each
+    failure-report event's ``failure_kind`` and ``http_status``), ``started_at`` and ``duration_ms``. Read from the
+    collector's projection when the row is one, else from ``ng_model_call_capture.calls``, else from
+    ``ng_trajectory.model_calls``.
     """
     collected = row.get(COLLECTED_MODEL_CALLS_KEY)
     if isinstance(collected, list):
@@ -220,6 +232,7 @@ def captured_model_calls(row: Mapping[str, Any]) -> list[dict[str, Any]]:
             {
                 "status_code": meta.get("status_code"),
                 "upstream_status_code": meta.get("upstream_status_code"),
+                "local_status_code": meta.get("local_status_code"),
                 "error_category": meta.get("error_category"),
                 "failure_events": [
                     {
@@ -318,7 +331,7 @@ def is_server_fault_call(
     if any(
         classify_failure(failure_kind=None, http_status=call.get(key), config=classification)
         == FailureClass.EVALUATION
-        for key in ("status_code", "upstream_status_code")
+        for key in ("status_code", "upstream_status_code", "local_status_code")
     ):
         return True
     category = call.get("error_category")
@@ -340,11 +353,15 @@ def _number(value: Any) -> float | None:
 
 
 def _material_model_call_faults(
-    row: Mapping[str, Any], *, classification: FailureClassificationConfig | None = None
+    row: Mapping[str, Any],
+    *,
+    classification: FailureClassificationConfig | None = None,
+    window_s: float | None = None,
 ) -> bool:
     """Whether server-faulted model calls own the window: the agent's last call faulted, or faulted calls took at
-    least ``AGENT_TIMEOUT_FAULT_SHARE`` of it. The window is the attempt's recorded elapsed time, else the span of its
-    captured calls; an early fault that a retry recovered within a long window is the model's time, not ours."""
+    least ``AGENT_TIMEOUT_FAULT_SHARE`` of it. The window is ``window_s`` when given (the agent's own time limit),
+    else the attempt's recorded elapsed time, else the span of its captured calls; an early fault that a retry
+    recovered within a long window is the model's time, not ours."""
     calls = captured_model_calls(row)
     if not calls:
         return False
@@ -362,7 +379,7 @@ def _material_model_call_faults(
     )
     if not faulted:
         return False
-    elapsed = _number(row.get("_ng_elapsed_s")) or observed_elapsed(dict(row))
+    elapsed = window_s or _number(row.get("_ng_elapsed_s")) or observed_elapsed(dict(row))
     if elapsed:
         window_ms = elapsed * 1000
     else:
@@ -405,24 +422,92 @@ def _sandbox_or_tool_fault(
     return False
 
 
+# ``AgentOutcome(failure_kind="agent_timeout")`` as JSON, with or without its unset ``status_code``; the evidence
+# collector keeps exactly these and writes the first.
+_AGENT_TIMEOUT_OUTCOMES = ({"failure_kind": AGENT_TIMEOUT}, {"failure_kind": AGENT_TIMEOUT, "status_code": None})
+
+
+def _reports_agent_deadline(metadata: Mapping[str, Any]) -> bool:
+    """Whether response metadata names the agent's own deadline: ``stop_reason: wall_time`` (Terminus 2), or an
+    ``ng_agent_outcome`` of ``agent_timeout`` and nothing else (harnesses that report their limit through
+    ``report_outcome``)."""
+    if metadata.get("stop_reason") == WALL_TIME_STOP_REASON:
+        return True
+    try:
+        outcome = json.loads(metadata.get(AGENT_OUTCOME_MARKER) or "null")
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return outcome in _AGENT_TIMEOUT_OUTCOMES
+
+
+def agent_time_limit_s(metadata: Mapping[str, Any]) -> float | None:
+    """The agent's own time limit as its harness echoed it in the response metadata (``agent_timeout_sec``, the
+    effective budget the run was held to): a positive, finite number of seconds, as a number or its string form;
+    ``None`` when the harness echoed none or something else."""
+    raw = metadata.get(AGENT_TIMEOUT_METADATA_KEY)
+    if type(raw) not in (str, int, float):
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def is_graded_agent_deadline(row: Mapping[str, Any]) -> bool:
+    """Whether a graded Harbor result is what an agent left when its own deadline cut it.
+
+    Harbor's verifier grades the sandbox such a run left and writes a valid reward with no ``failure_kind``, so only
+    the response tells: it is ``incomplete`` and its metadata names the deadline (``_reports_agent_deadline``), with
+    no operator's rollout stop marked beside it (``ROLLOUT_STOP_METADATA_KEY``), which ends a run the same way but on
+    purpose. The row is unmasked, graded and names no failure: no selected failure event, no
+    failure kind and no applied decision. It is a single-turn episode (no ``turn_reward_strategy``): a multi-step
+    episode's reward rolls up its steps, each under its own time limit, while its model calls span every step, so a
+    fault an earlier step recovered from would be read against the last step's deadline.
+    """
+    reward, response = row.get("reward"), row.get("response")
+    metadata = response.get("metadata") if isinstance(response, Mapping) else None
+    return (
+        row.get("_ng_result_type") == HARBOR_ENVIRONMENT_SERVER
+        and row.get("turn_reward_strategy") is None
+        and row.get("mask_sample") is not True
+        and type(reward) in (int, float)
+        and math.isfinite(reward)
+        and "_ng_failure_id" not in row
+        and _row_failure_kind(row) is None
+        and applied_failure_class(row) is None
+        and isinstance(metadata, Mapping)
+        and response.get("status") == "incomplete"
+        and _reports_agent_deadline(metadata)
+        and ROLLOUT_STOP_MARKER not in metadata
+    )
+
+
 def is_infrastructure_agent_timeout(
     row: Mapping[str, Any], *, classification: FailureClassificationConfig | None = None
 ) -> bool:
-    """Whether an ``agent_timeout`` row's window held a recorded server-side fault: the evaluation's failure.
+    """Whether an agent timeout's window held a recorded server-side fault: the evaluation's failure.
 
-    The row (a failure row, or a graded result such as Harbor's) names ``agent_timeout`` and either recorded a sandbox
-    or tool-server failure event (``_sandbox_or_tool_fault``), or its captured model calls show a server fault
-    (``is_server_fault_call``) that owns the window (``_material_model_call_faults``). A clean agent timeout stays the
-    model's result under the benchmark's time limit. Read from saved rows alone, so it applies to existing runs.
+    The row is a failure row or a graded result that names ``agent_timeout``, or a graded Harbor result its agent's
+    own deadline cut (``is_graded_agent_deadline``), and either recorded a sandbox or tool-server failure event
+    (``_sandbox_or_tool_fault``), or its captured model calls show a server fault (``is_server_fault_call``) that owns
+    the window (``_material_model_call_faults``). A clean agent timeout stays the model's result under the benchmark's
+    time limit. Read from saved rows alone, so it applies to existing runs.
+
+    A graded Harbor deadline's window is the agent's own time limit (``agent_time_limit_s``) when its harness echoed
+    one: the episode's elapsed time also holds the sandbox's start and the verifier's run, which would otherwise
+    decide whether the same faults count. A row without it falls back to the elapsed time.
     """
     applied = applied_failure_class(row)
     if applied is not None:
         if row.get("failure_outcome_action") in (OutcomeAction.COUNT_AS_ZERO, OutcomeAction.FAIL):
             return False
         return _row_failure_kind(row) == AGENT_TIMEOUT and applied == FailureClass.EVALUATION
-    return _row_failure_kind(row) == AGENT_TIMEOUT and (
+    graded_deadline = is_graded_agent_deadline(row)
+    window_s = agent_time_limit_s(row["response"]["metadata"]) if graded_deadline else None
+    return (_row_failure_kind(row) == AGENT_TIMEOUT or graded_deadline) and (
         _sandbox_or_tool_fault(row, classification=classification)
-        or _material_model_call_faults(row, classification=classification)
+        or _material_model_call_faults(row, classification=classification, window_s=window_s)
     )
 
 
@@ -599,7 +684,7 @@ def has_unclassified_execution_failure(row: Mapping[str, Any]) -> bool:
             return True
         if (
             event.get("boundary") == "environment"
-            and event.get("failure_kind") == "environment_server_failed"
+            and event.get("failure_kind") in {ENVIRONMENT_SERVER_FAILED, ENVIRONMENT_SERVER_TIMEOUT}
             and event.get("operation") == "episode.deadline"
         ):
             # The relay stopped waiting; the agent may already have generated an answer.
@@ -658,6 +743,8 @@ _COLLECTION_OPTIONS = frozenset(
         # How long a refused /run is resent: dispatch tuning, not a task setting. It is in ``_ADDED_COLLECTION_DEFAULTS``
         # too, so a run saved with it in its digest still resumes.
         "dispatch_connect_grace_s",
+        # A run-stop threshold, not a task setting. In ``_ADDED_COLLECTION_DEFAULTS`` too, for the same reason.
+        "environment_protocol_violation_stop_after",
         # Timing/queue reports observe the run; they do not change task execution.
         "dispatch_start_report_within_s",
         "dispatch_start_report_min_fraction",
@@ -1100,7 +1187,10 @@ _LEGACY_SUBSET_LIMIT = 10
 # Collection settings added after a run could have been saved, with the default each had on release. They are left out
 # of the digest (``_COLLECTION_OPTIONS``), but a Gym that had them recorded them, so a run saved by it carries them in
 # its digest. A setting with a default must not change the resume fingerprint of a run saved before it existed.
-_ADDED_COLLECTION_DEFAULTS: dict[str, float] = {"dispatch_connect_grace_s": 60.0}
+_ADDED_COLLECTION_DEFAULTS: dict[str, int | float] = {
+    "dispatch_connect_grace_s": 60.0,
+    "environment_protocol_violation_stop_after": 3,  # an int, as recorded: 3.0 would be another digest
+}
 
 
 def _earlier_collection_forms(identity: dict, config: Mapping[str, Any]) -> Iterator[dict]:
@@ -1246,6 +1336,9 @@ _SEMANTIC_ASSET_PATH = re.compile(r"(^|_)(prompt|prompts|template|templates|rubr
 
 def _is_semantic(key: str) -> bool:
     segments = key.split(".")
+    # A collection option may change on resume; an identity saved before it left the digest can still hold it.
+    if len(segments) == 2 and segments[0] == "collection" and segments[1] in _COLLECTION_OPTIONS:
+        return False
     # A credential is redacted, so only its presence can differ; the key used does not change what is measured.
     if any(is_credential_name(segment) for segment in segments):
         return False

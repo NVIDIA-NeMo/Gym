@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Terminal-Bench 2.1 with Atom (nooa_atom.gym:AtomHarness), run through the Harbor environment server. It is
+# nooa.yaml with another agent class: the same tasks, sandbox, time limits and grading. Atom runs under its
+# benchmark policy, which AtomHarness requires in a Gym run.
+harbor_target: terminal_bench_2_1
+config_paths:
+- responses_api_agents/nooa_agent/configs/nooa_agent.yaml
+
+nooa_environment_server: null
+
+nooa_agent:
+  responses_api_agents:
+    nooa_agent:
+      agent: nooa_atom.gym:AtomHarness
+      agent_kwargs:
+        turn_method: handle_batch
+        # NOOA's benchmark policy: no done-reflection, no session titles or renames; a per-rollout receipt.
+        benchmark_policy: no_reflection_no_titles_v1
+        experimental_done_reflection: false
+        benchmark_allow_session_titles: false
+        # Stated, so that a run does not depend on a default: a snapshot of the live context blocks is
+        # appended to the history every five turns.
+        render_config:
+          live_context: {kind: append, every_n_turns: 5}
+      execution_mode: sandboxed
+      # Keep Atom's session databases with the rollout's artifacts (<artifacts_dir>/<rollout_id>/sessions/), so
+      # a session can be inspected after the run. Without it they are removed with the sandbox.
+      artifact_sessions: true
+      # As in nooa.yaml: a sandbox killed at its memory limit is scored 0, not retried.
+      report_agent_sandbox_oom: true
+
+num_repeats: 8

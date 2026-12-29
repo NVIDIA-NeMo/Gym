@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Install hermes_agent deps into $DEPS_DIR (mounted read-only at /agent_deps_mount).
 set -euo pipefail
 set -x

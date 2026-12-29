@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # PinchBench runner image: Node 22 + OpenClaw + python/uv.
 #
 # The PinchBench skill is NOT vendored in this repo. At build time we clone it at a

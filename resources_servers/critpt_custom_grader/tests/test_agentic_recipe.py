@@ -96,7 +96,11 @@ def test_agentic_dataset_uses_resources_schema_and_environment_route(monkeypatch
     dataset.jsonl_fpath = str(local_input)
     dataset.prompt_config = ROOT / "prompts" / "agentic.yaml"
     prepared = TrainDataProcessor()._collate_samples_single_type(
-        "benchmark", [owner], task_data_validation="error", output_dir=tmp_path / "prepared"
+        "benchmark",
+        [owner],
+        task_data_validation="error",
+        output_dir=tmp_path / "prepared",
+        routed_tasksets=resolved.environment_server_routes.keys(),
     )
     rows = [json.loads(line) for line in prepared[0].read_text().splitlines()]
     assert len(rows) == 5
