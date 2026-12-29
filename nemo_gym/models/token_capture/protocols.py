@@ -195,11 +195,20 @@ class LineageResolver(Protocol):
     """
 
     async def resolve(
-        self, rollout_id: str, request_items: list[dict], *, identity: CallIdentity
+        self,
+        rollout_id: str,
+        request_items: list[dict],
+        *,
+        identity: CallIdentity,
+        match_responses_reasoning: bool | None = False,
     ) -> LineageResolution:
         """Return whether the request is a root, resolved, or unresolved.
 
-        ``request_items`` are the unmodified harness items.
+        Forward the original ``request_items`` and ``match_responses_reasoning`` to ``RolloutLineage.resolve``.
+        True matches the ``capture_responses_turns`` projection. A different stored setting in the same scope
+        yields ``UNRESOLVED`` with reason ``match_responses_reasoning_mismatch``. Chat and converted Messages
+        pass None and normally use raw matching. Reject that lookup if a Responses call in the scope used
+        True and the projection would change the history. Gym omits the keyword when the setting is off.
         ``identity`` names the caller: only calls of the request's own lineage scope (its agent instance and model
         server) can be its parent. An unnamed agent passes an identity that carries its model server.
         A request whose only match was served by another model server for the same agent instance is a root

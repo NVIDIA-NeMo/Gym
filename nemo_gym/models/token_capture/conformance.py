@@ -130,7 +130,8 @@ async def run_conformance(
     """Run the ordered contract checks and return the names that passed.
 
     Raise ``ConformanceError`` on the first failure.
-    Lineage checks are skipped without a ``lineage_factory``.
+    Lineage checks are skipped without a ``lineage_factory``. A resolver without the optional
+    ``match_responses_reasoning`` keyword triggers a ``ConformanceWarning`` after the required checks pass.
     The ``begin_call`` and ``record_engine_refusal`` checks are skipped when the sink lacks the extension.
     A sink that implements ``begin_call`` without ``record_engine_refusal`` passes with a
     ``ConformanceWarning`` for the skipped check: a call the engine refuses then leaves its
@@ -193,6 +194,23 @@ async def run_conformance(
             except Exception as error:  # noqa: BLE001 - a raising backend is a conformance failure, not a crash.
                 raise ConformanceError(name, f"unexpected {type(error).__name__}: {error}") from error
             passed.append(name)
+        if lineage_factory is not None:
+            resolver = lineage()
+            try:
+                await resolver.resolve(
+                    f"{rollout_id}-responses-keyword", _REQUEST, identity=_IDENTITY, match_responses_reasoning=None
+                )
+            except TypeError as error:
+                # A resolver with the original signature still works when the server setting is off.
+                if "match_responses_reasoning" not in str(error):
+                    raise ConformanceError("match_responses_reasoning", str(error)) from error
+                warnings.warn(
+                    ConformanceWarning(
+                        "match_responses_reasoning",
+                        f"{type(resolver).__name__}.resolve must accept match_responses_reasoning "
+                        "before enabling it on the model server",
+                    )
+                )
     finally:
         for closable in closables:
             await closable.close()

@@ -393,7 +393,9 @@ The finalizer writes only one build into `result`: the build of the primary agen
 
 A lost call masks only the agent instance that made it. A capture failure that cannot be placed on one agent instance masks every build of the episode: a mark with no identity, a conflicting write, or a failure with no agent instance in an episode that names them.
 
-A custom lineage store receives the caller's identity on every call: `resolve(rollout_id, request_items, *, identity)` and, for a capture ledger, `has_rows(rollout_id, *, identity)`. It must search only the calls of that identity's agent instance and model server. A store that does not accept the keyword raises `TypeError` on every call: under worker custody the model call fails, and under local capture every continuation is recorded as unresolved, so multi-call rollouts are masked. The conformance kit in the next section checks that `resolve` accepts and honors the identity.
+A custom lineage store receives the caller's identity on every call: `resolve(rollout_id, request_items, *, identity, match_responses_reasoning=False)` and, for a capture ledger, `has_rows(rollout_id, *, identity)`. It must search only the calls of that identity's agent instance and model server. A store that does not accept the keyword raises `TypeError` on every call: under worker custody the model call fails, and under local capture every continuation is recorded as unresolved, so multi-call rollouts are masked. The conformance kit in the next section checks that `resolve` accepts and honors the identity.
+
+For fingerprint matching, a model server with `match_responses_reasoning` enabled passes `True` for Responses and `None` for Chat Completions or converted Messages. Forward the original items and the keyword to `RolloutLineage.resolve`. A Chat or Messages echo that would hide a reasoning turn or empty reply in a shared Responses history must fail with `match_responses_reasoning_mismatch`. Gym omits the keyword when the setting is off. The conformance kit warns if the resolver lacks the keyword.
 
 ### Check a custom transport
 

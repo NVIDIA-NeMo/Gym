@@ -21,7 +21,11 @@ from nemo_gym.models.token_capture.completion import (
 from nemo_gym.models.token_capture.config import ExternalStagingBackend
 from nemo_gym.models.token_capture.fingerprint import FINGERPRINT_VERSION, assistant_fingerprint
 from nemo_gym.models.token_capture.protocols import CAPTURE_REFUSAL_HEADER, CaptureLedger
-from nemo_gym.models.token_capture.reasoning import capture_chat_tool_turns, hermes_alias_lookup
+from nemo_gym.models.token_capture.reasoning import (
+    capture_chat_tool_turns,
+    capture_responses_turns,
+    hermes_alias_lookup,
+)
 from nemo_gym.models.token_capture.records import (
     TOKEN_FIELDS,
     response_finish_reason,
@@ -378,7 +382,10 @@ class _BaseExternalCaptureHandler(ABC):
         )
         # Keep the served reply and its output witnesses intact for attribution.
         alias_fingerprint = alias_context_digest = ""
-        if context.match_chat_tool_reasoning:
+        if context.match_responses_reasoning:
+            request_items = capture_responses_turns(request_items)
+            match_response_items = capture_responses_turns(response_items)
+        elif context.match_chat_tool_reasoning:
             request_items = capture_chat_tool_turns(request_items)
             match_response_items = capture_chat_tool_turns(response_items)
             replay_items = capture_chat_tool_turns(replay_items)
@@ -459,6 +466,7 @@ class _BaseExternalCaptureHandler(ABC):
             staging_chain=() if context.parent_resolution_mode == "source_history" else tuple(child_staging_chain),
             request_items=request_items,
             response_items=match_response_items,
+            match_responses_reasoning=context.match_responses_reasoning,
             alias_lookup_fingerprint=alias_fingerprint or None,
             alias_lookup_context_digest=alias_context_digest or None,
         )

@@ -137,6 +137,9 @@ class CaptureContext:
     parent_resolution_mode: ParentResolutionMode = "fingerprint"
     allow_system_suffix: bool = False
     match_chat_tool_reasoning: bool = False
+    # None marks a non-Responses call that cannot establish or contradict a Responses lookup mode.
+    match_responses_reasoning: bool | None = False
+    from_anthropic_messages: bool = False
     match_hermes_parallel_tool_ids: bool = False
     # Stamped once when the middleware admits the call. The ledger row reuses
     # this value on every commit retry so idempotent re-records stay
@@ -284,7 +287,11 @@ async def resolve_parent(request_messages: list | None) -> None:
         await _admit_candidate(context, request_messages)
         return
     try:
-        if not assistant_fingerprint(request_messages):
+        # A reasoning-only echo can look like a root to a worker using the default matcher.
+        if not assistant_fingerprint(request_messages) and not (
+            (context.lineage_store is not None or context.match_responses_reasoning)
+            and any(item.get("type") == "reasoning" for item in request_messages)
+        ):
             context.parent_resolution = LineageResolution(ParentResolutionStatus.ROOT)
         elif context.lineage_store is None:
             context.parent_resolution = LineageResolution(
@@ -302,14 +309,17 @@ async def resolve_parent(request_messages: list | None) -> None:
                     "and multi-call rollouts will be masked (allow_unresolved_continuations is set)."
                 )
         else:
+            # Older resolvers need no additional keyword when the feature is disabled.
+            mode = context.match_responses_reasoning
+            lookup = {"match_responses_reasoning": mode} if mode is not False else {}
             context.parent_resolution = await context.lineage_store.resolve(
-                context.capture_key, request_messages, identity=context.identity
+                context.capture_key, request_messages, identity=context.identity, **lookup
             )
             if context.match_hermes_parallel_tool_ids and context.parent_resolution.reason == "no_match":
                 alias_messages = capture_chat_tool_turns(context.request_items, match_hermes_parallel_tool_ids=True)
                 if alias_messages != request_messages:
                     context.parent_resolution = await context.lineage_store.resolve(
-                        context.capture_key, alias_messages, identity=context.identity
+                        context.capture_key, alias_messages, identity=context.identity, **lookup
                     )
         _count_resolution(context.parent_resolution.status.value)
     except Exception as error:
@@ -736,6 +746,7 @@ async def capture_tokens(
                 entry,
                 list(request_messages),
                 match_chat_tool_reasoning=context.match_chat_tool_reasoning,
+                match_responses_reasoning=context.match_responses_reasoning,
                 match_hermes_parallel_tool_ids=context.match_hermes_parallel_tool_ids,
             )
     except Exception:
