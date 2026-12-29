@@ -236,6 +236,22 @@ async def test_pinned_cli_replay_and_proactive_compaction(
         )
         transcript = destination / "main/sessions/replay-regression.jsonl"
         items = parse_openclaw_session(transcript.read_text())
+        from nemo_gym.config import ModelServerRef
+        from nemo_gym.trajectory import ToolCallObservation
+        from responses_api_agents.openclaw_agent.observability import build_openclaw_observations
+
+        observations = build_openclaw_observations(
+            "replay-regression",
+            items,
+            parse_openclaw_session_events(transcript.read_text()),
+            transcript_available=True,
+            model_ref=ModelServerRef(type="responses_api_models", name="policy"),
+            agent_instance="openclaw.test",
+        )
+        tools = [record for record in observations.records if isinstance(record, ToolCallObservation)]
+        assert [t.model_call_ref.response_id for t in tools] == [f"chatcmpl-replay-{i}" for i in range(3)]
+        assert len({t.span_id for t in tools}) == 3
+        assert all(t.timings[0].clock_domain and t.timings[0].duration_source == "reported" for t in tools)
         assert (
             _retained_model_response_id(
                 parse_openclaw_session_events(transcript.read_text()),

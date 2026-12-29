@@ -22,6 +22,7 @@ _COMPRESSED_TOKENS_ATTR = "last_prompt_tokens"
 _COMPACTION_MESSAGES_ARG = "messages"
 _COMPACTION_INPUT_TOKENS_ARG = "approx_tokens"
 _SUMMARY_CALL_FUNCTION = "call_llm"
+_TOOL_REQUESTS_METHOD = "_uniquify_tool_call_ids"
 COMPRESSION_TASK = "compression"
 
 # Exported result field -> Hermes session counter; shared with sandbox_runner.py.
@@ -76,6 +77,18 @@ class _ObservedChildren(list):
         self.observer._child_added(child, self.parent_id)
 
 
+def _field(obj: Any, key: str) -> Any:
+    return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+
+def _requested_tool_ids(response: Any) -> set[str]:
+    """Read the selected Chat Completions choice from an SDK object or decoded JSON."""
+    choices = _field(response, "choices")
+    calls = _field(_field(choices[0], "message"), "tool_calls") if choices else None
+    ids = [_field(call, "id") for call in calls or []]
+    return {call_id for call_id in ids if isinstance(call_id, str) and call_id}
+
+
 class SandboxHermesObserver:
     """Capture raw event dictionaries for host-side validation."""
 
@@ -88,6 +101,12 @@ class SandboxHermesObserver:
         self._child_index = 0
         self._started_ticks: dict[tuple[str, str], float] = {}
         self._tools: dict[tuple[str, str], dict[str, Any]] = {}
+        self._attempts: list[dict[str, Any]] = []
+        # Per invocation: the latest response's ID and the tool IDs it requested, then the requests not yet started,
+        # each as Hermes' own call object, the ID the model sent and the response ID.
+        self._latest_response: dict[str, tuple[str | None, set[str]]] = {}
+        self._requests: dict[str, list[tuple[Any, str, str | None]]] = {}
+        self._overlapping: dict[tuple[str, str], int] = {}
         self._invocations: dict[str, dict[str, Any]] = {
             "root": {
                 "invocation_id": "root",
@@ -129,12 +148,12 @@ class SandboxHermesObserver:
     ) -> dict[str, Any]:
         self._record_conversation("root", result, error)
         with self._lock:
-            for tool in self._tools.values():
+            for tool in self._attempts:
                 if tool["status"] == "unknown":
                     tool["status"] = "incomplete"
             return {
                 "invocations": list(self._invocations.values()),
-                "tools": list(self._tools.values()),
+                "tools": list(self._attempts),
                 "compactions": list(self._compactions),
                 "gaps": list(self._gaps),
             }
@@ -146,6 +165,7 @@ class SandboxHermesObserver:
         self._chain_callback(agent, "tool_complete_callback", self._tool_completed, invocation_id)
         self._wrap_tool_execution(agent, invocation_id)
         self._wrap_model_calls(agent, invocation_id)
+        self._wrap_tool_requests(agent, invocation_id)
         self._wrap_compaction(agent, invocation_id)
 
         children = getattr(agent, "_active_children", None)
@@ -214,18 +234,58 @@ class SandboxHermesObserver:
             response = original(*args, **kwargs)
             try:
                 response_id = response.get("id") if isinstance(response, dict) else getattr(response, "id", None)
-                if isinstance(response_id, str) and response_id:
-                    with self._lock:
+                with self._lock:
+                    if isinstance(response_id, str) and response_id:
                         response_ids = self._invocations[invocation_id]["model_response_ids"]
                         if response_id not in response_ids:
                             response_ids.append(response_id)
-                else:
-                    self._gap("model_response_id_unavailable", invocation_id)
+                    else:
+                        response_id = None
+                        self._gap("model_response_id_unavailable", invocation_id)
+                    # Clear it first, so an unreadable response cannot leave the previous one in place.
+                    self._latest_response.pop(invocation_id, None)
+                    self._latest_response[invocation_id] = (response_id, _requested_tool_ids(response))
             except Exception as error:
                 self._gap("hermes_observer_error", invocation_id, f"model_response:{type(error).__name__}")
             return response
 
         agent._interruptible_api_call = call
+
+    def _wrap_tool_requests(self, agent: Any, invocation_id: str) -> None:
+        """Keep each requested call object with the ID the model sent.
+
+        Hermes renames repeated IDs here and parallel vLLM IDs right after, both in place, before the start callback.
+        The object therefore shows the callback's ID, without repeating Hermes' renaming rules.
+        """
+        original = getattr(agent, _TOOL_REQUESTS_METHOD, None)
+        if not callable(original):
+            self._gap("hermes_hook_unavailable", invocation_id, _TOOL_REQUESTS_METHOD)
+            return
+
+        def observed(tool_calls: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                with self._lock:
+                    response_id, requested = self._latest_response.get(invocation_id, (None, set()))
+                    self._requests.setdefault(invocation_id, []).extend(
+                        (call, call_id, response_id)
+                        for call in tool_calls or []
+                        if (call_id := _field(call, "id")) in requested
+                    )
+            except Exception as error:
+                self._gap("hermes_observer_error", invocation_id, f"tool_requests:{type(error).__name__}")
+            return original(tool_calls, *args, **kwargs)
+
+        setattr(agent, _TOOL_REQUESTS_METHOD, observed)
+
+    def _take_request(self, invocation_id: str, call_id: str) -> tuple[str | None, str | None]:
+        """Return the ID the model sent and its response ID, once, for the call Hermes now names ``call_id``."""
+        matches, others = [], []
+        for request in self._requests.get(invocation_id, []):
+            (matches if _field(request[0], "id") == call_id else others).append(request)
+        self._requests[invocation_id] = others
+        if len(matches) > 1:
+            self._gap("tool_model_call_ambiguous", invocation_id, call_id)
+        return matches[0][1:] if len(matches) == 1 else (None, None)
 
     def _wrap_compaction(self, agent: Any, invocation_id: str) -> None:
         original = getattr(agent, _COMPACTION_METHOD, None)
@@ -324,9 +384,8 @@ class SandboxHermesObserver:
             call_id = args[3] if len(args) > 3 else kwargs.get("tool_call_id")
             key = (invocation_id, str(call_id or ""))
             with self._lock:
-                tool = self._tools.get(key)
-                if tool is not None:
-                    tool.update(started_at=time(), timing_source="executor")
+                tool = None if key in self._overlapping else self._tools.get(key)
+            started_at = time()
             started = monotonic()
             token = self._executing_tool.set(key)
             try:
@@ -335,7 +394,15 @@ class SandboxHermesObserver:
                 self._executing_tool.reset(token)
                 if tool is not None:
                     with self._lock:
-                        tool.update(completed_at=time(), duration_ms=(monotonic() - started) * 1000)
+                        # A timeout can complete the callback while an abandoned worker
+                        # is running. Do not replace that interval with a later result.
+                        if tool["completed_at"] is None:
+                            tool.update(
+                                started_at=started_at,
+                                completed_at=time(),
+                                duration_ms=(monotonic() - started) * 1000,
+                                timing_source="executor",
+                            )
 
         agent._invoke_tool = invoke
 
@@ -345,10 +412,17 @@ class SandboxHermesObserver:
             invocation_id = f"{parent_id}.child-{self._child_index}"
             executing = self._executing_tool.get()
             spawned_by = executing[1] if executing and executing[0] == parent_id else None
+            spawned_by = spawned_by or self._running_delegations.get(parent_id)
+            parent_tool = (
+                self._tools.get((parent_id, spawned_by))
+                if spawned_by and (parent_id, spawned_by) not in self._overlapping
+                else None
+            )
             self._invocations[invocation_id] = {
                 "invocation_id": invocation_id,
                 "parent_invocation_id": parent_id,
-                "spawned_by_tool_call_id": spawned_by or self._running_delegations.get(parent_id),
+                "spawned_by_tool_call_id": spawned_by,
+                "parent_attempt": parent_tool["attempt"] if parent_tool else None,
                 "model_response_ids": [],
                 "messages": [],
                 "status": "unknown",
@@ -360,9 +434,18 @@ class SandboxHermesObserver:
         with self._lock:
             if name == "delegate_task" and key[1]:
                 self._running_delegations[invocation_id] = key[1]
-            if key in self._tools:
+            if key in self._started_ticks:
                 self._gap("duplicate_tool_call", invocation_id, key[1])
+                self._overlapping[key] = self._overlapping.get(key, 1) + 1
+                self._tools[key]["response_id"] = None
+                self._take_request(invocation_id, key[1])
+            native_id, response_id = self._take_request(invocation_id, key[1])
+            # The execution hook needs the active attempt. Keep the full history
+            # separately because the harness may reuse a native ID on a later turn.
             self._tools[key] = {
+                "attempt": len(self._attempts),
+                "response_id": response_id,
+                "native_tool_call_id": native_id if native_id != key[1] else None,
                 "invocation_id": invocation_id,
                 "tool_call_id": key[1],
                 "tool_name": str(name or "") or None,
@@ -373,23 +456,38 @@ class SandboxHermesObserver:
                 "status": "unknown",
                 "error_type": None,
             }
+            self._attempts.append(self._tools[key])
             self._started_ticks[key] = monotonic()
 
     def _tool_completed(self, invocation_id: str, call_id: Any, name: Any, args: Any, result: Any) -> None:
         key = (invocation_id, str(call_id or ""))
         with self._lock:
-            if key not in self._tools:
+            if key in self._overlapping:
+                # The callback names no attempt. Keep both starts incomplete.
+                self._overlapping[key] -= 1
+                if not self._overlapping[key]:
+                    del self._overlapping[key]
+                    self._started_ticks.pop(key, None)
+                    if self._running_delegations.get(invocation_id) == key[1]:
+                        del self._running_delegations[invocation_id]
+                return
+            waiting = any(_field(request[0], "id") == key[1] for request in self._requests.get(invocation_id, []))
+            # Hermes completes a queued call that never started. Its ID can belong to an earlier, finished attempt.
+            if key not in self._tools or (key not in self._started_ticks and waiting):
                 self._tool_started(invocation_id, call_id, name, args)
+                self._tools[key]["started_at"] = None
+                self._started_ticks.pop(key, None)
+                self._gap("tool_start_unavailable", invocation_id, key[1])
             if self._running_delegations.get(invocation_id) == key[1]:
                 del self._running_delegations[invocation_id]
             tool = self._tools[key]
-            failed = self._failed_result(name, result)
+            status = self._tool_status(name, result)
             started = self._started_ticks.pop(key, None)
             if tool["completed_at"] is None:
                 tool["completed_at"] = time()
                 tool["duration_ms"] = max(0.0, (monotonic() - started) * 1000) if started is not None else None
-            tool["status"] = "failed" if failed else "completed"
-            tool["error_type"] = "tool_result" if failed else None
+            tool["status"] = status
+            tool["error_type"] = "tool_result" if status != "completed" else None
 
     def restore_messages(self, result: dict[str, Any], *, invocation_id: str = "root") -> dict[str, Any]:
         """Export the executed conversation, retaining history removed from model context."""
@@ -442,20 +540,36 @@ class SandboxHermesObserver:
             )
 
     @staticmethod
-    def _failed_result(tool_name: Any, result: Any) -> bool:
+    def _tool_status(tool_name: Any, result: Any) -> str:
         if not isinstance(result, str):
-            return False
+            return "completed"
         value = result.lstrip()
         try:
             payload = json.loads(value)
         except (json.JSONDecodeError, TypeError):
+            # v0.23.2 also emits these native strings when a tool worker did not return.
+            if value.startswith(f"Error executing tool '{tool_name}': timed out after "):
+                return "timeout"
+            if value.startswith(f"[Tool execution cancelled — {tool_name} was "):
+                return "cancelled"
             lower = value[:500].lower()
-            return value.startswith("Error") or '"error"' in lower or '"failed"' in lower
+            return "failed" if value.startswith("Error") or '"error"' in lower or '"failed"' in lower else "completed"
         if not isinstance(payload, dict):
-            return False
+            return "completed"
+        if payload.get("status") in ("cancelled", "canceled"):
+            return "cancelled"
+        # A `process` wait reports its own limit this way while the process keeps running; the call succeeded.
+        if payload.get("status") == "timeout" and not payload.get("process_running"):
+            return "timeout"
         if tool_name == "terminal" and payload.get("exit_code") not in (None, 0):
-            return True
-        return payload.get("status") in {"error", "failed"} or bool(payload.get("error"))
+            # Hermes ends the output with its own line when it stopped the command. A command can exit 124 or 130 itself.
+            last_line = str(payload.get("output") or "").rstrip().rpartition("\n")[2]
+            if payload["exit_code"] == 124 and last_line.startswith("[Command timed out after "):
+                return "timeout"
+            if payload["exit_code"] == 130 and last_line == "[Command interrupted]":
+                return "cancelled"
+            return "failed"
+        return "failed" if payload.get("status") in ("error", "failed") or payload.get("error") else "completed"
 
     def _gap(self, code: str, invocation_id: str | None, detail: str | None = None) -> None:
         gap = {"code": code, "invocation_id": invocation_id, "detail": detail}

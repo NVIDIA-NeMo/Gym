@@ -763,6 +763,37 @@ def test_capture_join_keeps_each_adapter_span_diagnostic():
         assert len(bundle.gaps) == 2
 
 
+async def test_failed_attempts_keep_distinct_events_without_masking_missing_producer_evidence():
+    bundle = AgentObservationBundle(
+        schema_version="2.0",
+        source="agent",
+        records=[
+            AgentInvocation(invocation_id="root", agent_instance="assistant"),
+            tool("first", status="timeout"),
+            tool("second", status="failed"),
+            tool("third", status="cancelled", failure_id="missing"),
+            tool("fourth", status="incomplete"),
+        ],
+    )
+    result = {"ng_agent_observations": bundle.model_dump(mode="json")}
+    await enrich_run_result(
+        {"task_id": "task", "_ng_rollout_id": "capture"},
+        result,
+        capture_dirs=[],
+        observability_enabled=True,
+        trajectory_schema_version="2.0",
+    )
+    record = TrajectoryRecord.model_validate(result["ng_trajectory"])
+    by_status = {t.status: t for t in record.tool_calls}
+    assert len(record.failure_events) == 2
+    for status in ("timeout", "failed"):
+        attempt = by_status[status]
+        assert record.failure_events[attempt.failure_id]["attempt_id"] == attempt.span_id
+    assert by_status["incomplete"].failure_id is None
+    assert by_status["cancelled"].failure_id is None
+    assert [g.detail for g in record.gaps if g.code == "tool_failure_detail_unavailable"] == ["missing"]
+
+
 async def test_shared_failure_report_fields_link_and_survive_replay():
     from nemo_gym.core.failure_records import FailureReport
     from nemo_gym.core.failure_transport import FailureReportRow

@@ -30,10 +30,15 @@ from nemo_gym.config.global_config import (
 )
 from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
 from nemo_gym.core.episode_types import TaskId, is_materialized_task_row
-from nemo_gym.core.failure_records import FailureEvent
+from nemo_gym.core.failure_records import FailureBoundary, FailureEvent
 from nemo_gym.core.failure_transport import FailureReportRow
 from nemo_gym.data.task_materialization import TASK_ID_FIELDS
-from nemo_gym.trajectory.tool_timing import normalize_tool_calls, tool_snapshot_advances, tool_snapshot_output
+from nemo_gym.trajectory.tool_timing import (
+    normalize_tool_calls,
+    tool_attempt_id,
+    tool_snapshot_advances,
+    tool_snapshot_output,
+)
 from nemo_gym.trajectory.trajectory_format import project_result_v1, project_trajectory_v1, validate_failure_events
 from nemo_gym.trajectory.trajectory_record import (
     NG_AGENT_OBSERVATIONS_KEY,
@@ -215,6 +220,27 @@ def _turns_from_model_calls(
     return turns
 
 
+def _observed_tool_failure(tool: ToolCallObservation, capture_key: str) -> FailureEvent | None:
+    """Link an explicit failed attempt without interpreting output or changing the rollout verdict.
+
+    Preserve any producer-supplied failure reference, even a dangling one. Use the
+    same capture-qualified identity as the imported tool, never the request ID.
+    """
+    if tool.failure_id is not None or tool.status not in {"failed", "timeout", "cancelled"}:
+        return None
+    if not tool.producer_id or not tool.span_id or not tool.agent_instance:
+        return None
+    attempt = tool_attempt_id(producer_id=tool.producer_id, invocation_id=capture_key, operation_key=tool.span_id)
+    return FailureEvent(
+        event_id=f"failure-{attempt}",
+        boundary=FailureBoundary.AGENT,
+        failure_kind=f"tool:{tool.status}",
+        failure_reason=f"Agent reported a {tool.status} tool attempt",
+        operation=(tool.tool_name or "tool")[:256],
+        attempt_id=attempt,
+    )
+
+
 def _build_trajectory_record(
     row: dict[str, Any],
     result: dict[str, Any],
@@ -229,6 +255,7 @@ def _build_trajectory_record(
     turns: list[TrajectoryTurn] = []
     tools: list[ToolCallObservation] = []
     failure_events: dict[str, dict[str, Any]] = {}
+    tool_failures: dict[str, dict[str, Any]] = {}
     model_calls: list[TrajectoryModelCall] = []
     compactions: list[ContextCompactionObservation] = []
 
@@ -359,6 +386,9 @@ def _build_trajectory_record(
                         )
                     merged_tool.update(update)
                     tools[tools.index(existing)] = TrajectoryToolCall.model_validate(merged_tool)
+                elif event := _observed_tool_failure(observed, rollout_id):
+                    tool_failures[event.event_id] = event.model_dump(mode="json")
+                    tools.append(observed.model_copy(update={"failure_id": event.event_id}))
                 else:
                     tools.append(observed)
             observations_read = True
@@ -515,6 +545,7 @@ def _build_trajectory_record(
     for supplied in (
         result.get("failure_events"),
         {key: event.model_dump(mode="json") for key, event in report.events.items()},
+        tool_failures or None,
     ):
         if supplied is None:
             continue
