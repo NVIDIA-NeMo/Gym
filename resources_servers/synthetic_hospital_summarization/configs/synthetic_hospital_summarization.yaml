@@ -1,0 +1,23 @@
+synthetic_hospital_summarization_resources_server:
+  resources_servers:
+    synthetic_hospital_summarization:
+      entrypoint: app.py
+      datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/synthetic_hospital_summarization/data/example.jsonl
+      domain: knowledge
+      verified: false
+      description: Whole-patient chart summaries scored by the must-include findings they mention
+      value: Measure how completely a model carries a patient's key findings from a longitudinal chart into a summary
+
+synthetic_hospital_summarization_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: synthetic_hospital_summarization_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model

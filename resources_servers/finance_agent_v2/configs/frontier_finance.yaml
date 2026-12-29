@@ -99,6 +99,10 @@ frontier_finance_agent:
       abort_on_tool_error_types: [RetryExhaustedError]
       max_steps: 250
       truncate_on_overflow: true
+      # A vLLM policy shortens a reply the nearly full window has no room for instead of
+      # refusing the call, and its server marks the empty reply to a refused one; both are
+      # overflows too.
+      truncate_on_window_cut: true
       tool_call_timeout: 300
       resources_server:
         type: resources_servers

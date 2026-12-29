@@ -27,10 +27,10 @@ from nemo_gym.agents import (
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
     ROLLOUT_STOP_METADATA_KEY,
-    SandboxPythonRuntime,
     SandboxSession,
 )
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.sandbox import SandboxPythonRuntime
 from responses_api_agents.openhands_agent import sandbox as adapter
 from responses_api_agents.openhands_agent.tests.test_app import agent, seed
 from responses_api_agents.openhands_agent.tests.test_sandbox_runner import STUB

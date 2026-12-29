@@ -122,3 +122,45 @@ def test_adaptive_rejects_hidden_retries_and_cap_changes(monkeypatch, target, ov
     config = SimpleNamespace(num_repeats=1, fan_out=None, responses_create_params=None)
     with pytest.raises(ValueError, match="single-attempt policy calls"):
         asyncio.run(rollout_driver.run_rollout_collection(config, settings))
+
+
+@pytest.mark.parametrize(
+    "model_type,model,resource,message",
+    [
+        ("vllm_model", {"chat_template_kwargs": {"reasoning_effort": "low"}}, {}, "reasoning effort"),
+        ("vllm_model", {"extra_body": {"reasoning_effort": "xhigh"}}, {}, "reasoning effort"),
+        ("agentic_if_text", {"reasoning_effort": "low"}, {}, "reasoning effort"),
+        (
+            "vllm_model",
+            {"chat_template_kwargs": {"reasoning_effort": "high"}, "extra_body": {"reasoning_effort": "high"}},
+            {},
+            "not in both",
+        ),
+        ("vllm_model", {}, {"policy_output_token_limit": 0}, "positive integer"),
+        ("vllm_model", {}, {"policy_output_token_limit": "128000"}, "positive integer"),
+        ("vllm_model", {}, {"policy_output_token_limit": True}, "positive integer"),
+        ("agentic_if_text", {}, {"policy_output_token_limit": 128000}, "requires the vllm_model profile"),
+    ],
+)
+def test_adaptive_rejects_unknown_efforts_and_output_token_limits(monkeypatch, model_type, model, resource, message):
+    monkeypatch.setenv("SYNTHETIC_JUDGE_KEY", "synthetic")
+    settings = {
+        "policy_model": {
+            "responses_api_models": {model_type: {"max_num_tries": 1, "refit_output_budget_to_window": False, **model}}
+        },
+        "agentic_if_realworld_agent": {"responses_api_agents": {"simple_agent": {"max_model_retries": 0}}},
+        "agentic_if_realworld_resources": {
+            "resources_servers": {
+                "agentic_if_realworld": {
+                    "judge_endpoint": "http://synthetic.invalid/judge",
+                    "judge_model": "synthetic-judge",
+                    "judge_api_key_env": "SYNTHETIC_JUDGE_KEY",
+                    "response_source": "gym_response" if model_type == "vllm_model" else "raw_receipt",
+                    **resource,
+                }
+            }
+        },
+    }
+    config = SimpleNamespace(num_repeats=1, fan_out=None, responses_create_params=None)
+    with pytest.raises(ValueError, match=message):
+        asyncio.run(rollout_driver.run_rollout_collection(config, settings))

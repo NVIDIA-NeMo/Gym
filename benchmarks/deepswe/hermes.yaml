@@ -27,7 +27,7 @@ deepswe_hermes_agent:
         name: deepswe_hermes_resources_server
       # DeepSWE agent budget: 3 hours, as opencode.yaml.
       sandbox_runner_timeout_seconds: 10800
-      # 1000 model calls, well above Hermes's default of 90, which ends runs on these tasks within minutes.
+      # Raise the shipped hermes_agent.yaml limit of 30 model calls for long DeepSWE runs.
       # Give OpenCode the same limit (opencode_config.agent.build.steps) when comparing the two.
       max_turns: 1000
       # Hermes's own default for the per-command timeout; hermes_agent.yaml lowers it to 60. Every toolset
@@ -40,6 +40,7 @@ deepswe_hermes_agent:
       datasets:
         - name: deepswe_v1_1
           type: benchmark
+          taskset: deepswe
           jsonl_fpath: benchmarks/deepswe/data/deepswe_benchmark.jsonl
           prepare_script: benchmarks/deepswe/prepare.py
           num_repeats: 10

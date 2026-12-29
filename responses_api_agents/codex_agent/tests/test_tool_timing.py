@@ -339,7 +339,7 @@ def test_local_cli_path_emits_v2_bundle_with_run_identity(tmp_path: Path):
     agent = _make_agent(model_server=ModelServerRef(type="responses_api_models", name="policy_model"))
 
     @asynccontextmanager
-    async def proxy(base_url, invocation_id):
+    async def proxy(base_url, invocation_id, *, attempts=None):
         yield base_url
 
     class FakeProc:

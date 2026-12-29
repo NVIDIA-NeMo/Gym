@@ -222,7 +222,9 @@ def _build_dockerfiles(folder: Path, build: BuildOptions, *, select) -> dict[str
         return refused
     names = ", ".join(task for entry in needs_build for task in entry.tasks[:3])
     try:
-        builder = ImageBuilder(tool=build.tool, repository=build.repository, platform=build.platform)
+        builder = ImageBuilder(
+            tool=build.tool, repository=build.repository, platform=build.platform, storage_root=build.storage_root
+        )
     except BuildError as exc:
         raise ValueError(
             f"Could not build the Dockerfile image(s) for task(s) {names}: {exc} (set {BUILDS_KEY}.enabled to false "

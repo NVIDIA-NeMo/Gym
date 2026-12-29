@@ -142,6 +142,39 @@ def spark_session(warehouse_dir: Path):
     )
 
 
+def _register_database(spark, db_id: str, db_dir: Path):
+    """Register ``db_dir``'s Parquet tables as database ``db_id`` and return a session with it selected."""
+    table_dirs = sorted(p for p in db_dir.iterdir() if p.is_dir())
+    table_names = spark_table_names(db_id, [p.name for p in table_dirs])  # raises before anything is registered
+    spark.sql(f"CREATE DATABASE IF NOT EXISTS `{db_id}`")
+    for table_dir in table_dirs:
+        spark.sql(
+            f"CREATE TABLE IF NOT EXISTS `{db_id}`.`{table_names[table_dir.name]}` "
+            f"USING parquet LOCATION '{table_dir.resolve()}'"
+        )
+    session = spark.newSession()
+    session.sql(f"USE `{db_id}`")
+    return session
+
+
+def is_loaded(warehouse_dir: Path, db_id: str) -> bool:
+    """Whether ``db_id``'s Parquet copy is complete in ``warehouse_dir``."""
+    return (warehouse_dir / db_id / _LOADED_MARKER).exists()
+
+
+def open_bird_spark_database(warehouse_dir: Path, db_id: str):
+    """A session on one database of a warehouse ``ensure_bird_spark`` already built; nothing is converted.
+
+    Registers only ``db_id``'s tables, so it starts in the time one database takes however many the warehouse
+    holds. Raises ``FileNotFoundError`` when ``db_id`` is not loaded there.
+    """
+    if not is_loaded(warehouse_dir, db_id):
+        raise FileNotFoundError(f"BIRD Spark warehouse {warehouse_dir} has no loaded copy of db_id={db_id!r}")
+    spark = spark_session(warehouse_dir)
+    spark.sparkContext.setLogLevel("ERROR")
+    return _register_database(spark, db_id, warehouse_dir / db_id)
+
+
 def ensure_bird_spark(dev_databases_dir: Path, warehouse_dir: Path) -> Dict[str, object]:
     """Load BIRD dev into Spark (idempotent) and return ``{db_id: SparkSession}``.
 
@@ -155,21 +188,11 @@ def ensure_bird_spark(dev_databases_dir: Path, warehouse_dir: Path) -> Dict[str,
     for sqlite_path in sorted(dev_databases_dir.glob("*/[!.]*.sqlite")):
         db_id = sqlite_path.parent.name
         db_dir = warehouse_dir / db_id
-        if not (db_dir / _LOADED_MARKER).exists():
+        if not is_loaded(warehouse_dir, db_id):
             logger.info("Loading %s into Spark ...", db_id)
             fallbacks = sqlite_to_parquet(sqlite_path, db_dir)
             for record in fallbacks:
                 logger.warning("BIRD Spark load: stored as string: %s", record)
             (db_dir / _LOADED_MARKER).touch()
-        table_dirs = sorted(p for p in db_dir.iterdir() if p.is_dir())
-        table_names = spark_table_names(db_id, [p.name for p in table_dirs])  # raises before anything is registered
-        spark.sql(f"CREATE DATABASE IF NOT EXISTS `{db_id}`")
-        for table_dir in table_dirs:
-            spark.sql(
-                f"CREATE TABLE IF NOT EXISTS `{db_id}`.`{table_names[table_dir.name]}` "
-                f"USING parquet LOCATION '{table_dir.resolve()}'"
-            )
-        session = spark.newSession()
-        session.sql(f"USE `{db_id}`")
-        sessions[db_id] = session
+        sessions[db_id] = _register_database(spark, db_id, db_dir)
     return sessions

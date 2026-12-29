@@ -26,15 +26,11 @@ def test_nooa_recipe_preserves_gdpval_tools_grading_and_dispatch(
 ) -> None:
     pytest.importorskip("nooa")
     pytest.importorskip("datasets")
-    from nemo_gym.rollout_collection import (
-        RolloutCollectionHelper,
-        _environment_server_for_agent,
-        _environment_servers_by_agent,
-    )
+    from nemo_gym.config import environment_server_for_agent, environment_servers_by_agent
+    from nemo_gym.rollout_collection import RolloutCollectionHelper
     from nemo_gym.train_data_utils import TrainDataProcessor
     from resources_servers.gdpval.app import GDPValResourcesServerConfig
-    from responses_api_agents.nooa_agent.config import NOOAAgentConfig
-    from responses_api_agents.nooa_agent.task_agent import _latest_user_text
+    from responses_api_agents.nooa_agent.app import NOOAAgentConfig, _task
 
     monkeypatch.setenv("TAVILY_API_KEY", "unused")
     monkeypatch.setenv("GDPVAL_SANDBOX_IMAGE", "fixture:1")
@@ -99,7 +95,7 @@ def test_nooa_recipe_preserves_gdpval_tools_grading_and_dispatch(
         port=8002,
         **OmegaConf.to_container(resource_block, resolve=True),
     )
-    assert agent.nooa.execution_mode == "sandboxed"
+    assert agent.execution_mode == "sandboxed"
     assert agent.resources_server == environment.resources_server
     assert agent.model_server.name == "policy_model"
     assert agent.max_policy_calls is None
@@ -136,17 +132,17 @@ def test_nooa_recipe_preserves_gdpval_tools_grading_and_dispatch(
     )
     assert row["task_source"] == resources.name
     assert row["agent_ref"]["name"] == agent.name
-    assert _environment_server_for_agent(agent.name, _environment_servers_by_agent(config)) == environment.name
+    assert environment_server_for_agent(agent.name, environment_servers_by_agent(config)) == environment.name
     adapter = SingleAgentTurnLegacyEnvironmentServer(
         config=environment, server_client=MagicMock(spec=ServerClient, global_config_dict=config)
     )
     request = adapter._episode_request_from_row(row)
     task_input = request.task.task_input
-    prompt = _latest_user_text(task_input.responses_create_params)
+    prompt, _ = _task(task_input.responses_create_params)
     assert "Sector: Finance\nOccupation: Auditor\n\nAudit {this}." in prompt
     assert "- reference_files/ledger.xlsx" in prompt
     assert "code_exec" not in prompt
-    assert "await self.finish(reason=..., paths=[...])" in prompt
+    assert "await self.task_tools.finish(reason=..., paths=[...])" in prompt
     for key in ("rubric_json", "rubric_pretty", "reference_file_urls"):
         assert task_input.task_data[key] == task[key]
         assert str(task[key]) not in prompt
@@ -166,6 +162,6 @@ def test_nooa_prompt_adds_only_the_finish_sentence_to_the_harness_neutral_prompt
     neutral = OmegaConf.load(prompts / "harness-neutral.yaml").user
     nooa = OmegaConf.load(prompts / "nooa.yaml").user
     (added,) = [line for line in nooa.splitlines() if line not in neutral.splitlines()]
-    assert "await self.finish(reason=..., paths=[...])" in added
+    assert "await self.task_tools.finish(reason=..., paths=[...])" in added
     assert "`return_result` does not submit any files" in added
     assert nooa.replace(added + "\n", "", 1) == neutral

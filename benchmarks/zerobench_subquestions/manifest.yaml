@@ -1,0 +1,53 @@
+name: zerobench_subquestions
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: other
+description: ZeroBench subquestions split (334 diagnostic subquestions decomposed from
+  the 100 main questions, scored with deterministic curly-brace exact match).
+modality:
+- text
+- image
+licensing: Apache-2.0 AND MIT AND LicenseRef-ZeroBench-Dataset-Terms
+authors:
+- hk1510
+maintainers:
+- hk1510
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- multimodal_input_understanding/cross_modal_understanding
+- reasoning
+- reasoning/spatial_temporal_reasoning
+- reasoning/quantitative_reasoning
+- reasoning/deductive_reasoning
+domains:
+- general
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: seeded
+adopted_from:
+  source: https://github.com/jonathan-roberts1/zerobench
+  ref: 0debbe43deddfe54f9965a6fdfd4f70a20d8ab62  # pragma: allowlist secret
+  reconciled: '2026-11-30'
+resources_server: zerobench
+agent_server: simple_agent
+datasets:
+- name: zerobench_subquestions
+  type: benchmark
+  jsonl_fpath: benchmarks/zerobench_subquestions/data/zerobench_subquestions_benchmark.jsonl
+  prepare_script: benchmarks/zerobench_subquestions/prepare.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: zerobench_subquestions
+prompt_source: prepared
+lifecycle: active

@@ -52,6 +52,7 @@ indian_banking_agent:
       datasets:
       - name: train
         type: train
+        taskset: indian_banking:train
         jsonl_fpath: resources_servers/indian_banking/data/train.jsonl
         source:
           type: huggingface
@@ -60,6 +61,7 @@ indian_banking_agent:
         license: Apache 2.0
       - name: validation
         type: validation
+        taskset: indian_banking:validation
         jsonl_fpath: resources_servers/indian_banking/data/validation.jsonl
         source:
           type: huggingface
@@ -68,6 +70,7 @@ indian_banking_agent:
         license: Apache 2.0
       - name: example
         type: example
+        taskset: indian_banking:example
         jsonl_fpath: resources_servers/indian_banking/data/example.jsonl
 # OpenAI-compatible endpoint used for both the user simulator and the judge
 # (one server so the policy never judges itself; split into two blocks and

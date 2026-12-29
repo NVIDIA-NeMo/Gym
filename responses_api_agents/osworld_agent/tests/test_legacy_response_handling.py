@@ -11,7 +11,8 @@ import pytest
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.models import ChatCompletionsConverter
-from nemo_gym.models.token_capture.completion import completion_items, output_item_fingerprint
+from nemo_gym.models.token_capture import completion_items
+from nemo_gym.models.token_capture.completion import output_item_fingerprint
 from nemo_gym.trajectory import TrajectoryRecord
 from responses_api_agents.osworld_agent.adapter_agents import (
     NemotronV3NanoOmniAgent,

@@ -6,8 +6,6 @@
 from typing import Any
 
 from nemo_gym._moved_paths import moved_names_getattr
-from nemo_gym.models.anthropic_converter import AnthropicConverter
-from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
 from nemo_gym.models.token_capture.fingerprint import assistant_fingerprint
 from nemo_gym.models.token_capture.records import response_to_output_items, strip_token_fields
 from nemo_gym.models.token_capture.replay import replay_context
@@ -25,6 +23,9 @@ def completion_replay_items(response: dict[str, Any]) -> list[dict]:
     the served turn, apart from fields ignored by the converter.
     """
     if response.get("type") == "message" and response.get("role") == "assistant":
+        # Gateway converters are optional until this dialect is actually converted.
+        from nemo_gym.models.anthropic_converter import AnthropicConverter
+
         content = response.get("content") or []
         echoed = [block for block in content if block.get("type") != "text" or block.get("text", "").strip()]
         params = AnthropicConverter().anthropic_request_to_responses(
@@ -42,13 +43,28 @@ def completion_replay_items(response: dict[str, Any]) -> list[dict]:
 def completion_items(response: dict[str, Any]) -> list[dict]:
     """Describe served output without reinterpreting Chat text as reasoning."""
     if isinstance(response.get("choices"), list):
+        # Keep importing capture records independent of the OpenAI client stack.
+        from nemo_gym.core.responses_api_types import NeMoGymResponseReasoningItem, NeMoGymSummary
+        from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
+
         # The gateway has already applied its configured reasoning conversion.
         # A Chat client sees content (including literal <think> tags) as text;
         # splitting it again invents items absent from the harness's output.
         converter = ChatCompletionsConverter(return_token_id_information=False, uses_reasoning_parser=False)
         items = []
         for choice in response["choices"]:
-            for output in converter.postprocess_assistant_message_dict(choice["message"]):
+            message = choice["message"]
+            reasoning = message.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning:
+                item = NeMoGymResponseReasoningItem(
+                    id="", type="reasoning", summary=[NeMoGymSummary(type="summary_text", text=reasoning)]
+                ).model_dump(mode="json")
+                item.pop("id")
+                items.append(item)
+                # The converter's empty-message fallback is not part of a reasoning-only reply.
+                if not any(message.get(key) for key in ("content", "tool_calls", "refusal")):
+                    continue
+            for output in converter.postprocess_assistant_message_dict(message):
                 item = output.model_dump(mode="json")
                 if item.get("type") != "function_call":
                     item.pop("id", None)

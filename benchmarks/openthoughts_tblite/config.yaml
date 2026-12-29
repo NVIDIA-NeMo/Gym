@@ -8,6 +8,7 @@ openthoughts_tblite:
       datasets:
         - name: openthoughts_tblite
           type: benchmark
+          taskset: openthoughts_tblite
           jsonl_fpath: benchmarks/openthoughts_tblite/data/benchmark.jsonl
           prepare_script: benchmarks/openthoughts_tblite/prepare.py
           num_repeats: 3

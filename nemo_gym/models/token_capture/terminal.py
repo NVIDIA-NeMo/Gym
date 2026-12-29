@@ -57,6 +57,8 @@ places by different agent classes, so up to five witnesses testify:
                  matches, the trailing block must match one entry's complete
                  output apart from tool arguments: IDs, names, order, and
                  non-tool content still agree when a harness rewrites arguments.
+                 For a terminal text reply split by the harness, match the
+                 served text's fingerprint bound to the scored final message.
 
 External staging rows omit token arrays because those tokens remain in framework storage.
 They carry a ``staging_key`` and precomputed content fingerprints instead.
@@ -101,6 +103,16 @@ from nemo_gym.models.token_capture.records import (
     NAMESPACE_TOOL_DELIMITER,
     TokenEntry,
 )
+
+
+_TERMINAL_TEXT_KEY = "ng_terminal_text_fingerprint"
+
+
+def terminal_text_metadata(*, served_text: str | None, scored_text: str) -> dict[str, str]:
+    """Bind the scored message to the original reply. An absent source rules out a bare-text match."""
+    scored = assistant_fingerprint([{"role": "assistant", "content": scored_text}])
+    served = assistant_fingerprint([{"role": "assistant", "content": served_text}]) if served_text is not None else ""
+    return {_TERMINAL_TEXT_KEY: f"{FINGERPRINT_VERSION}:{scored}:{served}"}
 
 
 @dataclass(frozen=True)
@@ -508,6 +520,22 @@ def _content_witness(
             tail = ""
 
     matches: dict[str, TokenEntry] = {}
+    # The adapter sets this response field. Ordinary response metadata can echo caller-supplied values.
+    split_text = _TERMINAL_TEXT_KEY in response
+    if split_text:
+        # The bare answer may also be the entire output of an unrelated call. Once bound to
+        # the final message, the original text identifies an own output, never a continuation.
+        hint = response[_TERMINAL_TEXT_KEY]
+        last = next((item for item in reversed(items) if item.get("type") != "reasoning"), {})
+        prefix = f"{FINGERPRINT_VERSION}:{assistant_fingerprint([last])}:"
+        if last.get("type") != "message" or not isinstance(hint, str) or not hint.startswith(prefix):
+            reasons.append("terminal_text_mismatch")
+            return None
+        target = hint[len(prefix) :]
+        if not target:
+            reasons.append("terminal_text_source_unknown")
+            return None
+        tail = ""
     cumulative_hit = False
     custody_hit = False
     for entry in entries:
@@ -519,14 +547,19 @@ def _content_witness(
             if version != FINGERPRINT_VERSION:
                 continue
             output_fingerprint = getattr(entry, "output_fingerprint", None)
-            if continuation and continuation == target:
+            if not split_text and continuation and continuation == target:
                 matches[entry.model_call_id] = entry
                 custody_hit = True
             if output_fingerprint and (output_fingerprint == target or (tail and output_fingerprint == tail)):
                 matches[entry.model_call_id] = entry
                 custody_hit = True
             continue
-        if continuation and continuation == target and (version is None or version == FINGERPRINT_VERSION):
+        if (
+            not split_text
+            and continuation
+            and continuation == target
+            and (version is None or version == FINGERPRINT_VERSION)
+        ):
             matches[entry.model_call_id] = entry
             cumulative_hit = True
         if entry.output_items:
@@ -544,7 +577,7 @@ def _content_witness(
             # Custody manifests label all three readings as one witness.
             return ("content", winner)
         return ("content_cumulative" if cumulative_hit else "content_output", winner)
-    if not matches:
+    if not matches and not split_text:
         # Fourth reading: the complete trailing model turn, ignoring only tool
         # arguments. Tool IDs alone cannot corroborate changed/missing output
         # or an uncaptured final assistant message (the #3972 witness contract).

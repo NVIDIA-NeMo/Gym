@@ -7,7 +7,7 @@ import pytest
 
 from environment_servers.swe_together.judge_evidence import aggregate_judge_evidence, collect_judge_evidence
 from nemo_gym.agents import AgentCloseSessionResponse
-from nemo_gym.models import CaptureStore
+from nemo_gym.models import CAPTURE_FORMAT_KEY, CaptureStore
 from nemo_gym.rollouts.harness_capabilities import inspect_record
 from nemo_gym.rollouts.trajectory_builder import _build_trajectory_record
 from nemo_gym.trajectory import AgentObservationBundle, ModelCallRef, TrajectoryRecord
@@ -186,6 +186,30 @@ async def test_collection_retains_raw_housekeeping_and_records_exact_source(tmp_
     assert json.loads((tmp_path / "judge-model-calls.json").read_text()) == raw
     assert verification["judge_evidence_provenance"]["source_episode"] == "explicit-child"
     assert verification["judge_evidence_provenance"]["excluded"][0]["model_call_id"] == "title"
+
+
+async def test_a_delta_capture_is_saved_as_a_self_contained_full_format_artifact(tmp_path):
+    captures = tmp_path / "captures"
+    store = CaptureStore(captures, capture_format="delta")
+    image = {"type": "image", "source": {"type": "url", "url": "data:image/png;base64," + "QUFB" * 1000}}
+    first, second = exchange("first", "first"), exchange("second", "second")
+    first["request"]["messages"] = [{"role": "user", "content": [image]}]
+    second["request"]["messages"] = first["request"]["messages"] + [{"role": "user", "content": "again " * 100}]
+    for call in (first, second):
+        store.record("child", call)
+    assert any(store.blob_dir_for("child").iterdir())
+    verification = {
+        "judge_capture_episode": "child",
+        "judge_close": receipt("first", "second").model_dump(mode="json"),
+    }
+
+    await collect_judge_evidence(
+        parent(), verification, {"observability_enabled": True, "model_call_capture_dir": str(captures)}, tmp_path
+    )
+
+    lines = (tmp_path / "judge-model-calls.capture.jsonl").read_text().splitlines()
+    assert [json.loads(line) for line in lines] == [json.loads(json.dumps(call)) for call in (first, second)]
+    assert all(CAPTURE_FORMAT_KEY not in json.loads(line) for line in lines)
 
 
 async def test_missing_capture_keeps_candidate_and_exposes_gap(tmp_path):

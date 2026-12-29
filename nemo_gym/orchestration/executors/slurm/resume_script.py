@@ -34,6 +34,7 @@ from nemo_gym.core.failure_kinds import (
     DRIVER_INSTALL_FAILED,
     ENVIRONMENT_PREPARE_FAILED,
     ENVIRONMENT_PROTOCOL_VIOLATION,
+    PROVIDER_CREATE_UNRECORDED,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
     SERVER_SPINUP_TIMEOUT,
@@ -95,6 +96,9 @@ REQUEUE_RECONCILED_NOTE = (
 # sentinel is the job script, so it holds the run's allocation while it waits; the bound keeps that short.
 REQUEUE_SETTLE_POLL_S = 30
 REQUEUE_SETTLE_BOUND_S = 300
+# Reading a large run's saved recovery evidence can take hours with no other output; while it runs, the guard logs the
+# elapsed time this often, so a working job is not mistaken for a hung one.
+ADMISSION_PROGRESS_INTERVAL_S = 300
 # The sacct fields of every incarnation of every allocation of a chain (see recovery.chain_accounting).
 CHAIN_ACCOUNTING_FORMAT = "JobIDRaw,State,ElapsedRaw,Restarts"
 # Appended in the job dir: one JSON row per allocation incarnation of the run's jobs (chain segments, follow-ups and
@@ -139,6 +143,10 @@ QUOTA_EXHAUSTED_REASON = (
 PROTOCOL_VIOLATION_REASON = (
     f"{ENVIRONMENT_PROTOCOL_VIOLATION}: an environment server answered with a reply the collector cannot use; "
     "the chain does not retry it; fix the server or the benchmark pairing, then gym eval submit again"
+)
+CREATE_UNRECORDED_REASON = (
+    f"{PROVIDER_CREATE_UNRECORDED}: the sandbox deployment recorded no sandbox for its recent create requests; "
+    "the chain does not retry it; fix the deployment, then continue with gym eval resubmit --recover"
 )
 RESUME_REFUSED_REASON = (
     f"{COLLECTION_RESUME_REFUSED}: the saved rollouts do not verify against this run's inputs and configuration; "
@@ -269,6 +277,7 @@ _gym_end_if_complete() {{
     fi
     rm -f "$_incomplete_file"
     echo "Run complete: the Store covers all $_gym_complete_rollouts expected rollouts and $_gym_export_note; job ${{SLURM_JOB_ID:-}} ends the chain with nothing to recover."
+    _gym_retire_own_sentinel "ended the complete run"
     _gym_record_own_allocation
     exit 0
 }}
@@ -460,6 +469,24 @@ _gym_record_own_allocation() {{
     [[ -z "${{_gym_own_allocation_recorded:-}}" && "${{SLURM_JOB_ID:-}}" =~ ^[0-9]+$ ]] || return 0
     _gym_own_allocation_recorded=1
     _gym_record_allocations "$SLURM_JOB_ID"
+}}
+# The sentinel the previous job queued for this job, once this job has handed the chain on (follow-up and sentinel
+# queued) or ended a complete run: its guard below would find nothing to do, so it is cancelled instead of waiting
+# for an allocation. Only the recorded follow-up of the previous job, in the chain, cancels the sentinel recorded
+# next to it; a sentinel that took over cancels nothing.
+_gym_retire_own_sentinel() {{
+    local _id _queued
+    [[ -z "${{_gym_sentinel_for:-}}" && "$_prev_slurm_job_id" =~ ^[0-9]+$ && "${{SLURM_JOB_ID:-}}" =~ ^[0-9]+$ ]] || return 0
+    _queued=$(head -n 1 "$OUTPUT_DIR/.gym_followup_queued.$_prev_slurm_job_id" 2>/dev/null) || return 0
+    [[ "$_queued" == "$SLURM_JOB_ID" ]] || return 0
+    grep -qxF -- "$SLURM_JOB_ID" "$OUTPUT_DIR/{job_chain_name}" 2>/dev/null || return 0
+    _id=$(head -n 1 "$OUTPUT_DIR/.gym_followup_sentinel.$_prev_slurm_job_id" 2>/dev/null) || return 0
+    [[ "$_id" =~ ^[0-9]{{1,15}}$ && "$_id" != "$SLURM_JOB_ID" ]] || return 0
+    if scancel "$_id"; then
+        echo "Cancelled sentinel $_id of job $_prev_slurm_job_id: job $SLURM_JOB_ID $1, so it has nothing to do."
+    else
+        echo "WARNING: could not cancel sentinel $_id of job $_prev_slurm_job_id; if it starts, its guard exits."
+    fi
 }}
 
 # The previous job queues a sentinel next to its follow-up F (afterany:F). F records itself in the chain before
@@ -702,6 +729,8 @@ if [[ "$_prev_slurm_job_id" != "" ]]; then
             _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {quota_exhausted_reason}" ;;
         {environment_protocol_violation})
             _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {protocol_violation_reason}" ;;
+        {provider_create_unrecorded})
+            _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {create_unrecorded_reason}" ;;
         {server_start_failed})
             # A server that did not start (its port taken, for instance) before the run saved anything: there is
             # nothing to resume, and the failure is the infrastructure's, so the segment starts the run again fresh,
@@ -742,6 +771,7 @@ if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/ar
         # the stop text. Either way the whole stderr is copied to the job log through the saved descriptor.
         _gym_admission_err=$(mktemp 2>/dev/null) || _gym_admission_err=/dev/null
         _gym_admission_error() {{
+            kill "$_gym_admission_progress" 2>/dev/null
             cat "$_gym_admission_err" >&9 2>/dev/null
             local _gym_error
             _gym_error=$(grep -m 1 -iE 'error|fatal' "$_gym_admission_err" 2>/dev/null || tail -n 1 "$_gym_admission_err" 2>/dev/null)
@@ -750,7 +780,27 @@ if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/ar
             printf '; the chain does not retry it'
         }}
         exec 9>&2 2>"$_gym_admission_err"
+        # Progress lines while the reader runs, with Bash builtins only. The waits use read's timeout, not sleep;
+        # _gym_admission_error or the line after the read ends the loop, and it never changes the reader's decision.
+        _gym_admission_start=$SECONDS
+        (
+            _gym_next={admission_progress_interval_s}
+            while :; do
+                read -rt 1 || true
+                # The script has ended when its process is gone or is a zombie not yet reaped (kill -0 still succeeds).
+                read -r _gym_state < "/proc/$$/stat" || break
+                [[ "${{_gym_state##*) }}" != 'Z '* ]] || break
+                if (( SECONDS - _gym_admission_start >= _gym_next )); then
+                    echo "Still reading saved recovery evidence: $((SECONDS - _gym_admission_start))s elapsed."
+                    _gym_next=$((_gym_next + {admission_progress_interval_s}))
+                fi
+            done <> <(:)
+        ) 2>/dev/null &
+        _gym_admission_progress=$!
         _gym_admission_output=$({admission_command}) || _gym_stop_incomplete "Installed recovery runtime failed$(_gym_admission_error)"
+        kill "$_gym_admission_progress" 2>/dev/null
+        wait "$_gym_admission_progress" 2>/dev/null || true
+        echo "Continuation check finished in $((SECONDS - _gym_admission_start))s."
         exec 2>&9 9>&-
         cat "$_gym_admission_err" >&2 2>/dev/null
         [[ "$_gym_admission_err" == /dev/null ]] || rm -f -- "$_gym_admission_err"
@@ -882,6 +932,7 @@ if [[ $_gym_queue_followup == 1 ]]; then
                 _sentinel_id="${{_sentinel_output##* }}"
                 if [[ "$_sentinel_id" =~ ^[0-9]+$ ]]; then
                     echo "$_sentinel_id" > "$OUTPUT_DIR/.gym_followup_sentinel.$SLURM_JOB_ID" || true
+                    _gym_retire_own_sentinel "queued follow-up $_next_id and its sentinel $_sentinel_id"
                 fi
                 echo "Follow-up sentinel queued: $_sentinel_id (afterany:$_next_id)"
             else
@@ -1098,6 +1149,7 @@ def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "fa
             RUNTIME_ADMISSION_MARKER if admission_command != "false" else "# No installed-runtime continuation reader"
         ),
         admission_command=admission_command,
+        admission_progress_interval_s=ADMISSION_PROGRESS_INTERVAL_S,
         continuation_reason_prefix=CONTINUATION_REASON_PREFIX,
         retry_extension_marker=RETRY_EXTENSION_MARKER,
         retry_extension_name=RETRY_EXTENSION_NAME,
@@ -1137,6 +1189,8 @@ def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "fa
         environment_protocol_violation=ENVIRONMENT_PROTOCOL_VIOLATION,
         protocol_violation_reason=PROTOCOL_VIOLATION_REASON,
         quota_exhausted_reason=QUOTA_EXHAUSTED_REASON,
+        provider_create_unrecorded=PROVIDER_CREATE_UNRECORDED,
+        create_unrecorded_reason=CREATE_UNRECORDED_REASON,
         export_receipt_missing_reason=EXPORT_RECEIPT_MISSING_REASON,
         receipt_artifacts=" ".join(f"{key}:{name}" for key, name in _RECEIPT_ARTIFACTS),
     )

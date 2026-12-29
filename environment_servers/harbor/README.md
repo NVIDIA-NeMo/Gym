@@ -16,7 +16,9 @@ One `/run` call is one whole episode, and no Resources Server takes part. For ea
 2. **Agent.** Open a session on the configured Agent Server with a `SandboxAccess` for that sandbox, post the
    task's `responses_create_params`, then close the session and keep what the agent observed. A failed response
    whose harness names its cause goes through `agent_outcome_policy` before verification; by default a transport or
-   unknown cause is retried ungraded. When the agent is `harbor_oracle_agent`, the seed first uploads the task's
+   unknown cause is retried ungraded. A single-turn task whose sandbox the provider confirms killed at its memory
+   limit while the agent worked (the agent's `report_agent_sandbox_oom`) is not verified: it scores 0, unmasked, with
+   `failure_kind: provider_oom_killed` and `failure_outcome_action: count_as_zero`. When the agent is `harbor_oracle_agent`, the seed first uploads the task's
    `solution/` to `/solution`; a `[[steps]]` task instead gets each step's `steps/<name>/solution/` (else the
    task's) before that step.
 3. **Verify.** Run the `[[verifier.collect]]` hooks. In shared mode, empty `/tests` and `/logs/verifier` in the
@@ -46,8 +48,11 @@ included, so this server seeds the sandbox from the folder and runs the task's o
 and `gym dataset validate` load the folders with `nemo_gym.data.tasks.harbor`, write one row per task and a run
 configuration with a per-taskset instance of this server, and bind it to a harness: the one `gym eval run` names
 with `--agent`, or `harbor_oracle_agent` for `gym dataset validate`. The harness must accept a sandbox in its
-session seed and leave the sandbox to the server when the session closes. A task with a `skills_dir`, or with MCP
-servers not granted through `task_mcp_grants: required`, also needs a harness that reports
+session seed and leave the sandbox to the server when the session closes. The server grants every `streamable-http`
+MCP server of the task, and of the job-level `compose_overlay`, to the agent as a required tool grant: an agent that
+cannot connect fails its seed or first turn, and one that cannot take a required grant refuses the seed with a
+terminal `stage: agent` failure. A task with a `skills_dir`, or with an MCP server that cannot be granted (`stdio`,
+`sse`, or a `streamable-http` entry whose name or URL the grant rejects), also needs a harness that reports
 `supports_task_tool_context`, or it fails terminally at `stage: agent`; `turn_sessions: continue` needs one that
 declares multi-turn continuation. `harbor_agent` and `harbor_agent_general` are separate Agent Servers that run
 Harbor's own runtime; they are not this path.

@@ -1,16 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 import asyncio
 import threading
@@ -173,12 +162,54 @@ class TestVerify:
         result = await server.verify(req)
         assert result.reward == 0.0
         assert result.extracted_answer is None
+        # A missing answer is the model's own failure: trained as 0, not masked.
+        assert (result.mask_sample, result.failure_kind) == (False, None)
 
-    async def test_malformed_solution(self) -> None:
+    @pytest.mark.parametrize(
+        ("eval_fn", "answer_info", "prediction"),
+        [
+            ("formula_eval", "CCO", "C1CC"),
+            ("product_eval", "CCO", "CCO.C1CC"),
+            ("functional_group_eval", "('C2H6O', ['alcohol'])", "C1CC"),
+            ("sol_eval", "('scaffold', 'CC', -1, '')", "C1CC"),
+            ("rxn_forward", "CCO", "not a reaction"),
+        ],
+    )
+    async def test_an_invalid_molecule_is_trained_as_zero(
+        self, monkeypatch: pytest.MonkeyPatch, eval_fn: str, answer_info: str, prediction: str
+    ) -> None:
+        # Exercise the configured oracle path. Invalid predictions are scored before any oracle call.
+        monkeypatch.setenv(local_oracles.REMOTE_ORACLES_ENV_VAR, "https://unused.invalid")
+        for name in local_oracles.ORACLE_FUNCTIONS:
+            monkeypatch.setattr(graders.rewards, name, MagicMock(side_effect=AssertionError("unexpected oracle call")))
+        req = _make_request(f"<answer>{prediction}</answer>", f"{eval_fn}!:!{answer_info}!:!molecule", "molecule")
+        result = await _make_server().verify(req)
+        assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, False, None)
+        assert result.extracted_answer == prediction
+
+    async def test_malformed_solution_is_masked(self) -> None:
         server = _make_server()
         req = _make_request("<answer>CCO</answer>", "bad_format", "")
         result = await server.verify(req)
-        assert result.reward == 0.0
+        # The row has no usable expected-output spec: the zero is not a measurement of the answer.
+        assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, True, VERIFIER_ERROR)
+        assert result.failure_reason.startswith("malformed_solution: ")
+
+    async def test_unknown_eval_function_is_masked(self) -> None:
+        req = _make_request("<answer>CCO</answer>", "no_such_eval!:!CCO!:!molecule", "molecule")
+        result = await _make_server().verify(req)
+        assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, True, VERIFIER_ERROR)
+        assert result.failure_reason == "unknown_eval_function: 'no_such_eval'"
+
+    async def test_a_grader_exception_is_masked(self) -> None:
+        # functional_group_eval parses its answer_info with ast.literal_eval; a malformed one raises in the grader.
+        req = _make_request(
+            "<answer>CCO</answer>", "functional_group_eval!:!not a tuple!:!functional-group", "functional-group"
+        )
+        result = await _make_server().verify(req)
+        assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, True, VERIFIER_ERROR)
+        assert result.failure_reason.startswith("functional_group_eval raised ")
+        assert result.extracted_answer == "CCO"
 
     async def test_boxed_correct(self) -> None:
         server = _make_server()
@@ -282,6 +313,19 @@ class TestOracleRows:
             )
         assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, True, VERIFIER_ERROR)
         assert result.failure_reason == "model failed"
+
+    async def test_masked_when_a_remote_oracle_client_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Remote oracle clients raise their own transport errors, not OracleError.
+        monkeypatch.setenv(local_oracles.REMOTE_ORACLES_ENV_VAR, "http://example.invalid")
+        with (
+            patch.object(graders.rewards, "is_reasonable_molecule", return_value=True),
+            patch.object(graders.rewards, "fetch_solubility", side_effect=ConnectionError("oracle unreachable")),
+        ):
+            result = await _make_server().verify(
+                _make_request("<answer>CCO</answer>", self.SOLUTION, "oracle-solubility/scaffold")
+            )
+        assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, True, VERIFIER_ERROR)
+        assert result.failure_reason == "sol_eval raised ConnectionError: oracle unreachable"
 
     @pytest.mark.parametrize(
         ("prediction", "reward", "masked"),

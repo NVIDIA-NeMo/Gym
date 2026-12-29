@@ -3,6 +3,7 @@
 # manifest.toml it writes are gitignored); `gym dataset validate terminal_bench_4` and
 # `gym eval run terminal_bench_4 ...` then resolve the entry name to this folder.
 [gym]
+name = "terminal_bench_4_1"
 # Harbor's package store, tag 4.1.0 (66 tasks). A pull of this reference lands here too.
 source = "harbor:terminal-bench/terminal-bench@4.1.0"
 

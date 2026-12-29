@@ -738,6 +738,15 @@ class TestShippedConfig:
         for judge in panel:
             assert judge["model_server"]["name"] in config
 
+    def test_only_frontier_finance_treats_a_window_cut_reply_as_overflow(self) -> None:
+        def agent(config_name: str, block: str) -> dict:
+            config = yaml.safe_load((_SERVER_DIR / "configs" / config_name).read_text())
+            return config[block]["responses_api_agents"]["finance_agent"]
+
+        frontier = agent("frontier_finance.yaml", "frontier_finance_agent")
+        assert frontier["truncate_on_overflow"] is True and frontier["truncate_on_window_cut"] is True
+        assert "truncate_on_window_cut" not in agent("finance_agent_v2.yaml", "finance_agent_v2")
+
     def test_example_data_parses(self) -> None:
         lines = (_SERVER_DIR / "data" / "frontier_finance_example.jsonl").read_text().splitlines()
         assert len(lines) == 5
