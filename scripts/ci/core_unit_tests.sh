@@ -36,7 +36,14 @@ source "${ci_dir}/setup_dev.sh"
 # paths (tests/unit_tests/artifacts/test_exporters.py, tests/unit_tests/data/test_gitlab_utils.py), so both
 # extras must be present here.
 uv sync --extra dev --extra ray --extra telemetry --extra mlflow --extra wandb
+# Keep optional recipe dependencies local to the recipe and install after the final sync.
+uv pip install --python "${VIRTUAL_ENV}/bin/python" -r cookbook/gepa/requirements.txt
+# Fail before pytest's optional-dependency fixture could skip the real optimizer tests.
+python -c 'import gepa.optimize_anything'
 pytest_addopts='-m "not sandbox" -n 4 --dist=loadfile --cov-report= --cov-fail-under=0 --color=yes'
+# Check real collected items before partitioning; an empty recipe file must fail CI.
+pytest_addopts+=' --core-required-test-file=cookbook/gepa/test_recipe.py'
+pytest_addopts+=' --core-required-test-file=benchmarks/house_style_dates/tests/test_prepare.py'
 if [[ $# -eq 2 ]]; then
     pytest_addopts+=" --core-shard-index=$1 --core-num-shards=$2"
 fi

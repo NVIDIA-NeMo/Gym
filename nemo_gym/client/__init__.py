@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from nemo_gym.client.http_client import (
         MAX_NUM_TRIES,
         GlobalAIOHTTPAsyncClientConfig,
+        close_global_aiohttp_client,
         format_exception_with_response_body,
         get_global_aiohttp_client,
         get_response_json,
@@ -68,6 +69,7 @@ _PUBLIC_API = {
     "SESSION_ID_KEY": "server_client",
     "ServerClient": "server_client",
     "apply_rollout_prefix": "server_client",
+    "close_global_aiohttp_client": "http_client",
     "format_exception_with_response_body": "http_client",
     "get_global_aiohttp_client": "http_client",
     "get_response_json": "http_client",

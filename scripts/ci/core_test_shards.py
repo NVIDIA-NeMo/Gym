@@ -27,10 +27,13 @@ def partition_files(files: list[str], durations: dict[str, float], num_shards: i
     return assignments
 
 
-def pytest_addoption(parser):
+def pytest_addoption(parser: pytest.Parser) -> None:
     group = parser.getgroup("core CI sharding")
     group.addoption("--core-shard-index", type=int, default=None)
     group.addoption("--core-num-shards", type=int, default=None)
+    group.addoption(
+        "--core-required-test-file", action="append", default=[], help="Require collected tests from this file"
+    )
 
 
 def pytest_configure(config):
@@ -43,12 +46,18 @@ def pytest_configure(config):
 
 
 @pytest.hookimpl(trylast=True)
-def pytest_collection_modifyitems(config, items):
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     index = config.getoption("--core-shard-index")
+    required = config.getoption("--core-required-test-file")
+    if index is None and not required:
+        return
+    files = [item.path.relative_to(config.rootpath).as_posix() for item in items]
+    missing = set(required) - set(files)
+    if missing:
+        raise pytest.UsageError(f"Required core test files collected no tests: {', '.join(sorted(missing))}")
     if index is None:
         return
     count = config.getoption("--core-num-shards")
-    files = [item.path.relative_to(config.rootpath).as_posix() for item in items]
     durations = json.loads(DURATIONS_PATH.read_text())["files"]
     assignments = partition_files(files, durations, count)
     selected, deselected = [], []

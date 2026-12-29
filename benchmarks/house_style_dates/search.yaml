@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Search exposes only train and validation to plan_benchmark; test stays held out.
+config_paths:
+- benchmarks/house_style_dates/config.yaml
+prepare_script_args:
+  split: search
+house_style_dates_resources_server:
+  resources_servers:
+    string_match:
+      datasets:
+      - name: search
+        type: benchmark
+        taskset: house_style_dates
+        jsonl_fpath: benchmarks/house_style_dates/data/search.jsonl
+        prepare_script: benchmarks/house_style_dates/prepare.py
+        license: Apache 2.0
