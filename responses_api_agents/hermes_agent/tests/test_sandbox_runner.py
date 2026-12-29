@@ -318,6 +318,7 @@ raise SystemExit(status)
         "model": "policy_model",
         "provider": "auto",
         "tools": {"tool_search": {"enabled": "off"}},
+        "plugins": {"enabled": ["gym-observer"]},
         "auxiliary": {
             "compression": {
                 "provider": "custom",

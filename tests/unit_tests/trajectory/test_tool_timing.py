@@ -794,6 +794,35 @@ async def test_failed_attempts_keep_distinct_events_without_masking_missing_prod
     assert [g.detail for g in record.gaps if g.code == "tool_failure_detail_unavailable"] == ["missing"]
 
 
+async def test_failure_event_follows_the_retained_outcome_and_owner():
+    async def enrich(result, *attempts):
+        records = [AgentInvocation(invocation_id="root", agent_instance="assistant"), *attempts]
+        bundle = AgentObservationBundle(schema_version="2.0", source="agent", records=records)
+        result["ng_agent_observations"] = bundle.model_dump(mode="json")
+        await enrich_run_result(
+            {"task_id": "task", "_ng_rollout_id": "capture"},
+            result,
+            capture_dirs=[],
+            observability_enabled=True,
+            trajectory_schema_version="2.0",
+        )
+        return TrajectoryRecord.model_validate(result["ng_trajectory"])
+
+    # A later snapshot cannot turn a completed attempt into a failed one, so it brings no failure either.
+    replayed = {}
+    await enrich(replayed, tool("call", status="completed"))
+    record = await enrich(replayed, tool("call", status="failed"))
+    assert [(t.status, t.failure_id) for t in record.tool_calls] == [("completed", None)]
+    assert not record.failure_events
+    assert "tool_outcome_conflict" in {gap.code for gap in record.gaps}
+
+    # The attempt's agent can come from its invocation.
+    record = await enrich({}, tool("call", status="failed").model_copy(update={"agent_instance": None}))
+    (attempt,) = record.tool_calls
+    assert attempt.agent_instance == "assistant"
+    assert record.failure_events[attempt.failure_id]["attempt_id"] == attempt.span_id
+
+
 async def test_shared_failure_report_fields_link_and_survive_replay():
     from nemo_gym.core.failure_records import FailureReport
     from nemo_gym.core.failure_transport import FailureReportRow

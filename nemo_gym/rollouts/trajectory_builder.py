@@ -35,7 +35,6 @@ from nemo_gym.core.failure_transport import FailureReportRow
 from nemo_gym.data.task_materialization import TASK_ID_FIELDS
 from nemo_gym.trajectory.tool_timing import (
     normalize_tool_calls,
-    tool_attempt_id,
     tool_snapshot_advances,
     tool_snapshot_output,
 )
@@ -220,25 +219,49 @@ def _turns_from_model_calls(
     return turns
 
 
-def _observed_tool_failure(tool: ToolCallObservation, capture_key: str) -> FailureEvent | None:
-    """Link an explicit failed attempt without interpreting output or changing the rollout verdict.
+# `FailureEvent.event_id` and `attempt_id` accept no more. A producer's own span ID can be longer.
+_MAX_EVENT_ID_LENGTH = 128
 
-    Preserve any producer-supplied failure reference, even a dangling one. Use the
-    same capture-qualified identity as the imported tool, never the request ID.
+
+def _record_tool_failures(
+    tools: list[TrajectoryToolCall], gaps: list[ObservationGap], failure_events: dict[str, dict[str, Any]]
+) -> tuple[list[ObservationGap], dict[str, dict[str, Any]]]:
+    """Give each unsuccessful attempt that names no failure its own event, and drop the gap that event answers.
+
+    Call it after attempts are merged, so that the event follows the retained outcome and owner. A producer's own
+    failure reference stays as it is, even a dangling one, and an attempt without identity evidence gets no event.
     """
-    if tool.failure_id is not None or tool.status not in {"failed", "timeout", "cancelled"}:
-        return None
-    if not tool.producer_id or not tool.span_id or not tool.agent_instance:
-        return None
-    attempt = tool_attempt_id(producer_id=tool.producer_id, invocation_id=capture_key, operation_key=tool.span_id)
-    return FailureEvent(
-        event_id=f"failure-{attempt}",
-        boundary=FailureBoundary.AGENT,
-        failure_kind=f"tool:{tool.status}",
-        failure_reason=f"Agent reported a {tool.status} tool attempt",
-        operation=(tool.tool_name or "tool")[:256],
-        attempt_id=attempt,
-    )
+    attempts: dict[str | None, list[TrajectoryToolCall]] = {}
+    for tool in tools:
+        attempts.setdefault(tool.span_id, []).append(tool)
+    unidentified = {gap.span_id for gap in gaps if gap.code == "tool_attempt_identity_unavailable"}
+    events: dict[str, dict[str, Any]] = {}
+    unanswered: list[ObservationGap] = []
+    for gap in gaps:
+        # A gap with a detail names the reference that the producer supplied.
+        undescribed = gap.code == "tool_failure_detail_unavailable" and gap.detail is None
+        matches = [tool for tool in attempts.get(gap.span_id, []) if gap.matches_tool(tool)] if undescribed else []
+        event_id = f"failure-{gap.span_id}"
+        if (
+            len(matches) != 1
+            or matches[0].agent_instance is None
+            or gap.span_id in unidentified
+            or len(event_id) > _MAX_EVENT_ID_LENGTH
+        ):
+            unanswered.append(gap)
+            continue
+        (tool,) = matches
+        event = FailureEvent(
+            event_id=event_id,
+            boundary=FailureBoundary.AGENT,
+            failure_kind=f"tool:{tool.status}",
+            failure_reason=f"Agent reported a {tool.status} tool attempt",
+            operation=(tool.tool_name or "tool")[:256],
+            attempt_id=tool.span_id,
+        )
+        events[event.event_id] = event.model_dump(mode="json")
+        tool.failure_id = event.event_id
+    return unanswered, {**events, **failure_events}
 
 
 def _build_trajectory_record(
@@ -255,7 +278,6 @@ def _build_trajectory_record(
     turns: list[TrajectoryTurn] = []
     tools: list[ToolCallObservation] = []
     failure_events: dict[str, dict[str, Any]] = {}
-    tool_failures: dict[str, dict[str, Any]] = {}
     model_calls: list[TrajectoryModelCall] = []
     compactions: list[ContextCompactionObservation] = []
 
@@ -386,9 +408,6 @@ def _build_trajectory_record(
                         )
                     merged_tool.update(update)
                     tools[tools.index(existing)] = TrajectoryToolCall.model_validate(merged_tool)
-                elif event := _observed_tool_failure(observed, rollout_id):
-                    tool_failures[event.event_id] = event.model_dump(mode="json")
-                    tools.append(observed.model_copy(update={"failure_id": event.event_id}))
                 else:
                     tools.append(observed)
             observations_read = True
@@ -545,7 +564,6 @@ def _build_trajectory_record(
     for supplied in (
         result.get("failure_events"),
         {key: event.model_dump(mode="json") for key, event in report.events.items()},
-        tool_failures or None,
     ):
         if supplied is None:
             continue
@@ -592,6 +610,7 @@ def _build_trajectory_record(
         observation_gaps=observation_gaps,
         observation_invocations=observed_invocations,
     )
+    tool_gaps, failure_events = _record_tool_failures(tools, tool_gaps, failure_events)
     # A retained invocation may precede the bundle's newer tool snapshot. Keep its
     # typed result coherent with the accepted attempt without replacing unrelated
     # conversation text or any independently captured model request/response.

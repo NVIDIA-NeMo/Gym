@@ -11,6 +11,7 @@ from responses_api_agents.hermes_agent.sandbox_observer import SandboxHermesObse
 class _Agent:
     tool_start_callback = None
     tool_complete_callback = None
+    session_id = "session"
 
     def __init__(self) -> None:
         self._active_children = []
@@ -23,15 +24,12 @@ class _Agent:
         self.context_compressor.compression_count += 1
         return [], "summary"
 
-    def _uniquify_tool_call_ids(self, tool_calls, taken=()):
-        return tool_calls
 
-
-def _respond(agent: _Agent, response_id: str, *call_ids: str) -> list[SimpleNamespace]:
-    """Return a model response, then validate its tool calls on separate objects, as Hermes does."""
+def _respond(observer, agent: _Agent, response_id: str, *call_ids: str) -> list[SimpleNamespace]:
+    """Return a model response, then report its normalized message with separate call objects, as Hermes does."""
     agent._interruptible_api_call({"id": response_id, "tool_calls": [{"id": call_id} for call_id in call_ids]})
     calls = [SimpleNamespace(id=call_id) for call_id in call_ids]
-    agent._uniquify_tool_call_ids(calls, taken=set())
+    observer.on_model_response(session_id=agent.session_id, assistant_message=SimpleNamespace(tool_calls=calls))
     return calls
 
 
@@ -43,12 +41,12 @@ class _RespondingAgent(_Agent):
 def test_tool_requests_keep_their_response_across_parallel_calls_and_retries() -> None:
     agent = _RespondingAgent()
     observer = SandboxHermesObserver().instrument(agent)
-    _respond(agent, "r1", "a", "b")
+    _respond(observer, agent, "r1", "a", "b")
     agent.tool_start_callback("b", "terminal", {})
     agent.tool_start_callback("a", "terminal", {})
     agent.tool_complete_callback("a", "terminal", {}, '{"exit_code": 1}')
     agent.tool_complete_callback("b", "terminal", {}, '{"exit_code": 0}')
-    _respond(agent, "r2", "a")
+    _respond(observer, agent, "r2", "a")
     agent.tool_start_callback("a", "terminal", {})
     agent.tool_complete_callback("a", "terminal", {}, '{"exit_code": 0}')
 
@@ -63,8 +61,7 @@ def test_tool_requests_keep_their_response_across_parallel_calls_and_retries() -
 def test_tool_requests_do_not_guess_when_responses_compete_or_lack_evidence() -> None:
     agent = _RespondingAgent()
     observer = SandboxHermesObserver().instrument(agent)
-    for response_id in ("r1", "r2"):
-        _respond(agent, response_id, "same")
+    _respond(observer, agent, "r1", "same", "same")
     for key in ("same", "absent"):
         agent.tool_start_callback(key, "terminal", {})
     raw = observer.finish(None, None)
@@ -102,7 +99,7 @@ def test_renamed_tool_requests_keep_the_id_the_model_sent() -> None:
     agent = _RespondingAgent()
     observer = SandboxHermesObserver().instrument(agent)
     for response_id, renamed in (("r1", ("x", "x_d2")), ("r2", ("x_d3",))):
-        calls = _respond(agent, response_id, *["x"] * len(renamed))
+        calls = _respond(observer, agent, response_id, *["x"] * len(renamed))
         for call, call_id in zip(calls, renamed, strict=True):
             call.id = call_id
         for call_id in renamed:
@@ -117,13 +114,25 @@ def test_renamed_tool_requests_keep_the_id_the_model_sent() -> None:
     assert not raw["gaps"]
 
 
+def test_discarded_response_does_not_claim_a_later_call_with_its_id() -> None:
+    agent = _RespondingAgent()
+    observer = SandboxHermesObserver().instrument(agent)
+    # Hermes drops a malformed response without starting its calls, then asks the model again.
+    _respond(observer, agent, "discarded", "x")
+    _respond(observer, agent, "retry", "x")
+    agent.tool_start_callback("x", "terminal", {})
+    raw = observer.finish(None, None)
+    assert [tool.get("response_id") for tool in raw["tools"]] == ["retry"]
+    assert not raw["gaps"]
+
+
 def test_call_that_never_started_leaves_an_earlier_attempt_unchanged() -> None:
     agent = _RespondingAgent()
     observer = SandboxHermesObserver().instrument(agent)
-    _respond(agent, "r1", "x")
+    _respond(observer, agent, "r1", "x")
     agent.tool_start_callback("x", "read_file", {})
     agent.tool_complete_callback("x", "read_file", {}, "text")
-    _respond(agent, "r2", "x")
+    _respond(observer, agent, "r2", "x")
     # Hermes completes a call that timed out in its queue without starting it.
     agent.tool_complete_callback("x", "read_file", {}, "Error executing tool 'read_file': timed out after 1.0s")
     tools = observer.finish(None, None)["tools"]

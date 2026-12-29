@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import threading
+import weakref
 from collections.abc import Iterable
 from contextvars import ContextVar
 from copy import deepcopy
@@ -22,7 +23,6 @@ _COMPRESSED_TOKENS_ATTR = "last_prompt_tokens"
 _COMPACTION_MESSAGES_ARG = "messages"
 _COMPACTION_INPUT_TOKENS_ARG = "approx_tokens"
 _SUMMARY_CALL_FUNCTION = "call_llm"
-_TOOL_REQUESTS_METHOD = "_uniquify_tool_call_ids"
 COMPRESSION_TASK = "compression"
 
 # Exported result field -> Hermes session counter; shared with sandbox_runner.py.
@@ -89,6 +89,16 @@ def _requested_tool_ids(response: Any) -> set[str]:
     return {call_id for call_id in ids if isinstance(call_id, str) and call_id}
 
 
+# The observer of the one conversation this process runs.
+_active_observer: SandboxHermesObserver | None = None
+
+
+def on_model_response(**event: Any) -> None:
+    """Hermes `post_api_request` plugin hook, registered by the plugin that `sandbox_runner.py` writes."""
+    if _active_observer is not None:
+        _active_observer.on_model_response(**event)
+
+
 class SandboxHermesObserver:
     """Capture raw event dictionaries for host-side validation."""
 
@@ -102,10 +112,11 @@ class SandboxHermesObserver:
         self._started_ticks: dict[tuple[str, str], float] = {}
         self._tools: dict[tuple[str, str], dict[str, Any]] = {}
         self._attempts: list[dict[str, Any]] = []
-        # Per invocation: the latest response's ID and the tool IDs it requested, then the requests not yet started,
-        # each as Hermes' own call object, the ID the model sent and the response ID.
+        # Per invocation: the latest response's ID and the tool IDs it requested, then those of its requests not yet
+        # started, each as Hermes' own call object, the ID the model sent and the response ID.
         self._latest_response: dict[str, tuple[str | None, set[str]]] = {}
         self._requests: dict[str, list[tuple[Any, str, str | None]]] = {}
+        self._agents: dict[str, weakref.ref[Any]] = {}
         self._overlapping: dict[tuple[str, str], int] = {}
         self._invocations: dict[str, dict[str, Any]] = {
             "root": {
@@ -128,6 +139,8 @@ class SandboxHermesObserver:
             import agent.context_compressor as compressor
 
             _install_summary_capture(compressor)
+        global _active_observer
+        _active_observer = self
         self._instrument(agent, "root", wrap_conversation=False)
         return self
 
@@ -160,12 +173,12 @@ class SandboxHermesObserver:
 
     def _instrument(self, agent: Any, invocation_id: str, *, wrap_conversation: bool) -> None:
         agent._gym_invocation_id = invocation_id
+        self._agents[invocation_id] = weakref.ref(agent)
         agent._gym_on_iteration_limit_reached = self.on_iteration_limit_reached
         self._chain_callback(agent, "tool_start_callback", self._tool_started, invocation_id)
         self._chain_callback(agent, "tool_complete_callback", self._tool_completed, invocation_id)
         self._wrap_tool_execution(agent, invocation_id)
         self._wrap_model_calls(agent, invocation_id)
-        self._wrap_tool_requests(agent, invocation_id)
         self._wrap_compaction(agent, invocation_id)
 
         children = getattr(agent, "_active_children", None)
@@ -244,6 +257,8 @@ class SandboxHermesObserver:
                         self._gap("model_response_id_unavailable", invocation_id)
                     # Clear it first, so an unreadable response cannot leave the previous one in place.
                     self._latest_response.pop(invocation_id, None)
+                    # Hermes starts or drops every call of a response before it asks for the next one.
+                    self._requests.pop(invocation_id, None)
                     self._latest_response[invocation_id] = (response_id, _requested_tool_ids(response))
             except Exception as error:
                 self._gap("hermes_observer_error", invocation_id, f"model_response:{type(error).__name__}")
@@ -251,31 +266,25 @@ class SandboxHermesObserver:
 
         agent._interruptible_api_call = call
 
-    def _wrap_tool_requests(self, agent: Any, invocation_id: str) -> None:
+    def on_model_response(self, *, session_id: str = "", assistant_message: Any = None, **_: Any) -> None:
         """Keep each requested call object with the ID the model sent.
 
-        Hermes renames repeated IDs here and parallel vLLM IDs right after, both in place, before the start callback.
-        The object therefore shows the callback's ID, without repeating Hermes' renaming rules.
+        Hermes calls this once per response, before it renames repeated and parallel vLLM IDs on the same objects. The
+        object therefore shows the start callback's ID later, without repeating Hermes' renaming rules.
         """
-        original = getattr(agent, _TOOL_REQUESTS_METHOD, None)
-        if not callable(original):
-            self._gap("hermes_hook_unavailable", invocation_id, _TOOL_REQUESTS_METHOD)
-            return
-
-        def observed(tool_calls: Any, *args: Any, **kwargs: Any) -> Any:
-            try:
-                with self._lock:
-                    response_id, requested = self._latest_response.get(invocation_id, (None, set()))
-                    self._requests.setdefault(invocation_id, []).extend(
-                        (call, call_id, response_id)
-                        for call in tool_calls or []
-                        if (call_id := _field(call, "id")) in requested
-                    )
-            except Exception as error:
-                self._gap("hermes_observer_error", invocation_id, f"tool_requests:{type(error).__name__}")
-            return original(tool_calls, *args, **kwargs)
-
-        setattr(agent, _TOOL_REQUESTS_METHOD, observed)
+        with self._lock:
+            invocation_id = next(
+                (key for key, agent in self._agents.items() if getattr(agent(), "session_id", None) == session_id),
+                None,
+            )
+            if invocation_id is None:
+                return
+            response_id, requested = self._latest_response.get(invocation_id, (None, set()))
+            self._requests[invocation_id] = [
+                (call, call_id, response_id)
+                for call in getattr(assistant_message, "tool_calls", None) or []
+                if (call_id := _field(call, "id")) in requested
+            ]
 
     def _take_request(self, invocation_id: str, call_id: str) -> tuple[str | None, str | None]:
         """Return the ID the model sent and its response ID, once, for the call Hermes now names ``call_id``."""
