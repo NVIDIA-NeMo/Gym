@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -200,6 +201,7 @@ class TestConfig:
         agent, _ = _agent()
         cfg = agent.config
         assert (cfg.max_steps, cfg.max_time_seconds, cfg.stop_tools) == (50, 7200.0, ["ask_user"])
+        assert cfg.max_elapsed_seconds == 10_800.0
         assert (cfg.max_output_tokens_cap, cfg.min_output_tokens, cfg.context_margin_tokens) == (65_536, 2_048, 256)
         assert cfg.cline_max_consecutive_mistakes == 3
         assert cfg.simulate_max_attempts == 3
@@ -320,19 +322,83 @@ class TestStopReasons:
 
     async def test_time_cap_is_checked_before_each_model_call(self) -> None:
         agent, script = _agent(_model(_fc("bash", "c1")), _model(_msg("never")), max_time_seconds=10)
-        with patch(f"{MOD}.monotonic", side_effect=[0.0, 1.0, 11.0, 12.0]):
+        with patch(f"{MOD}.monotonic", side_effect=[0.0, 1.0, 2.0, 11.0, 12.0]):
             response, *_ = await _episode(agent)
         assert response.metadata == {
             "stop_reason": "time_cap",
             "steps": "1",
             "elapsed_seconds": "12",
+            "simulator_retry_seconds": "0",
             "model_calls": json.dumps([{"input_tokens": 100, "output_tokens": 10, "cut_off": False, "kept": True}]),
         }
         assert len(script.model_calls) == 1 and len(script.tool_calls) == 1
 
+    async def test_failed_simulator_attempts_do_not_count_toward_the_time_cap(self) -> None:
+        tools = [_http({"output": "OUT1", "retry_seconds": 30.0}), _http({"output": "OUT2", "retry_seconds": 0.0})]
+        models = [_model(_fc("bash", "c1")), _model(_fc("bash", "c2")), _model(_msg("never"))]
+        agent, script = _agent(*models, tools=tools, max_time_seconds=10)
+        # 35 s in, 30 of them lost to the simulator: the turn goes on. At 41 s it has used 11 s of its own: capped.
+        with patch(f"{MOD}.monotonic", side_effect=[0.0, 1.0, 2.0, 35.0, 36.0, 41.0, 41.0]):
+            response, *_ = await _episode(agent)
+        assert response.metadata["stop_reason"] == "time_cap" and response.metadata["steps"] == "2"
+        assert (response.metadata["elapsed_seconds"], response.metadata["simulator_retry_seconds"]) == ("41", "30")
+        assert len(script.tool_calls) == 2
+
+    async def test_error_replies_from_the_resources_server_do_not_count_either(self) -> None:
+        tools = [_http(status=500, body="oops"), _http({"output": "OUT1", "retry_seconds": 2.0})]
+        agent, _ = _agent(_model(_fc("bash", "c1")), _model(_msg("Done.")), tools=tools, max_time_seconds=10)
+        with (
+            patch(f"{MOD}.monotonic", side_effect=[0.0, 1.0, 2.0, 15.0, 15.0]),
+            patch(f"{MOD}.perf_counter", side_effect=[100.0, 100.0, 107.0]),
+        ):
+            response, *_ = await _episode(agent)
+        assert response.metadata["stop_reason"] == "final_message"
+        assert response.metadata["simulator_retry_seconds"] == "9"
+
+    async def test_the_whole_turn_is_bounded_whatever_the_simulator_lost(self) -> None:
+        # Every second of the turn is lost to failed attempts, so max_time_seconds alone would never end it.
+        tools = [_http({"output": f"OUT{i}", "retry_seconds": 30.0}) for i in range(4)]
+        agent, script = _agent(
+            *[_model(_fc("bash", f"c{i}")) for i in range(4)], tools=tools, max_time_seconds=10, max_elapsed_seconds=50
+        )
+        with patch(f"{MOD}.monotonic", side_effect=[0.0, 0.0, 0.0, 30.0, 30.0, 60.0, 60.0]):
+            response, *_ = await _episode(agent)
+        assert (response.metadata["stop_reason"], response.metadata["steps"]) == ("time_cap", "2")
+        assert len(script.tool_calls) == 2
+
+    async def test_no_simulator_call_starts_after_the_deadline(self) -> None:
+        agent, script = _agent(_model(_fc("bash", "c1"), _fc("bash", "c2")), max_elapsed_seconds=50)
+        with patch(f"{MOD}.monotonic", side_effect=[0.0, 0.0, 1.0, 50.0, 50.0]):
+            response, *_ = await _episode(agent)
+        assert response.metadata["stop_reason"] == "time_cap" and len(script.tool_calls) == 1
+        assert _types(response.output) == ["function_call", "function_call", "function_call_output"]
+
+    async def test_a_simulator_call_in_flight_at_the_deadline_is_abandoned_and_the_turn_kept(self) -> None:
+        agent, script = _agent(_model(_fc("bash", "c1")), max_elapsed_seconds=0.05)
+        routed = agent.server_client.post
+
+        async def post(*args: Any, **kwargs: Any) -> Any:
+            if kwargs["url_path"] == "/simulate_tool_call":
+                await asyncio.sleep(30)
+            return await routed(*args, **kwargs)
+
+        with patch.object(agent.server_client, "post", post):
+            response, *_ = await _episode(agent)
+        assert response.metadata["stop_reason"] == "time_cap" and script.tool_calls == []
+        assert _types(response.output) == ["function_call"]
+        # The rollout still gets its row, masked with the reason.
+        out = await env.make_server().verify(env.req(), _verify_request(response))
+        assert out.failure_kind == "agentic_turn_simulation:time_cap" and out.reward == 0.0
+        assert getattr(out, MASK_SAMPLE_FIELD) is True
+
+    async def test_a_request_timeout_is_not_taken_for_the_deadline(self) -> None:
+        agent, _ = _agent(_model(_fc("bash", "c1")))
+        with patch.object(agent, "_simulate", AsyncMock(side_effect=TimeoutError)), pytest.raises(TimeoutError):
+            await _episode(agent)
+
     async def test_no_caps_when_disabled(self) -> None:
         steps = [_model(_fc("bash", f"c{i}")) for i in range(3)] + [_model(_msg("done"))]
-        agent, _ = _agent(*steps, max_steps=0, max_time_seconds=None)
+        agent, _ = _agent(*steps, max_steps=0, max_time_seconds=None, max_elapsed_seconds=None)
         response, *_ = await _episode(agent)
         assert response.metadata["stop_reason"] == "final_message" and response.metadata["steps"] == "4"
 
@@ -395,12 +461,14 @@ class TestToolCalls:
 
     async def test_a_persistent_error_is_a_simulator_failure_that_verify_masks(self, sleep: AsyncMock) -> None:
         tools = [_http(status=500, body="Internal Server Error") for _ in range(3)]
-        agent, script = _agent(_model(_fc("bash", "c1")), _model(_msg("It broke.")), tools=tools)
+        # The turn is lost at the failed call: neither the reply's other call nor another model step runs.
+        agent, script = _agent(_model(_fc("bash", "c1"), _fc("bash", "c2")), tools=tools)
         response, *_ = await _episode(agent, _body(tools=[BASH_TOOL]))
         failed = simulator_failure("HTTP 500: Internal Server Error")
         assert len(script.tool_calls) == 3 and [c.args for c in sleep.await_args_list] == [(1,), (2,)]
-        assert response.output[1].output == failed and script.model_calls[1]["json"].input[-1].output == failed
-        assert response.metadata["stop_reason"] == "final_message"
+        assert _types(response.output) == ["function_call", "function_call", "function_call_output"]
+        assert response.output[-1].output == failed and len(script.model_calls) == 1
+        assert response.metadata["stop_reason"] == "simulator_failed"
         # The resources server's /verify recognizes its own failure output: masked, and no judge is called.
         server = env.make_server()
         out = await server.verify(env.req(), _verify_request(response))
@@ -423,20 +491,20 @@ class TestToolCalls:
 
     async def test_the_attempts_are_configurable(self, sleep: AsyncMock) -> None:
         tools = [_http(status=502, body="bad gateway")]
-        agent, script = _agent(_model(_fc("bash", "c1")), _model(_msg("ok")), tools=tools, simulate_max_attempts=1)
+        agent, script = _agent(_model(_fc("bash", "c1")), tools=tools, simulate_max_attempts=1)
         response, *_ = await _episode(agent)
         assert len(script.tool_calls) == 1 and response.output[1].output == simulator_failure("HTTP 502: bad gateway")
         sleep.assert_not_awaited()
 
     async def test_session_cookies_survive_an_error_reply(self) -> None:
         # Gym's error replies set no cookie: the session must still reach the retries, the later calls and /verify.
-        errors = [_http(status=500, body="Internal Server Error") for _ in range(4)]
-        tools = [*errors, _http({"output": "ok"}, cookies={"session": "b"})]
+        error, ok = _http(status=500, body="Internal Server Error"), _http({"output": "ok"})
+        tools = [error, error, ok, error, _http({"output": "ok"}, cookies={"session": "b"})]
         step = _model(_fc("bash", "c1"), _fc("bash", "c2"), _fc("bash", "c3"))
         harness = {"stop_tools": ["ask_user"], "protocol": "native"}
         agent, script = _agent(step, _model(_msg("done")), tools=tools, harness=harness)
         *_, resources_cookies = await _episode(agent, resources_server_cookies={"session": "a"})
-        # c1 fails its three attempts; c2 fails once, then succeeds and sets a cookie; c3 carries it.
+        # c1 fails twice, then succeeds; c2 fails once, then succeeds and sets a cookie; c3 carries it.
         assert [c["json"]["call_id"] for c in script.tool_calls] == ["c1", "c1", "c1", "c2", "c2", "c3"]
         assert [c["cookies"] for c in script.tool_calls] == [{"session": "a"}] * 5 + [{"session": "b"}]
         assert resources_cookies == {"session": "b"}
@@ -680,23 +748,23 @@ class TestModelCallUsage:
 
 class TestTrajectory:
     async def test_turns_tool_calls_and_gaps_are_recorded(self) -> None:
-        step1 = _model(_reasoning("plan"), _msg("Checking."), _fc("bash", "c1"), _fc("read_file", "c2"), rid="r1")
-        step2 = _model(_msg("Done."), rid="")
+        step1 = _model(_reasoning("plan"), _msg("Checking."), _fc("bash", "c1"), rid="r1")
+        step2 = _model(_fc("read_file", "c2"), rid="")
         tools = [_http({"output": "OUT1"}), *(_http(status=502, body="bad gateway") for _ in range(3))]
         agent, _ = _agent(step1, step2, tools=tools)
         response, trajectory, *_ = await _episode(agent, task_id="t1", rollout_id="0-1", collect_trajectory=True)
 
         assert (trajectory.task_id, trajectory.rollout_id) == ("t1", "0-1")
         (invocation,) = trajectory.invocations
-        assert invocation.status == "completed" and invocation.invocation_id == "root"
+        assert invocation.status == "incomplete" and invocation.invocation_id == "root"
         assert [ref.response_id for ref in invocation.model_calls] == ["r1"]
         assert len(invocation.conversation) == 1 + len(response.output)
 
         first, second = trajectory.turns
         assert (first.turn_no, second.turn_no) == (1, 2)
-        assert _types(first.answer) == ["message", "function_call", "function_call"]
+        assert _types(first.answer) == ["message", "function_call"] and _types(second.answer) == ["function_call"]
         assert first.reasoning_content[0]["summary"][0]["text"] == "plan" and second.reasoning_content is None
-        assert (first.step_count, second.step_count) == (2, 2)
+        assert (first.step_count, second.step_count) == (1, 2)
         assert [ref.response_id for ref in first.model_calls] == ["r1"] and second.model_calls == []
 
         ok, failed = trajectory.tool_calls
@@ -707,7 +775,7 @@ class TestTrajectory:
             None,
             "OUT1",
         )
-        # A call that failed every attempt: the last HTTP status, and the output the model was given.
+        # A call that failed every attempt: the last HTTP status, and the simulator failure that ended the turn.
         assert (failed.status, failed.error_type) == ("failed", "http_502")
         assert failed.output == simulator_failure("HTTP 502: bad gateway")
         assert ok.completed_at >= ok.started_at and ok.duration_ms >= 0

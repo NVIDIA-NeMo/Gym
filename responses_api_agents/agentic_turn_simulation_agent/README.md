@@ -18,8 +18,9 @@ episode loop.
   An error reply from the resources server (not 2xx or 3xx) is retried, `simulate_max_attempts` times in all, after
   1, 2, ... seconds. If every attempt fails, the tool result is the resources server's simulator-failure output, so
   `/verify` masks the turn as `simulator_failed` instead of judging a turn that got an error page as a tool result.
-- **What ends the turn** (`response.metadata.stop_reason`, with `steps`, `elapsed_seconds` and the per-call
-  [token usage](#token-usage) `model_calls`):
+  The turn stops at the first simulator failure, since it is masked whatever follows.
+- **What ends the turn** (`response.metadata.stop_reason`, with `steps`, `elapsed_seconds`, `simulator_retry_seconds`
+  and the per-call [token usage](#token-usage) `model_calls`):
 
   | `stop_reason` | When | How the server scores it (defaults) |
   |---|---|---|
@@ -28,7 +29,8 @@ episode loop.
   | the stop tool's name | A call to one of the row's stop tools. It never runs; the reply's other calls run first and their results are kept (Cline rows: only the calls before it, as Cline runs them in order) | judged |
   | `mistake_limit` | Cline rows: `cline_max_consecutive_mistakes` replies in a row without a tool call | judged |
   | `max_steps` | The step cap, checked before each model call | 0 (`unfinished_turn`) |
-  | `time_cap` | The wall-clock cap, checked before each model call | masked |
+  | `time_cap` | `max_time_seconds` without `simulator_retry_seconds`, checked before each model call, or `max_elapsed_seconds` in all, which also abandons a simulator call in flight | masked |
+  | `simulator_failed` | The simulator gave no usable answer to a call after every attempt | masked |
   | `context_overflow` | The history no longer fits the policy's context | masked at `steps` 0 (the row does not fit), else 0 |
   | `max_output_tokens` | A cut-off reply with a tool call or nothing visible, once the budget cannot grow | 0 (`unfinished_turn`) |
 
@@ -80,7 +82,8 @@ Cline sends them. A reply without a tool call gets Cline's own "no tools used" m
 | `resources_server` | required | The `agentic_turn_simulation` resources server. |
 | `model_server` | required | The policy model server. |
 | `max_steps` | `50` | Model steps per turn. `0` disables. |
-| `max_time_seconds` | `7200` | Wall-clock cap per turn. `null` or `0` disables. Lower it for training. |
+| `max_time_seconds` | `7200` | Wall-clock cap per turn, not counting the time lost to failed simulator attempts (`simulator_retry_seconds`). `null` or `0` disables. Lower it for training. |
+| `max_elapsed_seconds` | `10800` | Wall-clock cap per turn with everything counted. Keep it well below the job's walltime and the resources server's `session_ttl_seconds`. One model call can overrun it. It also bounds a larger `max_time_seconds`, so raise both. At the value of `max_time_seconds`, failed simulator attempts count toward the cap again. `null` or `0` disables. |
 | `stop_tools` | `[ask_user]` | Stop tools when the resources server has no session for the request. |
 | `max_output_tokens_cap` | `65536` | Ceiling for doubling the output budget. `0` disables doubling. |
 | `min_output_tokens` | `2048` | Smallest shrunk budget worth retrying with. |
