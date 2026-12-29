@@ -87,6 +87,7 @@ from nemo_gym.sandbox import (
 from nemo_gym.server_runtime import (
     BaseRunRequest,
     BaseVerifyResponse,
+    MCPSSEConnection,
     MCPStdioConnection,
     MCPToolAccess,
     mcp_grants_over,
@@ -113,9 +114,9 @@ from responses_api_agents.hermes_agent.sandbox import (
 )
 
 
-# The MCP transports Gym configures for Hermes: a `command` entry over stdio, a `url` entry over streamable HTTP. The
-# pinned Hermes client also has an SSE transport, but Gym does not configure SSE grants for Hermes yet.
-HERMES_MCP_TRANSPORTS = frozenset({"stdio", "streamable_http"})
+# The MCP transports Gym configures for Hermes: a `command` entry over stdio, a `url` entry over streamable HTTP, and
+# a `url` entry with `transport: sse` over SSE.
+HERMES_MCP_TRANSPORTS = frozenset({"stdio", "streamable_http", "sse"})
 
 
 def _hermes_mcp_server(access: MCPToolAccess) -> dict[str, Any]:
@@ -123,8 +124,9 @@ def _hermes_mcp_server(access: MCPToolAccess) -> dict[str, Any]:
 
     Hermes starts a stdio grant's command in the sandbox, as the user it runs as, with the grant's ``env`` over the
     few variables it passes its servers (PATH, HOME, USER, the locale, TERM, SHELL, TMPDIR and XDG_*), and reaches a
-    streamable HTTP grant at its URL with its headers. A grant is for tools, so Hermes' resource and prompt helper
-    tools stay off.
+    streamable HTTP or SSE grant at its URL with its headers. An SSE entry names its transport: without it Hermes
+    tries streamable HTTP at the URL first. A grant is for tools, so Hermes' resource and prompt helper tools stay
+    off.
     """
     connection = access.connection
     entry: dict[str, Any]
@@ -134,6 +136,8 @@ def _hermes_mcp_server(access: MCPToolAccess) -> dict[str, Any]:
             entry["env"] = dict(connection.env)
     else:
         entry = {"url": str(connection.url), "headers": connection.headers}
+        if isinstance(connection, MCPSSEConnection):
+            entry["transport"] = "sse"
     return {**entry, "tools": {"resources": False, "prompts": False}}
 
 
@@ -518,12 +522,11 @@ class HermesAgent(SimpleResponsesAPIAgent):
         unsupported = unusable_required_grants(tool_accesses, HERMES_MCP_TRANSPORTS)
         if unsupported:
             raise AgentSeedRejectedError(
-                "Hermes Agent supports only stdio and streamable HTTP MCP tool grants (Gym does not configure SSE "
-                "grants for Hermes yet); required grants it cannot use: " + ", ".join(unsupported)
+                "Hermes Agent supports only MCP tool grants, over stdio, streamable HTTP or SSE; required grants it "
+                "cannot use: " + ", ".join(unsupported)
             )
         # Hermes exposes each MCP server it configures as a toolset of the same name, so such a name must not shadow a
-        # built-in one. An optional grant over a transport Hermes cannot use is left out at activation, so it is not
-        # checked here.
+        # built-in one. An optional grant Hermes cannot use is left out at activation, so it is not checked here.
         granted = [access.name for access in mcp_grants_over(tool_accesses, HERMES_MCP_TRANSPORTS)]
         colliding = sorted(set(granted) & await asyncio.to_thread(builtin_toolsets)) if granted else []
         if colliding:
@@ -873,7 +876,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         agent_session_id: str,
         state: HermesSandboxSession,
     ) -> AgentEpisode:
-        # Seeding refused a required SSE grant; an optional one is left out.
+        # Seeding refused a required grant Hermes cannot use; an optional one is left out.
         mcp_accesses = mcp_grants_over(self.effective_tool_accesses(state.request), HERMES_MCP_TRANSPORTS)
         payload = self._worker_payload(
             body,
