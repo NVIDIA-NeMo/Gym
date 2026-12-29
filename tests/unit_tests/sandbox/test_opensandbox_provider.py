@@ -17,7 +17,6 @@ import asyncio
 import builtins
 import functools
 import gc
-import hashlib
 import importlib.metadata
 import json
 import logging
@@ -3549,12 +3548,31 @@ async def test_exec_failure_keeps_what_the_lifecycle_api_said_about_a_live_sandb
     [
         ("/usr/bin/python3 -c 'print(1)'", "python3"),
         (["/opt/tool/bin/pytest", "-k", "private"], "pytest"),
+        ("./run-tests.sh --all", "run-tests.sh"),
         ("API_TOKEN=private-value curl https://example.com", None),
+        ("API_TOKEN=prefix/private-value curl https://example.com", None),
         ("'private words' | wc", None),
+        ("'/private-value words' | wc", None),
+        (["/opt/a b/private-value"], None),
+        ("#/private-value\nls", None),
+        ("$(cat /private-value)", None),
         ("x" * 40, None),
         ("", None),
     ],
-    ids=["path", "argv", "assignment", "quoted", "long_word", "empty"],
+    ids=[
+        "path",
+        "argv",
+        "relative_path",
+        "assignment",
+        "assignment_with_slash",
+        "quoted",
+        "quoted_path",
+        "argv_path_with_space",
+        "comment",
+        "substitution",
+        "long_word",
+        "empty",
+    ],
 )
 async def test_failure_identifies_the_command_without_its_text(
     monkeypatch: pytest.MonkeyPatch, command: str | list[str], program: str | None
@@ -3570,7 +3588,6 @@ async def test_failure_identifies_the_command_without_its_text(
     details = lost.value.details
     assert details.command_program == program
     assert details.command_chars == len(text)
-    assert details.command_sha256 == hashlib.sha256(text.encode()).hexdigest()
     assert "private" not in json.dumps(details.model_dump(mode="json"))
 
 
@@ -3639,7 +3656,6 @@ async def test_lost_command_status_tells_what_the_lifecycle_api_said(
     details = lost.value.event.model_dump(mode="json")["details"]
     assert {key: value for key, value in details.items() if key.startswith("provider_state")} == told
     assert (details["command_program"], details["command_chars"]) == ("long", len("long agent command"))
-    assert details["command_sha256"] == hashlib.sha256(b"long agent command").hexdigest()
     assert details["command_elapsed_s"] == 0
     assert commands.run_calls == 1
     assert len(commands.status_calls) >= 2

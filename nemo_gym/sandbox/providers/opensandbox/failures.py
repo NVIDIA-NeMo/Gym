@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Translate OpenSandbox SDK and transport observations into registered failure kinds."""
 
-import hashlib
 import re
 import shlex
 import time
@@ -38,17 +37,17 @@ class _RunningCommand:
             text, words = self.command, self.command.split(maxsplit=1)
         else:
             text, words = shlex.join(self.command), list(self.command[:1])
-        program = words[0].rsplit("/", 1)[-1] if words else ""
+        program = _PROGRAM_WORD.fullmatch(words[0]) if words else None
         return {
-            "command_program": program if _PROGRAM_NAME.fullmatch(program) else None,
+            "command_program": program[1] if program else None,
             "command_chars": len(text),
-            "command_sha256": hashlib.sha256(text.encode(errors="surrogatepass")).hexdigest(),
             "command_elapsed_s": round(time.monotonic() - self.started_at),
         }
 
 
-# An assignment such as TOKEN=value, a quoted word or a long token is not taken for a program name.
-_PROGRAM_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.+-]{0,31}")
+# The whole first word must be a plain name or path. In an assignment such as TOKEN=a/value, a quoted word or a
+# comment, the part after the last slash can be a secret.
+_PROGRAM_WORD = re.compile(r"(?:[A-Za-z0-9_.+-]*/)*([A-Za-z][A-Za-z0-9_.+-]{0,31})")
 _RUNNING_COMMAND: ContextVar[_RunningCommand | None] = ContextVar("opensandbox_running_command", default=None)
 
 

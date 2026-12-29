@@ -58,7 +58,6 @@ def test_unset_provider_state_is_not_written():
                 container_exit_code=137,
                 command_program="python",
                 command_chars=15,
-                command_sha256="0" * 64,
                 command_elapsed_s=30,
             ),
         ),

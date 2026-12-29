@@ -95,11 +95,10 @@ class SandboxFailureDetails(BaseModel):
     provider_status_message: str | None = Field(default=None, max_length=2000)
     container_exit_code: int | None = None
     # The command of the failed exec and the time since that exec began. A command can carry secrets and task
-    # content, so its text is not saved: the program name, when the first word looks like one, and the length and
-    # SHA-256 of the whole text, which identify a command a reader already has.
+    # content, so neither its text nor a hash of it, which confirms a guess, is saved: only its length and, when the
+    # first word is a plain name or path, the program name.
     command_program: str | None = Field(default=None, max_length=32)
     command_chars: int | None = Field(default=None, ge=0)
-    command_sha256: str | None = Field(default=None, max_length=64)
     command_elapsed_s: int | None = Field(default=None, ge=0)
 
     @model_serializer(mode="wrap")
