@@ -472,6 +472,8 @@ def test_strict_export_rejects_output_details_not_losslessly_representable_by_in
         ("trailing-reasoning", "reasoning is not followed by an agent answer"),
         ("copied-assistant", "copied assistant context is not supported"),
         ("later-user-message", "later system or user turns are not supported"),
+        ("image-after-answer", "later system or user turns are not supported"),
+        ("incomplete-tool-image", "expected completed, got 'incomplete'"),
         ("no-agent-output", "contains no agent output"),
     ],
 )
@@ -492,6 +494,10 @@ def test_strict_export_rejects_incomplete_or_lossy_conversation_boundaries(mutat
         conversation.insert(2, {"type": "message", "role": "assistant", "content": "Earlier answer."})
     elif mutation == "later-user-message":
         conversation.insert(7, {"type": "message", "role": "user", "content": "Try again."})
+    elif mutation == "image-after-answer":
+        conversation.append({"type": "message", "role": "user", "content": [_image()]})
+    elif mutation == "incomplete-tool-image":
+        conversation.insert(7, {"type": "message", "role": "user", "status": "incomplete", "content": [_image()]})
     else:
         conversation[:] = conversation[:2]
         rollout["ng_trajectory"]["tool_calls"] = []
@@ -986,6 +992,30 @@ def test_export_writes_each_image_once_beside_the_trajectories(tmp_path: Path) -
     for name in ("3-7.json", "4-7.json"):
         trajectory = AtifTrajectoryV1_7.model_validate_json((output / name).read_text())
         assert _parts(trajectory.steps[1].message)[1] == _image_part()
+
+
+def test_export_keeps_simple_agent_tool_images_after_the_turns_results(tmp_path: Path) -> None:
+    rollout = _canonical_rollout()
+    trajectory = rollout["ng_trajectory"]
+    messages = [
+        {"type": "message", "role": "user", "content": [_image()]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Crop"}, _image()]},
+    ]
+    trajectory["invocations"][0]["conversation"][7:7] = messages
+    trajectory["turns"][1]["question"].extend(messages)
+    source = tmp_path / "rollouts.jsonl"
+    _write_jsonl(source, [rollout])
+    output = tmp_path / "atif"
+
+    export_rollouts_to_atif(_export_config(source, output))
+
+    exported = AtifTrajectoryV1_7.model_validate_json((output / "3-7.json").read_bytes())
+    results = exported.steps[2].observation.results
+    assert [result.source_call_id for result in results] == ["call-read", "call-search", None, None]
+    assert results[2].extra == {"nemo_gym": {"observation_source": "user_turn"}}
+    assert _parts(results[2].content) == [_image_part()]
+    assert _parts(results[3].content) == [{"type": "text", "text": "Crop"}, _image_part()]
+    assert (output / _PNG_PATH).read_bytes() == _PNG
 
 
 def test_failed_export_leaves_no_staged_images(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

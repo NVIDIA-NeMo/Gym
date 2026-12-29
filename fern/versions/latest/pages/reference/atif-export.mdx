@@ -10,7 +10,9 @@ For command options and an example, see [`gym eval export`](/main/reference/cli-
 NeMo Relay. The initial converter accepts a completed root invocation with one initial system/user input phase, exactly one
 captured model call per turn, text and image content (including ordered multipart tool results), and unambiguous function-call and
 function-result relationships. Model calls may be joined by `model_call_id` or by a unique `(model_ref, response_id)`
-pair. It rejects later user/system turns and source records when their status, evidence gaps, content type, invocation
+pair. Immediately after a group of tool results, `simple_agent` sends each image as a user message with an optional
+text label. The exporter keeps these messages as observations on that step without assigning them to a specific call.
+It rejects other later user/system turns and source records when their status, evidence gaps, content type, invocation
 structure, tool correlation, or provider completion evidence would require dropping or guessing information. This strict
 boundary means an accepted conversion is complete for the supported source profile; it does not claim that the original
 agent harness observed every action outside Gym.

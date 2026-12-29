@@ -796,6 +796,21 @@ def _build_groups(trajectory: TrajectoryRecord, invocation: Any) -> tuple[list[A
                 for output in output_sequence
             ]
 
+            # simple_agent appends each image as a user message after all tool results. Preserve its
+            # position in the next question without guessing which of the calls produced it.
+            while index < len(conversation):
+                image_turn = conversation[index]
+                if not isinstance(image_turn, (NeMoGymEasyInputMessage, NeMoGymMessage)) or image_turn.role != "user":
+                    break
+                parts = _message_content(image_turn, path=f"ng_trajectory.invocations[0].conversation[{index}]")
+                if not isinstance(parts, list) or [part.type for part in parts] not in (["image"], ["text", "image"]):
+                    break
+                results.append(
+                    AtifObservationResult(content=parts, extra={"nemo_gym": {"observation_source": "user_turn"}})
+                )
+                prefix.append(image_turn)
+                index += 1
+
             step = AtifStep(
                 step_id=len(steps) + 1,
                 source="agent",
