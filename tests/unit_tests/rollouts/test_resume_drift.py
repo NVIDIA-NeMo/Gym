@@ -372,6 +372,74 @@ def test_the_same_agent_time_limit_resumes_across_an_episode_timeout_change(tmp_
     assert entry["operational_keys"] == ["servers.harbor.environment_servers.harbor.default_episode_timeout_seconds"]
 
 
+def harbor_with_agent(
+    harness: str = "terminus_2_agent", *, override: int | None = 21600, **limits: int | None
+) -> dict:
+    config = harbor_server(
+        agent_timeout_sec_override=override,
+        agent_server={"type": "responses_api_agents", "name": "worker"},
+    )
+    config["worker"] = {"responses_api_agents": {harness: limits}}
+    return config
+
+
+@pytest.mark.parametrize(
+    ("harness", "field", "before", "after"),
+    [
+        ("terminus_2_agent", "timeout", 10800, 21600),
+        ("terminus_2_agent", "timeout", 21600, 10800),
+        ("terminus_2_sandboxed_agent", "sandbox_timeout", 10800, 21600),
+        ("hermes_agent", "sandbox_runner_timeout_seconds", 10800, 21600),
+        ("harbor_oracle_agent", "max_solve_timeout_s", None, 10800),
+        ("legal_agent_bench_native", "agent_timeout_seconds", 10800, 21600),
+        ("react_toolbelt_agent", "wall_clock_timeout_sec", 10800, 21600),
+    ],
+)
+def test_resume_refuses_a_harness_timeout_that_changes_the_harbor_budget(
+    tmp_path: Path, harness: str, field: str, before: int | None, after: int
+) -> None:
+    path, materialized = saved_run(tmp_path, harbor_with_agent(harness, **{field: before}))
+    resumed = current_manifest(tmp_path, harbor_with_agent(harness, **{field: after}))
+
+    with pytest.raises(ConfigError, match="semantic settings differ") as exc:
+        validate_resume(path, resumed, materialized)
+    assert f"worker.responses_api_agents.{harness}.{field}" in str(exc.value)
+    assert not resume_drift_path_for(path).exists()
+
+
+@pytest.mark.parametrize("override", [None, 10800])
+def test_resume_keeps_a_nonbinding_harness_timeout_operational(tmp_path: Path, override: int | None) -> None:
+    path, materialized = saved_run(tmp_path, harbor_with_agent(timeout=10800, override=override))
+    resumed = current_manifest(tmp_path, harbor_with_agent(timeout=21600, override=override))
+
+    with pytest.warns(UserWarning, match="terminus_2_agent.timeout"):
+        assert validate_resume(path, resumed, materialized) is not None
+
+
+def test_harbor_budget_applies_only_to_the_referenced_agent(tmp_path: Path) -> None:
+    config = harbor_with_agent(timeout=21600)
+    config["other"] = {"responses_api_agents": {"terminus_2_agent": {"timeout": 10800}}}
+    path, materialized = saved_run(tmp_path, config)
+    config["other"]["responses_api_agents"]["terminus_2_agent"]["timeout"] = 21600
+    resumed = current_manifest(tmp_path, config)
+
+    with pytest.warns(UserWarning, match="other.responses_api_agents.terminus_2_agent.timeout"):
+        assert validate_resume(path, resumed, materialized) is not None
+
+
+def test_a_second_ceiling_can_keep_the_effective_harbor_budget_unchanged(tmp_path: Path) -> None:
+    config = harbor_with_agent("miniswe_sandboxed_agent", agent_timeout_sec=21600, agent_max_timeout_sec=3600)
+    path, materialized = saved_run(tmp_path, config)
+    limits = config["worker"]["responses_api_agents"]["miniswe_sandboxed_agent"]
+    limits["agent_timeout_sec"] = 10800
+    with pytest.warns(UserWarning, match="miniswe_sandboxed_agent.agent_timeout_sec"):
+        assert validate_resume(path, current_manifest(tmp_path, config), materialized) is not None
+
+    limits["agent_max_timeout_sec"] = 7200
+    with pytest.raises(ConfigError, match="miniswe_sandboxed_agent.agent_max_timeout_sec"):
+        validate_resume(path, current_manifest(tmp_path, config), materialized)
+
+
 def judge_with_template(template: str) -> dict:
     return {
         "policy_model": BASE["policy_model"],

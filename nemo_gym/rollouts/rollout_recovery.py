@@ -1141,6 +1141,8 @@ def _legacy_config_digests(identity: dict, config: Mapping[str, Any] | None = No
     """
     digests: dict[str, tuple[str, ...]] = {}
     for base in _earlier_collection_forms(identity, config or {}):
+        # An older run can include a collection default but predate a server's new null default.
+        digests.setdefault(_digest(_without_null_defaults(base)), ())
         for digest, restored in _null_default_digests(base).items():
             digests.setdefault(digest, restored)
     return digests
@@ -1290,6 +1292,47 @@ def _differing_keys(saved: Any, current: Any, prefix: str = "") -> list[str]:
     return [] if saved == current else [prefix or "<root>"]
 
 
+# Most harnesses cap the task's requested budget with "timeout". These use a different execution
+# ceiling. Setup, model calls, verifier and episode timeouts are independent of the agent budget.
+_AGENT_CEILINGS = {
+    "browsecomp_agent": ("sandbox_runner_timeout_seconds",),
+    "harbor_oracle_agent": ("max_solve_timeout_s",),
+    "hermes_agent": ("sandbox_runner_timeout_seconds",),
+    "langchain_deepagents_agent": ("sandbox_runner_timeout_seconds",),
+    "legal_agent_bench_native": ("agent_timeout_seconds",),
+    "mini_swe_agent": ("sandbox_runner_timeout_seconds",),
+    "miniswe_sandboxed_agent": ("agent_timeout_sec", "agent_max_timeout_sec"),
+    "react_toolbelt_agent": ("wall_clock_timeout_sec",),
+    "stirrup_agent": ("sandbox_runner_timeout_seconds",),
+    "terminus_2_sandboxed_agent": ("sandbox_timeout",),
+}
+
+
+def _harbor_agent_budgets(identity: dict) -> dict[str, float]:
+    """Effective Harbor budgets by harness setting, for explicit task overrides only."""
+    budgets: dict[str, float] = {}
+    for _, kind, implementation, settings in _server_settings(identity):
+        if (kind, implementation) != ("environment_servers", "harbor"):
+            continue
+        override = settings.get("agent_timeout_sec_override")
+        if override is None:
+            continue
+        agent = (settings.get("agent_server") or {}).get("name")
+        harnesses = identity["servers"].get(agent, {}).get("responses_api_agents", {})
+        for harness, config in harnesses.items():
+            fields = _AGENT_CEILINGS.get(harness, ("timeout",))
+            caps = [float(config[field]) for field in fields if config.get(field) is not None]
+            budget = min([float(override), *caps])
+            # A shared harness can serve several Harbor instances. The largest request exposes
+            # every change to a binding ceiling.
+            for field in fields:
+                if field not in config and field not in ("max_solve_timeout_s", "agent_max_timeout_sec"):
+                    continue
+                key = f"servers.{agent}.responses_api_agents.{harness}.{field}"
+                budgets[key] = max(budgets.get(key, 0.0), budget)
+    return budgets
+
+
 def _configuration_drift(
     path: Path, saved: "RunManifest", current: "RunManifest"
 ) -> tuple[list[str], list[str]] | None:
@@ -1304,8 +1347,15 @@ def _configuration_drift(
     if current.config_digest not in _CONFIG_IDENTITIES or _digest(identity) != saved.config_digest:
         return None
     # An identity an earlier Gym saved may hold credentials: compare on its credential-safe form.
-    keys = _differing_keys(_credential_safe(identity), _CONFIG_IDENTITIES[current.config_digest])
-    return [key for key in keys if _is_semantic(key)], [key for key in keys if not _is_semantic(key)]
+    before, after = _credential_safe(identity), _CONFIG_IDENTITIES[current.config_digest]
+    old_budgets, new_budgets = _harbor_agent_budgets(before), _harbor_agent_budgets(after)
+    semantic, operational = [], []
+    for key in _differing_keys(before, after):
+        if _is_semantic(key) or old_budgets.get(key) != new_budgets.get(key):
+            semantic.append(key)
+        else:
+            operational.append(key)
+    return semantic, operational
 
 
 def _record_resume_drift(path: Path, saved: "RunManifest", current: "RunManifest", keys: list[str]) -> None:

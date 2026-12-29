@@ -69,7 +69,9 @@ Terminus 2:
 The episode bound has to hold a sandbox start (900 seconds), the harness setup (300), the agent budget, and the
 task's verifier with its 30-second grace; 36,000 leaves 13,170 seconds for the verifier. The server refuses a bound
 that cannot hold the rest at startup, and a task whose verifier does not fit at seed, with the bound it needs.
-Report the budget with the score: each result's `responses_create_params.metadata.agent_timeout_sec` records it.
+Report the budget with the score. Each result's `responses_create_params.metadata.agent_timeout_sec` records the
+requested budget. The harness can cap it. With an explicit override, resume rejects a change to the harness limit
+that would change the effective budget.
 
 ### Tasks the resources server repairs
 
