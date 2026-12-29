@@ -438,6 +438,9 @@ class BaseModelServerConfig(BaseResponsesAPIModelConfig):
 
     debug: bool = False
 
+    def reasoning_effort_unsupported_reason(self) -> str:
+        return "base_model sends every request to /v1/completions, which has no reasoning_effort"
+
 
 class BaseModelServer(SimpleResponsesAPIModel):
     config: BaseModelServerConfig

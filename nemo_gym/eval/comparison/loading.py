@@ -145,12 +145,20 @@ def load_agg_metrics_file(
     rollouts_jsonl_fpath: str,
     role: RunRole,
     index: int = 0,
-    aggregate_metrics_fpath_override: Optional[str] = None,
+    aggregate_metrics_fpath_override: str | None = None,
+    *,
+    resolved_inputs: dict[Path, Path] | None = None,
 ) -> RunFile:
-    """Resolve and parse one run's `*_aggregate_metrics.json`."""
+    """Load one run, recording its resolved input paths for screening or confirmation when requested."""
+    rollouts = _resolve_under_cwd_or_install(rollouts_jsonl_fpath)
     metrics_path = resolve_aggregate_metrics_fpath(rollouts_jsonl_fpath, aggregate_metrics_fpath_override)
+    metrics_target = metrics_path
+    if resolved_inputs is not None:
+        metrics_target = metrics_path.resolve()
+        resolved_inputs[rollouts] = rollouts.resolve()
+        resolved_inputs[metrics_path] = metrics_target
 
-    if not metrics_path.exists():
+    if not metrics_target.exists():
         raise ConfigPathNotFoundError(
             f"Aggregate metrics not found: '{metrics_path}', derived from '{rollouts_jsonl_fpath}'. "
             "The run may have been collected with --disable-aggregation: run `gym eval aggregate` first, "
@@ -158,7 +166,7 @@ def load_agg_metrics_file(
             "--baseline-agg-metrics for --baseline, --baseline-runs-agg-metrics for --baseline-runs, "
             "or --candidates-agg-metrics for either candidate option."
         )
-    entries_by_agent = _read_agent_entries(metrics_path)
+    entries_by_agent = _read_agent_entries(metrics_target)
     if any("repeat_level_metrics" not in entry for entry in entries_by_agent.values()):
         warnings.warn(
             f"Repeat-level metrics are missing in '{metrics_path}'; calculating them from stored rollout summaries.",
@@ -168,7 +176,6 @@ def load_agg_metrics_file(
             name: entry if "repeat_level_metrics" in entry else _compute_repeat_metrics(entry)
             for name, entry in entries_by_agent.items()
         }
-    rollouts = _resolve_under_cwd_or_install(rollouts_jsonl_fpath)
     return RunFile(
         role=role,
         index=index,
@@ -284,13 +291,19 @@ def resolve_source_agent_selections(
     *,
     baseline_files: Sequence[RunFile],
     candidate_files: Sequence[RunFile],
-    agent_name: Optional[str] = None,
-    baseline_agent_name: Optional[str] = None,
-    baseline_agent_names: Optional[Sequence[str]] = None,
-    candidate_agent_names: Optional[Sequence[str]] = None,
-) -> Tuple[List[SourceAgentSelection], List[str], Dict[str, List[str]]]:
-    """Select common agents across all sources, or honor explicit per-source names."""
-    if baseline_agent_name is None and baseline_agent_names is None and candidate_agent_names is None:
+    agent_name: str | None = None,
+    baseline_agent_name: str | None = None,
+    baseline_agent_names: Sequence[str] | None = None,
+    candidate_agent_names: Sequence[str] | None = None,
+    single_pair: bool = False,
+) -> tuple[list[SourceAgentSelection], list[str], dict[str, list[str]]]:
+    """Select common agents, or resolve one agent per source for an explicit or fixed pair."""
+    if (
+        not single_pair
+        and baseline_agent_name is None
+        and baseline_agent_names is None
+        and candidate_agent_names is None
+    ):
         files = (*baseline_files, *candidate_files)
         if agent_name:
             for run_file in files:

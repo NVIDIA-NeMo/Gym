@@ -15,7 +15,9 @@ from nemo_gym.core.failure_kinds import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
     AGENT_RUN_ERROR,
+    AGENT_TIMEOUT,
     FAILURE_KINDS,
+    MODEL_OUTPUT_LIMIT,
     MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
     MODEL_REQUEST_REJECTED,
@@ -44,6 +46,7 @@ from nemo_gym.core.outcome_policy import choose_action as choose_action
 from nemo_gym.core.outcome_policy import failure_outcome_policy as failure_outcome_policy
 from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for, rebuild_failure
 from nemo_gym.server_runtime.base_environment_server import is_retryable_dependency_status
+from nemo_gym.trajectory.trajectory_record import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
 
 
 if TYPE_CHECKING:
@@ -58,11 +61,18 @@ AGENT_OUTCOME_METADATA_KEY = "ng_agent_outcome"
 HARNESS_STEP_LIMIT_METADATA_KEY = "harness_step_limit_reached"
 
 
-class AgentOutcome(BaseModel):
-    """Additional evidence distinguishing causes of a failed agent response.
+# The kinds that name the limit which ended a run: the run's time limit, the harness's own cap on steps, and a model
+# reply that stopped at its output-token limit. A harness adapter reports them on an incomplete response too.
+LIMIT_FAILURE_KINDS = frozenset({AGENT_TIMEOUT, AGENT_LIMIT, MODEL_OUTPUT_LIMIT})
 
-    Ordinary completion and limits already use response.status. HTTP status here
-    belongs to the upstream model request, not the agent endpoint's HTTP 200.
+
+class AgentOutcome(BaseModel):
+    """Additional evidence distinguishing causes of a failed agent response, and the limit that ended an incomplete one.
+
+    Ordinary completion uses response.status alone. A response a limit ended is incomplete or failed, depending on the
+    harness, and names the limit with one of ``LIMIT_FAILURE_KINDS`` either way. A context-limit stop likewise states
+    ``model_context_limit`` on its ``incomplete`` response (``report_context_limit``). HTTP status here belongs to the
+    upstream model request, not the agent endpoint's HTTP 200.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -174,6 +184,9 @@ class AgentOutcomePolicyConfig(OutcomePolicyConfig):
         default_factory=lambda: {
             AGENT_INVALID_OUTPUT: OutcomeAction.VERIFY,
             AGENT_LIMIT: OutcomeAction.VERIFY,
+            # A reply that stopped at its output-token limit is the model's result as well: what it produced is
+            # graded. ``agent_timeout`` on a failed response keeps the action of its failure class.
+            MODEL_OUTPUT_LIMIT: OutcomeAction.VERIFY,
             MODEL_TRANSPORT_ERROR: OutcomeAction.RETRY,
             MODEL_SERVER_QUEUE_TIMEOUT: OutcomeAction.RETRY,
             # Transient sandbox-provider failures reported by an agent: the episode runs again, which is not a
@@ -206,6 +219,38 @@ class AgentOutcomePolicyConfig(OutcomePolicyConfig):
     default_action: OutcomeAction = OutcomeAction.FAIL
 
 
+def reported_agent_outcome(response: "NeMoGymResponse") -> AgentOutcome | None:
+    """The outcome that the agent stated in ``response``, or ``None`` when it stated none or a malformed one.
+
+    An agent states its outcome as JSON under ``ng_agent_outcome`` in the response's metadata. In a ``failed``
+    response the outcome names the cause of the failure, which ``report_outcome`` and ``report_sandbox_oom`` write.
+    In an ``incomplete`` response it names the limit that ended the turn: ``report_context_limit`` writes
+    ``model_context_limit``.
+    """
+    try:
+        return AgentOutcome.model_validate_json((response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY, ""))
+    except ValidationError:
+        return None
+
+
+# Statuses with which a model endpoint refuses the caller's credentials.
+CREDENTIAL_REJECTION_STATUS_CODES = frozenset({401, 403})
+
+
+def agent_outcome_credentials_rejected(response: "NeMoGymResponse") -> bool:
+    """Whether a failed reply's outcome is a model endpoint that refused the credentials (HTTP 401 or 403).
+
+    The outcome is a plain ``model_request_error`` with a status, and the default policy ends the episode on it like
+    any other unretryable status. No retry can succeed until the credentials are fixed, so the environment reports
+    ``PROVIDER_CREDENTIALS_REJECTED`` for it: the kind that makes the collector stop the evaluation with the recover
+    hint (``gym eval resubmit --recover``), instead of masking the remaining tasks one by one.
+    """
+    outcome = reported_agent_outcome(response)
+    if response.status != "failed" or outcome is None:
+        return False
+    return outcome.failure_kind == MODEL_REQUEST_ERROR and outcome.status_code in CREDENTIAL_REJECTION_STATUS_CODES
+
+
 def agent_outcome_policy(
     response: "NeMoGymResponse",
     *,
@@ -217,12 +262,10 @@ def agent_outcome_policy(
     Unclassified legacy responses retain their existing grading behavior; malformed
     metadata is an ungraded, nonretryable failure regardless of configuration.
     """
-    raw = (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
-    if response.status != "failed" or raw is None:
+    if response.status != "failed" or (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY) is None:
         return OutcomeAction.VERIFY
-    try:
-        outcome = AgentOutcome.model_validate_json(raw)
-    except ValidationError:
+    outcome = reported_agent_outcome(response)
+    if outcome is None:
         # Keep malformed classification in the partial response for diagnosis, not scoring.
         return OutcomeAction.FAIL
     config = config or AgentOutcomePolicyConfig()
@@ -288,23 +331,49 @@ def observe_scored_agent_failure(response: "NeMoGymResponse") -> None:
     )
 
 
+def _agent_sandbox_oom_id(response: "NeMoGymResponse", report: FailureReport) -> str | None:
+    """The event id of the agent sandbox OOM this reply's sandbox observation names, if the report holds it."""
+    raw = (response.metadata or {}).get(NG_AGENT_SANDBOX_OBSERVATION_KEY)
+    if raw is None:
+        return None
+    try:
+        observation = SandboxObservation.model_validate_json(raw)
+    except ValidationError:
+        return None
+    event = report.events.get(observation.failure_id) if observation.failure_id else None
+    if (
+        observation.role != "agent"
+        or observation.outcome != "oom"
+        or event is None
+        or event.boundary != FailureBoundary.SANDBOX
+        or event.failure_kind != PROVIDER_OOM_KILLED
+    ):
+        return None
+    return observation.failure_id
+
+
 def agent_turn_cause(response: "NeMoGymResponse") -> NgFailureEvent | None:
     """The failure a failed reply's report selects, rebuilt with its causes, when it matches the reply's outcome.
 
     The kind must match (``agent_run_error`` for an ``unknown`` outcome, as ``attach_agent_outcome`` selects it); an
-    HTTP status, when the event has one, must be the outcome's; and a policy response timeout must be the agent's policy
-    request over a model operation that timed out on every attempt. A missing, omitted or unselected report gives
-    ``None``.
+    HTTP status, when present, must match the outcome. A policy response timeout must be the agent's policy
+    request over a model operation that timed out on every attempt. A confirmed OOM of the agent's sandbox
+    names its event in the sandbox observation and leaves the report unselected.
     """
     if response.status != "failed":
         return None
+    outcome = reported_agent_outcome(response)
     try:
-        outcome = AgentOutcome.model_validate_json((response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY, ""))
         report = FailureReport.model_validate((response.model_extra or {}).get("failure_report"))
     except (ValidationError, TypeError):
         return None
-    if report.omitted or report.failure_id is None:
+    if outcome is None or report.omitted:
         return None
+    if report.failure_id is None:
+        oom_id = _agent_sandbox_oom_id(response, report)
+        if oom_id is None:
+            return None
+        report = report.model_copy(update={"failure_id": oom_id})
     selected = report.events[report.failure_id]
     if selected.failure_kind != (AGENT_RUN_ERROR if outcome.failure_kind == "unknown" else outcome.failure_kind):
         return None

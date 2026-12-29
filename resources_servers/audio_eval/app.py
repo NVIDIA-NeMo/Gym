@@ -37,11 +37,14 @@ from resources_servers.audio_eval.judges import (
 )
 from resources_servers.audio_eval.profiles import load_profiles, resolve_repo_path, source_hash
 from resources_servers.audio_eval.score import (
+    LOOP_CLEANED_SUFFIX,
+    SERVER_SETTINGS,
     assistant_text,
     evaluator_settings,
     flatten_metrics,
     generation_failure,
     locate,
+    loop_options,
     resolve,
     score_rows,
 )
@@ -80,12 +83,16 @@ class AudioEvalVerifyResponse(BaseVerifyResponse):
 
 @dataclass(frozen=True)
 class Profile:
-    """A profile as the server uses it: its contract, whether to clean repeated output, and its judge."""
+    """A profile as the server uses it: its contract, whether to clean repeated output, and its judge.
+
+    ``report_cleaned`` means the loop-cleaned scores are published as an auxiliary group (never for a judged profile).
+    """
 
     contract: dict
     cleanup_loops: bool
     judge: str | None
     hooks: JudgeHooks | None = None
+    report_cleaned: bool = False
 
 
 class AudioEvalResourcesServer(SimpleResourcesServer):
@@ -108,23 +115,36 @@ class AudioEvalResourcesServer(SimpleResourcesServer):
         for name, contract in contracts.items():
             try:
                 evaluator_name, settings = evaluator_settings(contract)
+                cleanup, report_cleaned = loop_options(settings)
                 hooks = None
                 if evaluator_name is not None:
                     module, evaluator = locate("evaluators", evaluator_name)
                     if "judge_prompt_template" not in contract:
                         hooks = getattr(module, "JUDGE", None)
                     if inspect.isclass(evaluator):
-                        # ``score_rows`` applies this setting itself; the evaluator never sees it.
-                        evaluator({key: value for key, value in settings.items() if key != "cleanup_generation_loops"})
+                        # ``score_rows`` applies the loop settings itself; the evaluator never sees them.
+                        evaluator({key: value for key, value in settings.items() if key not in SERVER_SETTINGS})
                 resolve("metrics", contract["skills"]["METRICS_TYPE"])
                 judge = judge_kind(contract, hooks, settings)
             except (KeyError, TypeError, ValueError) as error:
                 raise ValueError(f"Profile {name} is invalid: {error}") from error
+            if judge is not None and report_cleaned:
+                raise ValueError(
+                    f"Profile {name} is judged, so ++eval_config.report_loop_cleaned is not supported: "
+                    "the judge grades one text in verify and a second grade would double the judge cost"
+                )
             if judge is not None and self.config.judge_model_server is None:
                 raise ValueError(f"Profile {name} is judged: set judge_model_server")
             if judge is not None:
                 self._require_judge_endpoint(name)
-            self._profiles[name] = Profile(contract, bool(settings.get("cleanup_generation_loops")), judge, hooks)
+            self._profiles[name] = Profile(contract, cleanup, judge, hooks, report_cleaned)
+        for name, profile in self._profiles.items():
+            clashing = [other for other in self._profiles if other.startswith(name + LOOP_CLEANED_SUFFIX)]
+            if profile.report_cleaned and clashing:
+                raise ValueError(
+                    f"Profile {clashing[0]} collides with the loop-cleaned groups ({name}{LOOP_CLEANED_SUFFIX}...) "
+                    f"that profile {name} publishes"
+                )
         self._judge_slots = asyncio.Semaphore(self.config.judge_max_concurrency)
         super().model_post_init(context)
 

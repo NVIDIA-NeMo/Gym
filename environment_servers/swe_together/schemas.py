@@ -12,6 +12,7 @@ from nemo_gym.agents import AgentCloseSessionResponse
 from nemo_gym.core import (
     BaseEpisodeRequest,
     BaseEpisodeResponse,
+    EvaluationExclusion,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseUsage,
@@ -116,6 +117,7 @@ class SWETResult(SingleAgentTurnResult):
     # Required, so a result path that does not say whether the judge measured the patch fails to serialize
     # instead of defaulting to a completed measurement.
     evaluation_completed: bool
+    evaluation_exclusion: EvaluationExclusion | None = Field(default=None, exclude_if=lambda value: value is None)
     judge_score: float | None = None
     task_id: str
     ng_activations: list[CandidateTurn] = Field(default_factory=list)

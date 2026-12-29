@@ -4,7 +4,7 @@ description: "Compare evaluation runs and aggregate normalized benchmark scores 
 position: 6
 ---
 
-Use `gym eval compare` to compare a baseline evaluation with one candidate. The report shows metric deltas, confidence intervals, and which tasks changed from passing to failing or the reverse. Use it to evaluate a model, quantization method, prompt, or harness change. Use `gym eval compare-suite` to combine benchmarks within each model and across a model–benchmark matrix.
+Use `gym eval compare` to compare one or more candidate checkpoints with a baseline. The report shows metric deltas, confidence intervals, and which tasks changed from passing to failing or the reverse. Use it to evaluate a model, quantization method, prompt, or harness change. Use `gym eval compare-suite` to combine benchmarks within each model and across a model–benchmark matrix.
 
 Before collecting an experiment, use [Plan Repeats](/main/evaluation/plan-repeats) to choose benchmark or suite repeat counts from complete-pass standard deviations.
 
@@ -46,7 +46,7 @@ gym eval compare \
     --report-format both
 ```
 
-Despite the plural option name, `--candidates` currently accepts one candidate run. Omit `--agent` to compare every agent name shared by the two runs. When the names differ, select each side with `--baseline-agent` and `--candidate-agents` instead.
+For an ordinary comparison, supply one candidate. Omit `--agent` to compare every agent name shared by the two runs. When the names differ, select each side with `--baseline-agent` and `--candidate-agents` instead. To choose the best checkpoint from several candidates, see [Select the best checkpoint](#select-the-best-checkpoint).
 
 Delta confidence intervals default to 95%. To request 90%, add `--confidence-level 0.90`. Supply a fraction strictly between `0` and `1`. This option changes the delta intervals; each run's separate confidence intervals remain the recorded 95% intervals.
 
@@ -61,6 +61,21 @@ The JSON report records the selected delta confidence level in the top-level `co
 
 Without `--output-dir`, reports are written beside the candidate's rollout file. Repeating the command in the same output directory replaces the report files. See the [CLI Reference](/main/reference/cli-commands#gym-eval-compare) for aggregate-file overrides and all options.
 
+### Compare every candidate with the baseline
+
+When you supply multiple checkpoints, `gym eval compare` compares only the selected checkpoint with the baseline by default. Add `--all-candidates` to see a separate baseline comparison for every checkpoint in input order.
+
+```bash
+gym eval compare \
+    --baseline base/rollouts.jsonl \
+    --candidates a/rollouts.jsonl,b/rollouts.jsonl \
+    --all-candidates
+```
+
+The numbered headings follow the input order. In A’s **Key metrics** table, Δ is A minus baseline. In B’s table, Δ is B minus the same baseline. By default, **(selected)** marks the checkpoint with the highest finite `mean/reward`. If neither checkpoint has a reward score, `--all-candidates` still reports the available metrics and explains why selection and its bias estimate are unavailable. To choose another metric, for example the lowest mean output-token count, add `--minimize mean/output_tokens`.
+
+With `--all-candidates` and two or more checkpoints, each JSON entry in `comparisons` contains one checkpoint’s metric values and task flips. Its `candidate_index` is the zero-based index in the top-level `candidates` list. The metric rows’ `present_in` labels and the task-flip summary’s `candidate_index` use the same numbering. For example, B is `candidate[1]`, and its value is the sole candidate value in each of B’s metric rows.
+
 ### Pool independent runs
 
 Use `--baseline-runs` and `--candidate-runs` to combine independent collections of the same benchmark into one comparison:
@@ -71,6 +86,14 @@ gym eval compare \
     --candidate-runs results/candidate-1/rollouts.jsonl,results/candidate-2/rollouts.jsonl,results/candidate-3/rollouts.jsonl \
     --output-dir results/pooled-comparison
 ```
+
+You can also write the pooled baseline as a bracketed list. These forms all compare two checkpoints:
+
+| Runs per side | Baseline | Candidate |
+|---|---|---|
+| One each | `--baseline b.jsonl` | `--candidates c.jsonl` |
+| Two each | `--baseline-runs b1.jsonl,b2.jsonl` | `--candidate-runs c1.jsonl,c2.jsonl` |
+| Same two runs per side | `--baseline '[b1.jsonl,b2.jsonl]'` | `--candidate-runs c1.jsonl,c2.jsonl` |
 
 Two baseline runs of eight repeats contribute **16 baseline observations**; three candidate runs of eight repeats contribute **24 candidate observations**. NeMo Gym concatenates the repeat estimates and calculates one Welch interval for candidate minus baseline. Each repeat has equal weight, so a run with more repeats contributes more observations. NeMo Gym does not average run means or combine existing interval endpoints. Local repeat indices may restart at zero in each source.
 
@@ -89,6 +112,67 @@ In `compare_report.json`, a pooled baseline or candidate's top-level `rollouts_j
 <Note>
 Pool independent collections with the same dataset, task ordering, limit, scoring settings, and configuration within each side. A copy, symlink, resumed history, or re-aggregation of the same observations does not provide additional independent repeats. Gym rejects reused source identities where artifact paths reveal the duplication; it cannot establish independence or identical experimental settings from aggregate files alone.
 </Note>
+
+### Select the best checkpoint
+
+**Which checkpoint should you keep?** With several candidates, Gym selects the checkpoint with the highest finite `mean/reward` by default. Use `--maximize METRIC` or `--minimize METRIC` to choose another metric or direction. Gym compares the selected checkpoint with a separate baseline and estimates how much selection can bias the reported difference on that metric.
+
+Suppose you want the highest score. Of five checkpoints, C scores **72.1**, the highest, so you keep C. The baseline scores **69.2**. C’s observed gain is **72.1 − 69.2 = 2.9 points**.
+
+**How much of that gain should you expect on fresh repeats?** Suppose all five checkpoints and the baseline actually have the same true score of **70**. A lucky high score helps C get picked. The same **72.1** then enters the subtraction that gives C its gain. Selecting the highest score therefore makes the gain look larger on average. Selecting the lowest latency makes the chosen checkpoint look faster on average. This is the **winner’s curse**. With C fixed, fresh runs of both C and the baseline each average 70, so the expected gain is **zero**. If you rerun only C and keep the particular baseline score of 69.2, the expected gain against that baseline is **70 − 69.2 = 0.8 points**. Across repetitions of the entire experiment, the independently measured baseline also averages 70.
+
+Supply every checkpoint you considered, including any you dropped after an earlier look at its score. Here five checkpoints compete on mean reward. The nested list pools C’s two runs as one checkpoint. The baseline list pools two runs as one reference.
+
+```bash
+gym eval compare \
+    --baseline '[base1/rollouts.jsonl,base2/rollouts.jsonl]' \
+    --candidates '[a/rollouts.jsonl,b/rollouts.jsonl,[c1/rollouts.jsonl,c2/rollouts.jsonl],d/rollouts.jsonl,e/rollouts.jsonl]' \
+    --output-dir screening
+```
+
+Gym ranks the supplied checkpoints by their unrounded scores, picks the first in an exact tie, and lists ties and exclusions. If every supplied checkpoint lacks a finite reward score, choosing one requires a metric with scores. For example, use `--minimize mean/output_tokens` to select the shortest answers on average. A file with one aggregate entry uses it automatically, even if names differ across files. For other files, see the [agent selection options](/main/reference/cli-commands#gym-eval-compare).
+
+#### Worst-case expected bias
+
+This number estimates the selected checkpoint’s average measurement error if the checkpoints have equal true scores. Imagine repeating the screen. Each time, subtract the selected checkpoint’s true score from its measured score. When the true scores are equal, chance alone decides which checkpoint wins. For the same standard errors, this gives the largest average bias in magnitude. A genuinely better checkpoint can win with less help from chance.
+
+In the five-checkpoint example, suppose each checkpoint has a standard error of 1 point. Selecting the highest score gives an expected bias of **+1.163 points** when the checkpoints are equally good. C scored **2.1 points above** its true score of 70, and the baseline scored **0.8 points below** 70. Together those errors produced the observed **2.9-point** gain. Subtracting the average selection bias would give **2.9 − 1.163 ≈ 1.74 points**, even though C’s true gain is zero. Report **2.9 points** as the screening delta because that is the difference you measured against the baseline. The ordinary Welch interval treats C as fixed and can miss the true difference more often after selection. To estimate its gain using fresh repeats, see [Confirm the selected checkpoint](#confirm-the-selected-checkpoint).
+
+The calculation models each checkpoint’s measurement error as an independent normal variable centered at zero. Each checkpoint uses its own standard error (SE), read from its aggregate or estimated from the repeat scores. Pooled checkpoints use the combined repeats. The largest error falls below a threshold exactly when every error falls below it. NeMo Gym multiplies those probabilities and integrates over thresholds to compute the expected largest error. Selecting the smallest gives the same magnitude with a negative sign. The calculation treats these SEs as fixed. With few repeats, the SEs can be too small, which can underestimate the worst-case bias. The JSON stores the signed value in `expected_selection_bias` on the selected checkpoint’s row for this metric.
+
+#### Count screened checkpoints without runs
+
+`--candidates-without-runs N` counts **additional checkpoints** you screened whose results you cannot supply. A group of repeat runs for one checkpoint counts once. Exclude the baseline. A bias estimate for a screen with multiple checkpoints requires an SE for each. For each checkpoint without runs, it uses an **imputed standard error** equal to the median SE of the supplied checkpoints with eligible scores. Gym ranks only the supplied scores, so include the historical winner to report its delta.
+
+| Supplied checkpoints with scores | `--candidates-without-runs` | What Gym can report |
+| --- | ---: | --- |
+| One checkpoint | `0` (default) | An ordinary comparison keeps the single-candidate JSON format. With one supplied score and zero additional checkpoints, requesting selection gives zero bias even without an SE. |
+| Only the winner from a screen of eight | `7` | Compare the winner with the baseline. Use its SE for each of the seven missing checkpoints. Without its SE, the report can show its delta and marks the bias unavailable. |
+| Two competitors from a screen of eight | `6` | Compare the best supplied checkpoint, or both with `--all-candidates`. Use both supplied SEs and their median for each of the six missing checkpoints. |
+
+A positive count starts a screen even with a single supplied checkpoint. The default metric is `mean/reward`. In the JSON report, `selection.competed` counts supplied checkpoints with eligible scores. Add the number passed to `--candidates-without-runs` to get the screen size used for the bias estimate. If the screen includes multiple checkpoints and a supplied checkpoint with a score lacks an SE, Gym names it and marks the bias unavailable.
+
+### Confirm the selected checkpoint
+
+How much of C’s observed gain repeats? Keep C fixed and collect fresh repeats for C. If you planned to confirm whichever checkpoint won, use the same complete baseline as in screening. The example reuses both baseline runs from the five-checkpoint screen above. The report reads the selection metric from the screening JSON. Reuse the same baseline runs and agent, including any aggregate-metrics file overrides supplied for screening. If C’s fresh run contains several agents, select its agent with `--candidate-agents`.
+
+```bash
+gym eval compare \
+    --baseline '[base1/rollouts.jsonl,base2/rollouts.jsonl]' \
+    --candidates fresh/c/rollouts.jsonl \
+    --screening-report screening/compare_report.json \
+    --output-dir confirmation
+```
+
+With independent runs, the shared baseline cannot change the order of the candidate scores. Its sampling uncertainty still contributes to the confirmation interval. If you decided to confirm because the screening gain looked large, collect fresh repeats for the baseline as well and pass that run as `--baseline`. A low screening baseline can make the gain look large enough to trigger confirmation.
+
+Both deltas are candidate minus baseline. **Drop** is screening delta minus confirmation delta. When you reuse the same baseline, it cancels from the drop. If C’s reward gain falls from **+2.9** to **+1.0 points**, the drop is **+1.9 points**. For a metric you minimize, a smaller advantage gives a negative drop. For example, a reduction of 12 tokens at screening and 5 tokens at confirmation gives **−12 − (−5) = −7 tokens**.
+
+Beside the drop, **Worst-case expected bias** shows the signed estimate from the screening report for the selected checkpoint and metric. The drop comes from one confirmation run. It can differ in size and sign from the expected screening bias.
+
+The JSON stores these values in `confirmation.screening_delta`, `confirmation.confirmation_delta`, `confirmation.drop` and `confirmation.expected_selection_bias`. If the screening report has no estimate, the table shows a dash (—) and the JSON bias field is `null`.
+
+Screening records the rollout and aggregate paths after following symlinks. If `latest` moves from run A to a new run B after screening, you can reuse A as the original baseline or use B as a fresh baseline. When you reuse the complete baseline, Gym checks its input files, selected agents, counts, and selection-metric summary against the screening report. It also protects all screening inputs from overwrite. If the screening JSON lacks `resolved_baseline_paths`, keep baseline symlinks pointing to their screening targets and supply a fresh baseline by its own path. If it also lacks `resolved_input_paths`, do the same for candidate symlinks. A copy at a different path can pass the freshness check, and changes that preserve the recorded summaries can pass the baseline check.
 
 ## Read the Report
 

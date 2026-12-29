@@ -6,3 +6,11 @@
 !opencode/
 !opencode/package.json
 !opencode/package-lock.json
+
+!pi/
+!pi/package.json
+!pi/package-lock.json
+
+!codex/
+!codex/package.json
+!codex/package-lock.json

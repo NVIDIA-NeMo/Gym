@@ -100,5 +100,13 @@ if [ ! -f "$runtime/ready" ]; then
 fi
 actual=$("$runtime/node/bin/node" "$runtime/codex/node_modules/@openai/codex/bin/codex.js" --version)
 [ "$actual" = "codex-cli $codex_version" ] || { echo "Codex version mismatch: $actual" >&2; exit 1; }
+
+# Codex skips its shell helpers when CODEX_HOME is under /tmp. Put apply_patch beside rg.
+for tools in "$runtime/codex/node_modules/@openai/codex-linux-$arch"/vendor/*/codex-path
+do
+  [[ -d "$tools" && -x "$tools/../bin/codex" ]] || continue
+  [[ -e "$tools/apply_patch" || -L "$tools/apply_patch" ]] || ln -s ../bin/codex "$tools/apply_patch"
+done
+
 touch "$runtime/ready"
 printf '%s\n' "$actual"

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # In-container PinchBench entrypoint, baked into the image at /opt/run_task.sh (see
 # Dockerfile.benchmark). Runs the stock PinchBench benchmark.py for a SINGLE task
 # through OpenClaw and tars its results to <BASE>/out/out.tgz so the host can pull

@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""One fresh Enroot sandbox per render, using Gym's lifecycle and file transfers."""
+"""One fresh sandbox per render, using Gym's lifecycle and file transfers.
+
+Enroot runs on the worker, so each Enroot attempt adds user, network and PID namespaces and checks its mounts. Any
+other provider, such as OpenSandbox, runs the program in a separate remote sandbox, which is the isolation boundary.
+"""
 
 import ast
 import asyncio
@@ -17,7 +21,8 @@ from typing import TypeVar
 from PIL import Image
 from pydantic import BaseModel, Field, JsonValue
 
-from nemo_gym.sandbox import AsyncSandbox, SandboxSpec
+from nemo_gym.core import PROVIDER_OOM_KILLED, NgFailureEvent, observe_failure
+from nemo_gym.sandbox import AsyncSandbox, SandboxResources, SandboxSpec
 
 
 MAX_BYTES = 32 * 1024 * 1024
@@ -30,6 +35,44 @@ ISOLATED = (
     "MPLBACKEND=Agg MPLCONFIGDIR=/workspace/.matplotlib OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 "
 )
 UNSHARE = "/usr/bin/unshare --user --map-current-user --net --pid --fork --kill-child --mount-proc "
+# Outside Enroot, the program runs as an unprivileged user in a sandbox with no egress. No PID namespace ends its
+# children with it, so a root process copies the output, in one read, into a new private directory: a process that the
+# program left running cannot change the bytes that are checked and downloaded.
+PROGRAM_USER = "nobody"
+NO_EGRESS = {"defaultAction": "deny", "egress": []}
+SNAPSHOT_OUTPUT = """
+import errno, json, os, stat, sys, tempfile
+limit = int(sys.argv[1])
+info = {"exists": False, "regular": False, "readable": False, "bytes": 0, "path": None}
+try:
+    fd = os.open("/workspace/output.png", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except FileNotFoundError:
+    pass
+except OSError as exc:
+    # The program can leave a symbolic link, a socket or a file that root cannot open: an invalid output. Any other
+    # error, such as EIO or ENFILE, fails the inspection, so that verification retries and then masks the sample.
+    if exc.errno not in {errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENXIO}:
+        raise
+    info["exists"] = True
+else:
+    mode = os.fstat(fd).st_mode
+    # Check the type before os.fdopen(), which raises IsADirectoryError for a directory. Root opens a file that its
+    # owner, the program's user, cannot read. The Enroot check runs as that owner and rejects such a file.
+    info.update(exists=True, regular=stat.S_ISREG(mode), readable=bool(mode & stat.S_IRUSR))
+    if not info["regular"] or not info["readable"]:
+        os.close(fd)
+    else:
+        with os.fdopen(fd, "rb") as source:
+            data = source.read(limit + 1)
+        info["bytes"] = len(data)
+        if len(data) <= limit:
+            path = os.path.join(tempfile.mkdtemp(prefix="vision2code-output-", dir="/tmp"), "output.png")
+            with open(path, "xb") as target:
+                target.write(data)
+            info["path"] = path
+print(json.dumps(info))
+"""
+SNAPSHOT_PATH = re.compile(r"/tmp/vision2code-output-[A-Za-z0-9_]+/output\.png")
 
 
 class RenderResult(BaseModel):
@@ -169,8 +212,14 @@ async def render(
     timeout: float,
     cleanup_attempts: int = 2,
     pending_cleanup: dict[Path, AsyncSandbox] | None = None,
+    resources: SandboxResources | None = None,
+    metadata: dict[str, str] | None = None,
 ) -> RenderResult:
-    """Render and stop; register failed teardown handles in the owner's pending_cleanup mapping."""
+    """Render and stop; register failed teardown handles in the owner's pending_cleanup mapping.
+
+    ``provider`` is a resolved provider block. ``resources`` and ``metadata`` apply only to providers other than
+    Enroot; an Enroot worker or its scheduler sets the limits.
+    """
     if cleanup_attempts < 1:
         raise ValueError("Sandbox cleanup attempts must be positive")
     result = RenderResult()
@@ -179,76 +228,115 @@ async def render(
     code_path.write_text(normalize_code(code))
     sandbox = None
     started = time.perf_counter()
+    enroot = "enroot" in provider
+    isolate = UNSHARE if enroot else ""
     try:
-        # Enroot inherits these at provider construction. Cluster defaults often
-        # mount $HOME, which must not expose references or credentials.
-        profile = Path(__file__).with_name("enroot").resolve()
-        environment = {
-            "ENROOT_MOUNT_HOME": "no",
-            "ENROOT_REMAP_ROOT": "no",
-            "ENROOT_ROOTFS_WRITABLE": "no",
-            "ENROOT_SYSCONF_PATH": str(profile),
-            "ENROOT_CONFIG_PATH": str(profile / "user"),
-            "ENROOT_LOGIN_SHELL": "no",
-        }
-        provider = {
-            "enroot": {
-                **provider["enroot"],
-                "create": {
-                    **provider["enroot"].get("create", {}),
-                    "mount_point": "/workspace",
-                    "rw": False,
-                    "bypass_entrypoint": False,
-                },
-                "probe": {"command": "test -d /workspace", "expected_stdout": None},
+        if not enroot:
+            sandbox = AsyncSandbox(
+                provider,
+                SandboxSpec(
+                    image=image,
+                    workdir="/workspace",
+                    ttl_s=timeout + 300,
+                    resources=resources or SandboxResources(cpu=1, memory_mib=4096),
+                    metadata=metadata or {},
+                    provider_options={"network_policy": dict(NO_EGRESS)},
+                ),
+            )
+        else:
+            # Enroot inherits these at provider construction. Cluster defaults often
+            # mount $HOME, which must not expose references or credentials.
+            profile = Path(__file__).with_name("enroot").resolve()
+            environment = {
+                "ENROOT_MOUNT_HOME": "no",
+                "ENROOT_REMAP_ROOT": "no",
+                "ENROOT_ROOTFS_WRITABLE": "no",
+                "ENROOT_SYSCONF_PATH": str(profile),
+                "ENROOT_CONFIG_PATH": str(profile / "user"),
+                "ENROOT_LOGIN_SHELL": "no",
             }
-        }
-        previous = {key: os.environ.get(key) for key in environment}
-        try:
-            # The provider snapshots os.environ synchronously. Restore the caller's
-            # environment before the first await so concurrent attempts cannot mix it.
-            os.environ.update(environment)
-            sandbox = AsyncSandbox(provider, SandboxSpec(image=image, workdir="/workspace"))
-        finally:
-            for key, value in previous.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
+            provider = {
+                "enroot": {
+                    **provider["enroot"],
+                    "create": {
+                        **provider["enroot"].get("create", {}),
+                        "mount_point": "/workspace",
+                        "rw": False,
+                        "bypass_entrypoint": False,
+                    },
+                    "probe": {"command": "test -d /workspace", "expected_stdout": None},
+                }
+            }
+            previous = {key: os.environ.get(key) for key in environment}
+            try:
+                # The provider snapshots os.environ synchronously. Restore the caller's
+                # environment before the first await so concurrent attempts cannot mix it.
+                os.environ.update(environment)
+                sandbox = AsyncSandbox(provider, SandboxSpec(image=image, workdir="/workspace"))
+            finally:
+                for key, value in previous.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
         # Enroot.create does not catch CancelledError. Let it finish attaching its
         # handle so the finally block can stop it even during startup cancellation.
         await finish_task(asyncio.create_task(sandbox.start()))
         result.timings["startup_s"] = time.perf_counter() - started
         await sandbox.upload(code_path, "/workspace/code.py")
         await sandbox.upload(Path(__file__).with_name("launcher.py"), "/workspace/launcher.py")
-        # This also probes network/PID namespace creation: a failed unshare never
-        # reaches Python. A separate /bin/true probe would repeat the same exec.
-        mount_check = (
-            "import json; "
-            "mounts=[line.split()[4] for line in open('/proc/self/mountinfo')]; "
-            "allowed={'/','/.lock','/workspace','/proc','/dev','/dev/shm','/dev/null',"
-            "'/dev/zero','/dev/full','/dev/random','/dev/urandom'}; "
-            "unexpected=[p for p in mounts if p not in allowed and not "
-            "p.startswith('/proc/')]; "
-            "print(json.dumps({'mounts':mounts,'unexpected':unexpected})); "
-            "raise SystemExit(bool(unexpected))"
-        )
-        mounts = await sandbox.exec(
-            ISOLATED + UNSHARE + "/usr/local/bin/python -I -c " + shlex.quote(mount_check), timeout_s=15
-        )
-        result.diagnostics["mount_probe"] = asdict(mounts)
-        if mounts.error_type or mounts.return_code:
-            raise InfrastructureError("Isolation or mount inspection failed; no code was executed")
+        if not enroot:
+            owned = await sandbox.exec(f"chown {PROGRAM_USER} /workspace", cwd="/", timeout_s=15, user="root")
+            if owned.error_type or owned.return_code:
+                raise InfrastructureError("Could not give the program its workspace; no code was executed")
+        if enroot:
+            # This also probes network/PID namespace creation: a failed unshare never
+            # reaches Python. A separate /bin/true probe would repeat the same exec.
+            mount_check = (
+                "import json; "
+                "mounts=[line.split()[4] for line in open('/proc/self/mountinfo')]; "
+                "allowed={'/','/.lock','/workspace','/proc','/dev','/dev/shm','/dev/null',"
+                "'/dev/zero','/dev/full','/dev/random','/dev/urandom'}; "
+                "unexpected=[p for p in mounts if p not in allowed and not "
+                "p.startswith('/proc/')]; "
+                "print(json.dumps({'mounts':mounts,'unexpected':unexpected})); "
+                "raise SystemExit(bool(unexpected))"
+            )
+            mounts = await sandbox.exec(
+                ISOLATED + UNSHARE + "/usr/local/bin/python -I -c " + shlex.quote(mount_check), timeout_s=15
+            )
+            result.diagnostics["mount_probe"] = asdict(mounts)
+            if mounts.error_type or mounts.return_code:
+                raise InfrastructureError("Isolation or mount inspection failed; no code was executed")
         command = (
             ISOLATED
             + f"OUTPUT_PATH=/workspace/output.png TARGET_WIDTH={width} TARGET_HEIGHT={height} "
-            + UNSHARE
+            + isolate
             + "/usr/local/bin/python -I /workspace/launcher.py"
         )
         render_start = time.perf_counter()
         # Finish the bounded exec on cancellation before stopping the container;
         # the provider's subprocess runner does not kill on CancelledError.
-        executed = await finish_task(asyncio.create_task(sandbox.exec(command, timeout_s=timeout)))
+        program_user = {} if enroot else {"user": PROGRAM_USER}
+        try:
+            executed = await finish_task(asyncio.create_task(sandbox.exec(command, timeout_s=timeout, **program_user)))
+        except NgFailureEvent as exc:
+            # A confirmed out-of-memory kill during the program is the program's failure, as in SciCode: one
+            # unmasked zero. Any other provider failure stays an infrastructure failure, retried and then masked.
+            if exc.failure_kind != PROVIDER_OOM_KILLED:
+                raise
+            observe_failure(exc)
+            result.timings["render_s"] = time.perf_counter() - render_start
+            result.diagnostics["execution"] = {
+                "stdout": "",
+                "stderr": "The program exceeded the sandbox memory limit",
+                "return_code": None,
+                "error_type": None,
+                "failure_kind": exc.failure_kind,
+                "failure_reason": exc.failure_reason,
+            }
+            result.status = "code_error"
+            return result
         result.timings["render_s"] = time.perf_counter() - render_start
         result.diagnostics["execution"] = asdict(executed)
         if executed.error_type == "sandbox":
@@ -270,8 +358,19 @@ async def render(
             "'readable':s is not None and os.access(p,os.R_OK),"
             "'bytes':s.st_size if s else 0}))"
         )
+        trusted = {}
+        if not enroot:
+            check = SNAPSHOT_OUTPUT
+            trusted = {"user": "root"}
         checked = await sandbox.exec(
-            ISOLATED + UNSHARE + "/usr/local/bin/python -I -c " + shlex.quote(check), cwd="/", timeout_s=15
+            ISOLATED
+            + isolate
+            + "/usr/local/bin/python -I -c "
+            + shlex.quote(check)
+            + ("" if enroot else f" {MAX_BYTES}"),
+            cwd="/",
+            timeout_s=15,
+            **trusted,
         )
         if checked.error_type or checked.return_code:
             raise InfrastructureError(f"Output inspection failed: {checked.stderr}")
@@ -283,8 +382,13 @@ async def render(
         if not info["regular"] or not info["readable"] or info["bytes"] > MAX_BYTES:
             result.status = "invalid_output"
             return result
+        remote = "/workspace/output.png"
+        if not enroot:
+            remote = info.get("path") or ""
+            if not SNAPSHOT_PATH.fullmatch(remote):
+                raise InfrastructureError("Output snapshot path is invalid")
         path = artifact_dir / "output.png"
-        await sandbox.download("/workspace/output.png", path)
+        await sandbox.download(remote, path)
         try:
             result.width, result.height = validate_image(path)
         except (ValueError, OSError, SyntaxError, Image.DecompressionBombError) as exc:

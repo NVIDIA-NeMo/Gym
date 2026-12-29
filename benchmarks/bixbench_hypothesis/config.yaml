@@ -12,6 +12,7 @@ bixbench_hypothesis:
       datasets:
         - name: bixbench_hypothesis
           type: benchmark
+          taskset: bixbench_hypothesis
           jsonl_fpath: ${prepare_script_args.output_dir}/gym.jsonl
           prepare_script: benchmarks/bixbench_hypothesis/harbor/adapter.py
           prepare_project: benchmarks/bixbench_hypothesis

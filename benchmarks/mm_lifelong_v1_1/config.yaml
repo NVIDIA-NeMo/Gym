@@ -35,6 +35,7 @@ video_qa_rubric_single_turn:
       datasets:
       - name: mm_lifelong_v1_1
         type: benchmark
+        taskset: mm_lifelong_v1_1
         jsonl_fpath: benchmarks/mm_lifelong_v1_1/data/mm_lifelong_v1_1_benchmark.jsonl
         prepare_script: benchmarks/mm_lifelong_v1_1/prepare.py
         # prepare.py reads the LMDB frame cache and writes the MP4s with libx264; a dev install of Gym lacks these.

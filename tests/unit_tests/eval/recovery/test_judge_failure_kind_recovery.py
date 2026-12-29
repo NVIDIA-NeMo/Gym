@@ -123,3 +123,35 @@ async def test_a_collected_quota_stop_waits_for_its_reset_then_is_re_judged(tmp_
     assert decision.action == action
     if action == RecoveryAction.STOP:
         assert "provider_quota_exhausted" in decision.reason and "resets at" in decision.reason
+
+
+async def test_accepted_refusal_is_retained_and_settled_without_rejudging(tmp_path):
+    from tests.unit_tests.core.test_evaluation_exclusion import REFUSED
+
+    job = tmp_path / "accepted"
+    (job / "artifacts").mkdir(parents=True)
+    rows = [{"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(2)]
+    source = job / "artifacts/source.jsonl"
+    source.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in rows))
+    prepare = Mock(
+        side_effect=lambda: (rows, RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {}}}))
+    )
+    output = job / "artifacts/rollouts.jsonl"
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        for index, row in enumerate(store.pending()):
+            store.record_dispatch(row)
+            result = {"response": ANSWER} | (REFUSED if index == 0 else {"reward": 1.0})
+            completed = collection._CompletedRollout(row=row, result=result, rollout_latency_ms=1.0)
+            saved = collection._collected_outcome(completed, result).record
+            saved[collection.RUN_ID_KEY] = store.manifest.run_id
+            store.record_outcome(saved)
+        assert store.coverage()["settled"] == 2
+        assert not store.pending()
+    decision = _decision(job)
+    assert decision.complete and not decision.unverified
+    assert decision.action == RecoveryAction.NOOP
+    assert decision.counts[IdentityState.EXCLUDED] == 1
+    assert decision.counts[IdentityState.SCORED] == 1
+    assert due_judge_failures(output) == []
+    saved = list(RolloutStore.read(output).selected("success"))
+    assert saved[0]["response"] == ANSWER and saved[0]["mask_sample"] is True

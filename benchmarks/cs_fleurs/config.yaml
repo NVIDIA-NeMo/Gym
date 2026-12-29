@@ -16,6 +16,7 @@ cs_fleurs_simple_agent:
       datasets:
       - name: cs_fleurs
         type: benchmark
+        taskset: cs_fleurs
         jsonl_fpath: benchmarks/cs_fleurs/data/cs_fleurs_benchmark.jsonl
         prepare_script: benchmarks/cs_fleurs/prepare.py
         license: Creative Commons Attribution Non-Commercial 4.0 International

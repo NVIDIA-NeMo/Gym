@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import sys
+import sysconfig
 import types
 from contextlib import contextmanager
 from pathlib import Path
@@ -285,7 +286,7 @@ def test_staged_runtime_tools_are_available_to_native_workers(tmp_path, monkeypa
     assert str(helper / "usr/bin") in os.environ["PATH"].split(os.pathsep)
     assert str(helper / "usr/sbin") in os.environ["PATH"].split(os.pathsep)
     assert os.environ["LD_LIBRARY_PATH"].split(os.pathsep) == [
-        str(helper / "usr/lib/x86_64-linux-gnu"),
+        str(helper / "usr/lib" / sysconfig.get_config_var("MULTIARCH")),
         "/existing-libs",
     ]
 

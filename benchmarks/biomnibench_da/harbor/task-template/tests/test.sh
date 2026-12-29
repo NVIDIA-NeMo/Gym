@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 # Use this file to install test dependencies and run the LLM judge evaluation.
 # It will be copied to /tests/test.sh and run from the working directory.

@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# OfficeQA Pro with Atom (nooa_atom.gym:AtomHarness) under its benchmark policy. It loads nooa.yaml beside it
+# and swaps the agent class of that config's agent instance: the same tasks, sandbox and grading.
+config_paths:
+- benchmarks/officeqa_pro/configs/nooa.yaml
+
+officeqa_pro_nooa_agent:
+  responses_api_agents:
+    nooa_agent:
+      agent: nooa_atom.gym:AtomHarness
+      execution_mode: sandboxed
+      # Keep Atom's session databases with the rollout's artifacts (<artifacts_dir>/<rollout_id>/sessions/), so
+      # a session can be inspected after the run. Without it they are removed with the sandbox.
+      artifact_sessions: true
+      agent_kwargs:
+        turn_method: handle_batch
+        # NOOA's benchmark policy: no done-reflection, no session titles or renames; a per-rollout receipt.
+        benchmark_policy: no_reflection_no_titles_v1
+        experimental_done_reflection: false
+        benchmark_allow_session_titles: false
+        # Stated, so that a run does not depend on a default: a snapshot of the live context blocks is
+        # appended to the history every five turns.
+        render_config:
+          live_context: {kind: append, every_n_turns: 5}

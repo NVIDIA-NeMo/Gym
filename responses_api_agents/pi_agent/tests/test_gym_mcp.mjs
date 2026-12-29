@@ -145,6 +145,20 @@ test("a deadline that ends the response body is reported as a timeout", async (t
   await assert.rejects(a.tools[0].execute("a", { query: "x" }), (e) => e.name === "TimeoutError");
 });
 
+test("discovery waits its own deadline, which a server busy with other episodes may need, within a call's", async (t) => {
+  const f = await fixture(t, async (body) => {
+    if (body.method === "initialize") await new Promise((resolve) => setTimeout(resolve, 300));
+    return false;
+  });
+  const timedOut = (e) => e.message.startsWith("tavily: TimeoutError at ");
+  await assert.rejects(registerGymTools(agent(), { tavily: { ...f.config, discovery_timeout: 100 } }), timedOut);
+  const a = agent();
+  await registerGymTools(a, { tavily: { ...f.config, discovery_timeout: 1000 } });
+  assert.deepEqual(a.tools.map((tool) => tool.name), ["tavily_web_search"]);
+  // no request of discovery outwaits a tool call
+  await assert.rejects(registerGymTools(agent(), { tavily: { ...f.config, timeout: 100, discovery_timeout: 1000 } }), timedOut);
+});
+
 test("does not connect disabled entries", async () => {
   const a = agent();
   await registerGymTools(a, { unused: { enabled: false } });
@@ -218,6 +232,29 @@ test("a finish call from a reply cut at the output limit is not run", async (t) 
   const b = agent();
   await registerGymTools(b, { tavily: f.config }, { replyCutOff: () => true });
   assert.equal((await b.tools[0].execute("c", { query: "x" })).content[0].text, "one:x");
+});
+
+test("the finish tool honors the smaller of the rollout and request caps", async (t) => {
+  const f = await fixture(t);
+  process.env.NEMO_GYM_PI_MCP_CONFIG = serversFile(t, { tavily: { ...f.config, terminal_tools: ["web_search"] } });
+  process.env.NEMO_GYM_PI_ROLLOUT_CAP = "128";
+  t.after(() => {
+    delete process.env.NEMO_GYM_PI_MCP_CONFIG;
+    delete process.env.NEMO_GYM_PI_ROLLOUT_CAP;
+  });
+  const handlers = {};
+  const a = { ...agent(), on: (name, handler) => { handlers[name] = handler; } };
+  extension(a);
+  await handlers.session_start();
+  for (const [payload, output] of [[{}, 128], [{ max_tokens: 256 }, 128], [{ max_completion_tokens: 64 }, 64]]) {
+    handlers.before_provider_request({ payload });
+    handlers.message_end({ message: { role: "assistant", stopReason: "toolUse", usage: { output } } });
+    await assert.rejects(a.tools[0].execute("a", { query: "x" }), /output limit/);
+  }
+  assert.equal(f.calls.filter((c) => c.body.method === "tools/call").length, 0);
+  handlers.before_provider_request({ payload: {} });
+  handlers.message_end({ message: { role: "assistant", stopReason: "toolUse", usage: { output: 127 } } });
+  assert.equal((await a.tools[0].execute("b", { query: "x" })).terminate, true);
 });
 
 test("a failed terminal tool call does not end the run", async (t) => {

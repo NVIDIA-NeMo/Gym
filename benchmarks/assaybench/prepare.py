@@ -20,11 +20,11 @@ weakest hit. The dataset is `Genentech/assaybench` on Hugging Face (MIT). This m
 parquet files into flat Gym rows; the prompt is applied at run time from
 ``benchmarks/prompts/eval/assaybench/paper.yaml``.
 
-Rows are flat (one field per column, no ``responses_create_params``), the same shape
-``benchmarks/minif2f`` uses. ``question`` is the paper's Appendix A.4 template rendered exactly as
-``assaybench.dataset.AssayBenchDataset`` renders it, so a row's ``question`` is byte-identical to the
-``question`` key of the reference harness's prediction files. The collection-time suffix and the
-DSPy chat wrapper the reference harness added around it live in the prompt config, not here.
+Rows are flat (one field per column, no ``responses_create_params``). ``question`` is the paper's
+Appendix A.4 template rendered exactly as ``assaybench.dataset.AssayBenchDataset`` renders it, so a
+row's ``question`` is byte-identical to the ``question`` key of the reference harness's prediction
+files. The collection-time suffix and the DSPy chat wrapper the reference harness added around it live
+in the prompt config, not here.
 
 The paper reports three cohorts of the same task. They share this one benchmark; the cohort is
 chosen at prepare time and each call overwrites the same JSONL (real screens average 13,826 genes,

@@ -78,7 +78,8 @@ Unknown `provider_options` keys raise `ValueError`; wrong-typed values raise `Ty
   running in the sandbox. The SDK extends its gRPC deadline past the command timeout automatically. The 0.1.x
   exec stream has no timeout flag: the timeout arrives as exit code 124. The provider reports
   `error_type="timeout"` (code 124) only when exit code 124 arrives after about the full timeout; a command that
-  exits 124 quickly stays a plain exit code.
+  exits 124 quickly stays a plain exit code. When the gRPC deadline itself expires, the gateway did not answer, and
+  the provider reports `error_type="sandbox"`.
 - `close()` does not block. `DeleteSandbox` takes the sandbox pod's termination grace period (~31s on a
   Kubernetes-backed gateway), so `close()` hands one blocking delete function to a delete worker thread and
   returns. The worker deletes on its own client with a long deadline (`operations.delete_rpc_timeout_s`, default

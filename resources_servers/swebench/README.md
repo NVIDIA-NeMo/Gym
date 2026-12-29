@@ -57,6 +57,16 @@ SWE Bench Pro
   summary showing that its suite ran to completion (`failure_only_grading.py`): Chrome's Karma run executed every
   planned test, Jasmine ran its specs without an "Incomplete" report, or every p5.js browser suite printed passing
   tests. Without it the evaluation is reported as not completed, and the sample is masked as a verifier error.
+- **Tests that reach the internet.** Some test suites download files while they run, as the upstream SWE-bench
+  harness allows: p5.js's `loadJSON` documentation example (earthquake.usgs.gov, in headless Chrome), react-pdf's
+  remote images and fonts (react-pdf.org, fonts.gstatic.com), Chart.js-9613's `npm install`, and the accessibility
+  checker of the test split's Carbon tasks (able.ibm.com). Under the deny-all default of OpenSandbox and E2B these
+  tests fail even for the gold patch: gold patches resolved 77-98 of the 100 dev tasks from one run to the next and
+  442 of the 480 test tasks. The Multimodal configs therefore declare `verification_network_mode: public`, as a
+  Terminal-Bench 4 task declares `network_mode: public`: the verification sandbox, which applies the captured patch
+  and runs the evaluation script after the agent's sandbox is closed, gets an allow-by-default network policy. The
+  agent's task sandbox keeps the provider's rule. The default, `default`, keeps the provider's rule for both, as
+  Verified and Multilingual do.
 
 ## Rows that define their evaluation
 Since swebench 5.0, a SWE-bench row carries its own evaluation: the prebuilt image (`image`), the full evaluation

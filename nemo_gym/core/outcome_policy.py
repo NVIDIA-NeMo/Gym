@@ -15,6 +15,7 @@ from nemo_gym.core.failure_kinds import (
     KILL_SHAPED,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_OOM_KILLED,
+    PROVIDER_REQUEST_REJECTED,
     SHUTDOWN,
     FailureClass,
     FailureClassificationConfig,
@@ -172,10 +173,16 @@ class StagePolicyConfig(OutcomePolicyConfig):
 def _default_stage_policies() -> dict[FailureStage, StagePolicyConfig]:
     return {
         "agent": StagePolicyConfig(
-            by_failure_kind={PROVIDER_OOM_KILLED: OutcomeAction.COUNT_AS_ZERO},
+            by_failure_kind={
+                PROVIDER_OOM_KILLED: OutcomeAction.COUNT_AS_ZERO,
+                PROVIDER_REQUEST_REJECTED: OutcomeAction.FAIL,
+            },
         ),
         "seed": StagePolicyConfig(
-            by_failure_kind={PROVIDER_OOM_KILLED: OutcomeAction.RETRY},
+            by_failure_kind={
+                PROVIDER_OOM_KILLED: OutcomeAction.RETRY,
+                PROVIDER_REQUEST_REJECTED: OutcomeAction.FAIL,
+            },
         ),
         "verification": StagePolicyConfig(
             by_failure_kind={
@@ -183,6 +190,7 @@ def _default_stage_policies() -> dict[FailureStage, StagePolicyConfig]:
                 SHUTDOWN: OutcomeAction.FAIL,
                 KILL_SHAPED: OutcomeAction.FAIL,
                 PROVIDER_CREDENTIALS_REJECTED: OutcomeAction.FAIL,
+                PROVIDER_REQUEST_REJECTED: OutcomeAction.FAIL,
             },
             default_action=OutcomeAction.RETRY,
         ),

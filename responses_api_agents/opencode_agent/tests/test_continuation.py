@@ -8,6 +8,7 @@ import json
 import shlex
 import sqlite3
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -29,6 +30,8 @@ from nemo_gym.core import (
 )
 from nemo_gym.sandbox import SandboxStatus
 from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
+from responses_api_agents.opencode_agent import app as opencode_app
+from responses_api_agents.opencode_agent.app import _CACHED_DATE_PLUGIN as CACHED_DATE_PLUGIN
 from responses_api_agents.opencode_agent.continuation import classify_opencode_run
 from responses_api_agents.opencode_agent.snapshot import snapshot
 from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import (  # noqa: F401
@@ -501,6 +504,8 @@ def test_first_expiry_before_launch_can_start_next_activation(setup, tmp_path, s
         result = first.json()
         assert result["status"] == "incomplete" and result["output"] == []
         assert result["usage"] is None and roots(result["_ng_agent_observations"])[0]["error_type"] == "timeout"
+        # The activation ended at its own time limit, though OpenCode never started.
+        assert json.loads(result["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
         sandbox.launch.assert_not_awaited()
         assert activate(client, 1, timeout=0.01).json() == result
         sandbox.exec, sandbox.upload = execute, upload
@@ -510,6 +515,56 @@ def test_first_expiry_before_launch_can_start_next_activation(setup, tmp_path, s
         receipt = close(client, request)
         assert [r["status"] for r in roots(receipt["agent_observations"])] == ["incomplete", "completed"]
         assert receipt["cleanup_confirmed"]
+
+
+@pytest.mark.parametrize("stage", ["prepare", "upload"])
+def test_a_step_that_times_out_before_the_time_limit_states_no_limit(setup, tmp_path, stage):
+    agent, sandbox = setup
+    install_artifact_runner(sandbox, tmp_path)
+    execute, upload = sandbox.exec, sandbox.upload
+
+    async def timed_out_exec(command, **kwargs):
+        if stage == "prepare" and command.startswith("mkdir") and "/activation-1" in command:
+            return SimpleNamespace(return_code=None, stdout="", stderr="", error_type="timeout")
+        await execute(command, **kwargs)
+        return execute.return_value
+
+    async def timed_out_upload(source, destination):
+        if stage == "upload" and destination.endswith("process_supervisor.sh"):
+            raise TimeoutError("provider upload timed out")
+        await upload(source, destination)
+
+    with TestClient(agent.setup_webserver()) as client:
+        request = start(client)
+        timed_out_exec.return_value = execute.return_value
+        sandbox.exec = timed_out_exec
+        sandbox.upload = timed_out_upload
+        result = activate(client, 1).json()
+        assert result["status"] == "incomplete" and result["output"] == []
+        assert roots(result["_ng_agent_observations"])[0]["error_type"] == "timeout"
+        # Most of the activation's 30 seconds were left: this is not the agent's time limit.
+        assert "ng_agent_outcome" not in result["metadata"]
+        sandbox.launch.assert_not_awaited()
+        sandbox.exec, sandbox.upload = execute, upload
+        close(client, request)
+
+
+def test_a_time_limit_seen_just_before_its_deadline_is_still_the_time_limit(setup, tmp_path, monkeypatch):
+    agent, sandbox = setup
+    install_artifact_runner(sandbox, tmp_path)
+    # An event loop with millisecond timers raises the timeout up to about a millisecond early.
+    monkeypatch.setattr(
+        opencode_app, "monotonic_timeout", lambda deadline: asyncio.timeout(deadline - monotonic() - 0.003)
+    )
+    with TestClient(agent.setup_webserver()) as client:
+        request = start(client)
+        agent.sem = asyncio.Semaphore(0)
+        result = activate(client, 1, timeout=0.05).json()
+        assert result["status"] == "incomplete"
+        assert json.loads(result["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
+        sandbox.launch.assert_not_awaited()
+        agent.sem = asyncio.Semaphore(1)
+        close(client, request)
 
 
 def test_expired_later_activation_keeps_prior_status_and_no_duplicate_turns(setup, tmp_path):
@@ -596,6 +651,73 @@ def test_timeout_opencode_error_overrides_partial_assistant(previous, assistant,
         assert outcome.status == "failed" and outcome.error_type == "server_error" and outcome.error
     else:
         assert outcome.status == "incomplete" and outcome.error_type == "timeout"
+
+
+def _compacted_after_overflow(*, last_finish="stop", summary=True, message_error=None):
+    """OpenCode 1's export after a refused overflow call, its compaction summary, and the next reply."""
+    done = {"completed": 1}
+    return {
+        "messages": [
+            {"info": {"role": "user"}, "parts": []},
+            {
+                "info": {"role": "assistant", "time": done, **({"error": message_error} if message_error else {})},
+                "parts": [],
+            },
+            {"info": {"role": "user"}, "parts": [{"type": "compaction"}]},
+            {"info": {"role": "assistant", "summary": summary, "finish": "stop", "time": done}, "parts": []},
+            {"info": {"role": "user"}, "parts": []},
+            {"info": {"role": "assistant", "finish": last_finish, "time": done}, "parts": []},
+        ]
+    }
+
+
+_OVERFLOW_EVENT = json.dumps({"type": "error", "error": {"name": "ContextOverflowError", "data": {}}})
+
+
+@pytest.mark.parametrize("continuation", [False, True])
+def test_context_overflow_recovered_by_compaction_completes(continuation):
+    # OpenCode exits 1 once it emitted an error event, even after its compaction recovered the session.
+    outcome = classify_opencode_run(
+        _compacted_after_overflow(),
+        cleanup={"return_code": 1, "error": None, "timed_out": False, "cleanup_confirmed": True},
+        previous_session_id=None,
+        session_id="opencode-session",
+        stdout=_OVERFLOW_EVENT,
+        continuation=continuation,
+    )
+    assert outcome.status == "completed"
+
+
+@pytest.mark.parametrize(
+    "export,stdout,return_code",
+    [
+        # No compaction summary, or the summary is the last message: nothing recovered.
+        (_compacted_after_overflow(summary=None), _OVERFLOW_EVENT, 1),
+        ({"messages": _compacted_after_overflow()["messages"][:4]}, _OVERFLOW_EVENT, 1),
+        # The reply after the summary did not finish.
+        (_compacted_after_overflow(last_finish="length"), _OVERFLOW_EVENT, 1),
+        # Another error event, an error on a message, or no error event at all.
+        (
+            _compacted_after_overflow(),
+            _OVERFLOW_EVENT + "\n" + json.dumps({"type": "error", "error": {"name": "APIError"}}),
+            1,
+        ),
+        (_compacted_after_overflow(message_error={"name": "APIError"}), _OVERFLOW_EVENT, 1),
+        (_compacted_after_overflow(), "", 1),
+        # Another exit code.
+        (_compacted_after_overflow(), _OVERFLOW_EVENT, 2),
+    ],
+)
+def test_exit_code_still_fails_runs_compaction_did_not_recover(export, stdout, return_code):
+    outcome = classify_opencode_run(
+        export,
+        cleanup={"return_code": return_code, "error": None, "timed_out": False, "cleanup_confirmed": True},
+        previous_session_id=None,
+        session_id="opencode-session",
+        stdout=stdout,
+        continuation=False,
+    )
+    assert outcome.status != "completed"
 
 
 def test_single_turn_timeout_keeps_existing_opencode_error_classification():
@@ -712,6 +834,7 @@ def test_reported_error_retains_continuation_evidence(
             }
         else:
             assert result["error"] is None
+            assert json.loads(result["metadata"]["ng_agent_outcome"]) == {"failure_kind": "model_context_limit"}
         [invocation] = roots(result["_ng_agent_observations"])
         assert invocation["activation_id"] == 2
         assert (invocation["status"], invocation["error_type"]) == (expected_status, expected_error_type)
@@ -1317,6 +1440,24 @@ def test_continuation_keeps_declaring_image_input_once_a_prompt_has_images(setup
         for payload in payloads
     ]
     assert ["modalities" in model for model in models] == declared
+
+
+def test_every_activation_loads_the_cached_date_plugin_from_the_session_root(setup, tmp_path):
+    """The plugin saves the session's first date beside itself, so every activation must load the one copy."""
+    agent, sandbox = setup
+    agent.config.cache_prompt_date = True
+    payloads = install_artifact_runner(sandbox, tmp_path)
+    with TestClient(agent.setup_webserver()) as client:
+        request = start(client)
+        assert activate(client, 1).status_code == 200
+        assert activate(client, 2).status_code == 200
+        close(client, request)
+    directories = [Path(payload["directory"]) for payload in payloads]
+    assert len(set(directories)) == 2 and {directory.parent for directory in directories} == {directories[0].parent}
+    plugin = directories[0].parent / CACHED_DATE_PLUGIN
+    for payload in payloads:
+        assert plugin.as_uri() in json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])["plugin"]
+    assert sandbox.files[str(plugin)] == (Path(__file__).parents[1] / CACHED_DATE_PLUGIN).read_text()
 
 
 def test_continuation_decodes_each_activation_image_once(setup, tmp_path, monkeypatch):

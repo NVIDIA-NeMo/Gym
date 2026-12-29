@@ -51,6 +51,7 @@ from nemo_gym.data.tasks.harbor import (
     HarborTask,
     HarborTaskError,
     ImageConfigError,
+    OverlayRun,
     check_task_compose_fields,
     check_task_compose_services,
     check_task_sidecar_extra_hosts,
@@ -81,6 +82,7 @@ from nemo_gym.sandbox import (
     service_gpus,
     service_resources,
 )
+from nemo_gym.utils import public_network_options
 
 
 LOGGER = logging.getLogger(__name__)
@@ -169,6 +171,12 @@ def _pull_retry_delay(attempt: int) -> float:
     return base * random.uniform(0.5, 1.5)
 
 
+# Providers whose sandboxes get only the environment the task sets (``SandboxSpec.env``), never the server's own.
+# Docker, OpenShell, OpenSandbox and ECS Fargate do too unless their configuration adds some
+# (``_block_may_add_environment``).
+_TASK_ENV_ONLY_PROVIDERS = frozenset({"daytona", "e2b"})
+
+
 def _provider_name(provider_config: Any) -> str | None:
     """The registry name of a resolved single-key provider config; ``None`` for a provider instance (tests)."""
     return next(iter(provider_config)) if isinstance(provider_config, Mapping) else None
@@ -253,12 +261,16 @@ class HarborSandboxMixin:
             # So is the user of every overlay RUN line (`USER root:1234` then `RUN ...`): the line would run with
             # the group lost or be refused by `su` half-way through the overlay, so the task is refused whole.
             for step in task.overlay:
-                self._refuse_unsupported_group(task, step.user, global_config_dict)
+                if isinstance(step, OverlayRun):
+                    self._refuse_unsupported_group(task, step.user, global_config_dict)
         in_task_image = runs_task_image and not task.overlay
         user = _creation_user(task, default) if in_task_image else None
         provider_options = self._provider_options_within(resources, task, role)
         if network_policy is not None:
             provider_options["network_policy"] = dict(network_policy)
+        elif role == "verifier" or task.config.environment.network_mode == "public":
+            # A phase that declares public internet (a verifier with no policy of its own is public) keeps it.
+            provider_options = self._public_options(self._provider_ref(task), provider_options, global_config_dict)
         return SandboxSpec(
             image=image or task.image,
             ttl_s=ttl,
@@ -268,8 +280,22 @@ class HarborSandboxMixin:
             metadata=metadata,
             resources=resources,
             provider_options=provider_options,
+            sidecars=self.config.model_sidecar.sidecars() if role == "agent" and self.config.model_sidecar else (),
             user=user,
         )
+
+    def _public_options(
+        self, provider_ref: str, provider_options: dict[str, Any], global_config_dict: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """``provider_options`` for a sandbox that declares public internet, on the block ``provider_ref`` names: it
+        keeps that internet where the provider would deny egress by default, and the block's own choice wins."""
+        try:
+            provider_config = resolve_provider_config(provider_ref, global_config_dict)
+        except ValueError:
+            return provider_options  # no provider block yet: starting the sandbox reports that
+        if isinstance(provider_config, Mapping) and len(provider_config) == 1:
+            return public_network_options(provider_config, provider_options)
+        return provider_options
 
     def _verifier_network_policy(self, task: HarborTask) -> dict[str, Any] | None:
         """The separate verifier's egress policy from ``[verifier].network_mode`` and ``allowed_hosts``; ``None`` when public.
@@ -347,6 +373,44 @@ class HarborSandboxMixin:
             global_config_dict = get_global_config_dict()
         provider_config = resolve_provider_config(self._provider_ref(task), global_config_dict)
         return _provider_name(provider_config) or getattr(provider_config, "name", None)
+
+    def _provider_environment_unknown(self, task: HarborTask, compose: AsyncSandboxCompose | None = None) -> bool:
+        """Whether a provider that runs sandboxes the verifier can reach may give them environment the task does not
+        set, such as a judge's key. Both sandbox roles, the agent's and a separate verifier's, start through
+        :meth:`_provider_ref`. A shared verifier can also reach every service of the episode's Compose group
+        (``compose``), so the block each service started on counts too, routed as at startup
+        (:meth:`_sidecar_provider_ref` over the group's document): a GPU sidecar's block, say."""
+        refs = {self._provider_ref(task)}
+        if compose is not None:
+            services = compose.document["services"]
+            refs |= {self._sidecar_provider_ref(task, service) for name, service in services.items() if name != "main"}
+        global_config_dict = get_global_config_dict()
+        return any(self._block_may_add_environment(resolve_provider_config(ref, global_config_dict)) for ref in refs)
+
+    def _block_may_add_environment(self, provider_config: Any) -> bool:
+        """Whether one resolved provider block may start a sandbox with environment the task does not set. The
+        providers in ``_TASK_ENV_ONLY_PROVIDERS`` start a sandbox with the task's own environment alone. Four more do
+        unless their configuration adds some: Docker's ``create.extra_run_args`` and ``run_args`` (``--env``,
+        ``--env-file``), OpenShell's credential ``providers``, OpenSandbox's ``setup.env`` and ``setup.commands``, and
+        ECS Fargate's ``extra_env``, ``outside_endpoints`` (each a URL in a variable) and base ``task_definition``
+        (its container's environment, which Gym cannot read). Any other provider may add some (Apptainer, Enroot,
+        bwrap and the local provider start from the server's own)."""
+        name = _provider_name(provider_config)
+        if name is None or name in _TASK_ENV_ONLY_PROVIDERS:
+            return False
+        block = (provider_config[name] or {}) if name in ("docker", "opensandbox", "ecs_fargate") else {}
+        options = self.config.sandbox_provider_options
+        if name == "docker":
+            create = block.get("create") or {}
+            return bool(create.get("extra_run_args") or options.get("run_args"))
+        if name == "openshell":
+            return bool(options.get("providers"))
+        if name == "opensandbox":
+            setup = block.get("setup") or {}
+            return bool(setup.get("env") or setup.get("commands"))
+        if name == "ecs_fargate":
+            return bool(block.get("extra_env") or block.get("task_definition") or options.get("outside_endpoints"))
+        return True
 
     async def _create_sandbox(self, task: HarborTask, workdir: str | None, *, episode_key: str) -> AsyncSandbox:
         """Start the agent's sandbox, with the in-server image pull retries."""
@@ -675,6 +739,9 @@ class HarborSandboxMixin:
         """Start the group ``document`` (written at ``path``, where the adapter reads it) describes, for ``_create_compose``:
         the service specs, providers and volume mappings from the task and the document, the overlay's RUN lines on
         ``main`` for an overlay task, then the start with its pull retries."""
+        model_sidecar = self.config.model_sidecar
+        if model_sidecar is not None and model_sidecar.name in document["services"]:
+            raise HarborTaskError(f"Compose service {model_sidecar.name!r} conflicts with the model sidecar")
         # An overlay task's main service starts without the task workdir, as its single sandbox would (see
         # `_create_sandbox_within_deadline`); the sidecars derive from it and start in their images' own.
         main_spec = self._sandbox_spec(task, None if task.overlay else task.workdir)
@@ -983,7 +1050,8 @@ class HarborSandboxMixin:
         its own image's defaults; its ``deploy.resources`` are applied by the adapter). A GPU sidecar carries
         the task's ``gpu_types[0]`` when ``request_gpu_type`` is on, as the main service does, and the GPU
         block's ``default_metadata``. A sidecar keeps its own image's working directory (the adapter applies the
-        recorded WorkingDir); main's workdir is a path that exists only in main's image."""
+        recorded WorkingDir); main's workdir is a path that exists only in main's image. A sidecar of a public task
+        keeps the internet the task declares, as main does."""
         resources: dict[str, Any] = {}
         metadata = dict(main_spec.metadata)
         if service_gpus(service):
@@ -995,6 +1063,13 @@ class HarborSandboxMixin:
                 | self.config.sandbox_metadata
                 | {key: metadata[key] for key in ("nemo_gym_environment_server", "harbor_task", "harbor_role")}
             )
+        provider_options = dict(self.config.sandbox_provider_options)
+        if task.config.environment.network_mode == "public":
+            # Every service of a public task keeps its internet, not only main: services reach each other. The
+            # sidecar's own block decides, which is the GPU block for a GPU sidecar.
+            provider_options = self._public_options(
+                self._sidecar_provider_ref(task, service), provider_options, get_global_config_dict()
+            )
         return replace(
             main_spec,
             resources=resources,
@@ -1002,7 +1077,8 @@ class HarborSandboxMixin:
             user=None,
             workdir=None,
             metadata=metadata,
-            provider_options=dict(self.config.sandbox_provider_options),
+            provider_options=provider_options,
+            sidecars=(),
         )
 
     def _compose_platform(self) -> str:

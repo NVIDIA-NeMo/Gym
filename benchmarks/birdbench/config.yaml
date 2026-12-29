@@ -54,6 +54,7 @@ birdbench_bird_sql_simple_agent:
       datasets:
         - name: birdbench
           type: benchmark
+          taskset: birdbench
           # benchmarks/birdbench/data/birdbench_sqlite_dev.jsonl by default (see birdbench_prepared_file above)
           jsonl_fpath: benchmarks/birdbench/data/${birdbench_prepared_file.prefix_for_dialect_and_split.${prepare_script_args.dialect}.${prepare_script_args.split}}${birdbench_prepared_file.name_for_version.${prepare_script_args.version}}${birdbench_prepared_file.suffix_for_prompt_format.${prepare_script_args.prompt_format}}.jsonl
           prompt_config: benchmarks/birdbench/prompts/${prepare_script_args.prompt_format}_sqlite.yaml

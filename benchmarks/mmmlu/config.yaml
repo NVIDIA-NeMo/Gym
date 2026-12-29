@@ -18,6 +18,7 @@ mmmlu_mcqa_simple_agent:
       datasets:
       - name: mmmlu
         type: benchmark
+        taskset: mmmlu
         jsonl_fpath: benchmarks/mmmlu/data/mmmlu_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/default.yaml
         prepare_script: benchmarks/mmmlu/prepare.py

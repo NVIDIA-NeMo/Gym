@@ -27,6 +27,7 @@ from omegaconf import OmegaConf
 from pydantic import ConfigDict
 from pytest import MonkeyPatch
 
+import environment_servers.harbor.sandboxes as harbor_sandboxes
 from environment_servers.harbor.app import (
     HarborEnvironmentServer,
     HarborEnvironmentServerConfig,
@@ -36,7 +37,7 @@ from environment_servers.harbor.app import (
 from environment_servers.harbor.verifier import EXIT_RECORD_NAME
 from nemo_gym.agents import AGENT_ACTIVATION_HEADER, AgentSeedSessionRequest
 from nemo_gym.client import ServerClient
-from nemo_gym.config import BaseServerConfig
+from nemo_gym.config import BaseServerConfig, get_global_config_dict
 from nemo_gym.core import NeMoGymResponse
 from nemo_gym.data.tasks.harbor import (
     BUILT_IMAGES_FILE,
@@ -497,6 +498,10 @@ def make_server(
         return sandbox
 
     monkeypatch.setattr(server, "_create_sandbox", create)
+    if harbor_sandboxes.get_global_config_dict is get_global_config_dict:
+        # Recording a graded episode reads the selected provider's configuration; a test that supplies none, before
+        # or after this call, runs on a plain one.
+        monkeypatch.setattr(harbor_sandboxes, "get_global_config_dict", lambda: {"sandbox": {"docker": {}}})
     return server, task, sandbox, created
 
 
@@ -559,6 +564,32 @@ class OverlaySandbox(FakeSandbox):
         if self.failing and seen and self.failing in seen["command"]:
             return self.failure
         return result
+
+
+@dataclass
+class CopySandbox(OverlaySandbox):
+    """Answers the overlay's ``COPY`` destination command the way a shell would. ``upload_error`` is raised by every
+    upload, after ``upload_delay`` seconds; ``unpack_exists`` makes the archive extraction fail as tar does when the
+    destination is a regular file."""
+
+    upload_error: Exception | None = None
+    upload_delay: float = 0.0
+    unpack_exists: bool = False
+
+    async def exec(self, command, *, cwd=None, env=None, timeout_s=None, user=None):
+        if self.unpack_exists and "tar" in command and ".nemo-gym-upload-" in command:
+            self.execs.append({"command": command, "user": user, "ran_as": "root"})
+            return SandboxExecResult(stdout="", stderr="mkdir: cannot create directory: File exists", return_code=1)
+        result = await super().exec(command, cwd=cwd, env=env, timeout_s=timeout_s, user=user)
+        if " && echo /" in command:
+            return SandboxExecResult(stdout=command.rsplit(" && echo ", 1)[1] + "\n", stderr="", return_code=0)
+        return result
+
+    async def upload(self, local_path, remote_path):
+        await asyncio.sleep(self.upload_delay)
+        if self.upload_error is not None:
+            raise self.upload_error
+        await super().upload(local_path, remote_path)
 
 
 SEPARATE_IN_TASK_IMAGE_TOML = TASK_TOML.replace("[verifier]\n", '[verifier]\nenvironment_mode = "separate"\n')
