@@ -158,7 +158,7 @@ def _install_continuation_fragment_capture() -> None:
 
 
 def configure_model_calls(
-    agent: Any, *, preserve_reasoning_history: bool, retain_inline_tokens_on_tool_id_change: bool = False, model_call_timeout_seconds: float | None = None
+    agent: Any, *, preserve_reasoning_history: bool, retain_inline_tokens_on_tool_id_change: bool = False
 ) -> None:
     """Adapt primary and delegated Hermes calls to Gym's model and training contracts."""
     if getattr(agent, "_gym_model_calls_configured", False):
@@ -175,8 +175,6 @@ def configure_model_calls(
             preserve_reasoning_history=preserve_reasoning_history,
         )
         kwargs["stream"] = False
-        if model_call_timeout_seconds is not None:
-            kwargs["timeout"] = model_call_timeout_seconds
         # Hermes doubles the output cap on each truncation retry, up to 32,768 tokens. Gym's `max_tokens` is the
         # per-call budget that runs are compared and trained under, so keep every call within it.
         configured = getattr(agent, "max_tokens", None)
@@ -308,6 +306,5 @@ def configure_model_calls(
         children._gym_prepare_child = lambda child: configure_model_calls(
             child,
             preserve_reasoning_history=preserve_reasoning_history,
-            model_call_timeout_seconds=model_call_timeout_seconds,
             retain_inline_tokens_on_tool_id_change=retain_inline_tokens_on_tool_id_change,
         )

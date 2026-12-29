@@ -34,7 +34,7 @@ from uuid import uuid4
 
 import psutil
 from fastapi import HTTPException, Request
-from pydantic import AliasChoices, ConfigDict, Field, PrivateAttr, StrictBool, ValidationError, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, StrictBool, ValidationError, model_validator
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -840,8 +840,8 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     thinking: str = "off"
     system_prompt: Optional[str] = None
     setup_timeout: int = 900
-    timeout: int = Field(default=900, gt=0, validation_alias=AliasChoices("execution_timeout_seconds", "timeout"))
-    model_timeout_seconds: int = Field(default=600, gt=0, validation_alias=AliasChoices("model_call_timeout_seconds", "model_timeout_seconds"))
+    timeout: int = Field(default=900, gt=0)
+    model_timeout_seconds: int = Field(default=600, gt=0)
     extra_args: list[str] = []
     openclaw_config: dict[str, Any] = Field(default_factory=dict)
     compaction_mode: Literal["default", "safeguard"] | None = None
@@ -895,38 +895,6 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     # Per-request timeout of a sandbox session's MCP tool grants, written as OpenClaw's
     # mcp.servers.<name>.requestTimeoutMs (2026.6.11 and later read it; 2026.11.5 refuses the retired `timeout`).
     mcp_tool_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-
-    @model_validator(mode="after")
-    def _check_sandbox_config(self) -> "OpenClawAgentConfig":
-        if self.sandbox_provider:
-            self.validate_sandbox()
-        return self
-
-    def validate_sandbox(self) -> None:
-        """Check the settings shared by owned and borrowed task sandboxes."""
-        if self.model_server is None:
-            raise ValueError("OpenClaw sandbox execution requires a sandbox-reachable Gym model_server")
-        if not self.openclaw_version or not re.fullmatch(
-            r"\d+\.\d+\.\d+(?:-\d+)?", self.openclaw_version
-        ):
-            raise ValueError("OpenClaw sandbox execution requires an exact openclaw_version, for example 2026.11.5"
-            )
-        if self.compaction_enabled is not None and tuple(map(int, self.openclaw_version.split("-")[0].split("."))) < (2026, 8, 1):
-            raise ValueError("compaction_enabled requires OpenClaw 2026.8.1 or later")
-        if self.openclaw_config or self.node_bin_dir:
-            raise ValueError("OpenClaw sandbox execution does not support openclaw_config or node_bin_dir overrides"
-            )
-        if self.max_output_tokens is not None and (
-            self.max_output_tokens <= 0
-            or (self.context_window is not None and self.max_output_tokens > self.context_window)
-        ):
-            raise ValueError("OpenClaw sandbox max_output_tokens must be positive and not exceed context_window"
-            )
-        if self.openclaw_agent_id != "main":
-            raise ValueError("OpenClaw sandbox execution currently requires openclaw_agent_id=main")
-        if self.command != "openclaw" or self.extra_args or self.env:
-            raise ValueError("OpenClaw sandbox execution does not support command, extra_args, or env overrides"
-            )
 
     @model_validator(mode="after")
     def _one_sandbox_runtime_source(self) -> "OpenClawAgentConfig":
@@ -1048,10 +1016,32 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 "OpenClaw in the task sandbox supports only MCP tool grants; required grants it cannot use: "
                 + ", ".join(sorted(unsupported)),
             )
-        try:
-            self.config.validate_sandbox()
-        except ValueError as error:
-            raise HTTPException(422, str(error)) from error
+        if self.config.model_server is None:
+            raise HTTPException(422, "OpenClaw sandbox execution requires a sandbox-reachable Gym model_server")
+        if not self.config.openclaw_version or not re.fullmatch(
+            r"\d+\.\d+\.\d+(?:-\d+)?", self.config.openclaw_version
+        ):
+            raise HTTPException(
+                422, "OpenClaw sandbox execution requires an exact openclaw_version, for example 2026.11.5"
+            )
+        self._check_compaction_version(local=False)
+        if self.config.openclaw_config or self.config.node_bin_dir:
+            raise HTTPException(
+                422, "OpenClaw sandbox execution does not support openclaw_config or node_bin_dir overrides"
+            )
+        if self.config.max_output_tokens is not None and (
+            self.config.max_output_tokens <= 0
+            or (self.config.context_window is not None and self.config.max_output_tokens > self.config.context_window)
+        ):
+            raise HTTPException(
+                422, "OpenClaw sandbox max_output_tokens must be positive and not exceed context_window"
+            )
+        if self.config.openclaw_agent_id != "main":
+            raise HTTPException(422, "OpenClaw sandbox execution currently requires openclaw_agent_id=main")
+        if self.config.command != "openclaw" or self.config.extra_args or self.config.env:
+            raise HTTPException(
+                422, "OpenClaw sandbox execution does not support command, extra_args, or env overrides"
+            )
 
         provider = create_provider(resolve_provider_config(provider_ref, get_global_config_dict()))
         if owns_sandbox:
