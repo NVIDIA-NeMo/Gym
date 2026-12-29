@@ -38,7 +38,12 @@ from nemo_gym.rollouts.rollout_records import (
     logical_rollout_id,
     read_records,
 )
-from nemo_gym.rollouts.rollout_recovery import RunManifest, manifest_path_for, validate_resume
+from nemo_gym.rollouts.rollout_recovery import (
+    RunManifest,
+    manifest_path_for,
+    saved_failure_classification,
+    validate_resume,
+)
 from nemo_gym.rollouts.rollout_store import RolloutStore
 from tests.unit_tests.rollouts.test_rollout_collection import (
     FakeResponse,
@@ -46,6 +51,21 @@ from tests.unit_tests.rollouts.test_rollout_collection import (
     http_error,
     install_fake_server_client,
 )
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_saved_boolean_resumable_inherits_standalone_classification(tmp_path: Path, value: bool) -> None:
+    output = tmp_path / "benchmark" / "artifacts" / "rollouts.jsonl"
+    standalone = saved_failure_classification(output)
+    config = {"driver": {"benchmarks": {"benchmark": {"resumable": value}}}}
+    (tmp_path / "resolved-config.yaml").write_text(json.dumps(config))
+    assert saved_failure_classification(output) == standalone
+
+
+def test_saved_resumable_still_rejects_numeric_flags(tmp_path: Path) -> None:
+    (tmp_path / "resolved-config.yaml").write_text("driver: {benchmarks: {benchmark: {resumable: 1}}}")
+    with pytest.raises(ConfigError, match="resumable must be a mapping"):
+        saved_failure_classification(tmp_path / "benchmark" / "artifacts" / "rollouts.jsonl")
 
 
 def echo_failure(connection, failure):
