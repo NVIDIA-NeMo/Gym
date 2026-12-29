@@ -87,10 +87,7 @@ from nemo_gym.sandbox.providers.base import (
     SandboxStatus,
     clamp_resource_requests,
 )
-from nemo_gym.sandbox.providers.opensandbox.failures import (
-    opensandbox_failure,
-    running_command,
-)
+from nemo_gym.sandbox.providers.opensandbox.failures import names_command, opensandbox_failure
 from nemo_gym.sandbox.providers.utils import coerce_config as _coerce_config
 from nemo_gym.sandbox.resource_telemetry import ResourceAllocation
 from nemo_gym.sandbox.utils import rewrite_image
@@ -1380,13 +1377,13 @@ class OpenSandboxSharedStorageConfig:
 
 
 def _names_command(run: Callable[..., Awaitable[SandboxExecResult]]) -> Callable[..., Awaitable[SandboxExecResult]]:
-    """Name the command in every failure of its sandbox that is built while ``run`` handles it."""
+    """Name the command in the failure of its sandbox that ends ``run``."""
 
     @functools.wraps(run)
     async def named(
         self: "OpenSandboxProvider", handle: SandboxHandle, command: str | Sequence[str], **kwargs: Any
     ) -> SandboxExecResult:
-        with running_command(handle.sandbox_id, command):
+        with names_command(handle.sandbox_id, command):
             return await run(self, handle, command, **kwargs)
 
     return named

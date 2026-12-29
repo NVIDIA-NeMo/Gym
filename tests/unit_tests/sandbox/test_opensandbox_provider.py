@@ -61,6 +61,7 @@ from nemo_gym.core.failure_transport import RequestFailureLog
 from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.sandbox.failures import sandbox_failure
 from nemo_gym.sandbox.providers.opensandbox import provider as opensandbox_provider
+from nemo_gym.sandbox.providers.opensandbox.failures import names_command, opensandbox_failure
 from nemo_gym.utils import network_policy
 
 
@@ -3650,9 +3651,15 @@ async def test_lost_command_status_tells_what_the_lifecycle_api_said(
         raw.get_info = AsyncMock(side_effect=chain([first_answer], repeat(later_answers)))
     handle = opensandbox_provider.SandboxHandle(sandbox_id="sandbox-status-loss", provider_name="opensandbox", raw=raw)
 
-    with raises_failure(PROVIDER_STATUS_UNAVAILABLE, match="unavailable beyond") as lost:
+    with (
+        RequestFailureLog.capture() as log,
+        raises_failure(PROVIDER_STATUS_UNAVAILABLE, match="unavailable beyond") as lost,
+    ):
         await provider.exec(handle, "long agent command", timeout_s=10_800)
 
+    # Each failed read is an event of the report, whose size is bounded, so only the final failure names the command.
+    assert len(log.report.events) >= 2
+    assert all(event.details.command_chars is None for event in log.report.events.values())
     details = lost.value.event.model_dump(mode="json")["details"]
     assert {key: value for key, value in details.items() if key.startswith("provider_state")} == told
     assert (details["command_program"], details["command_chars"]) == ("long", len("long agent command"))
@@ -3661,6 +3668,45 @@ async def test_lost_command_status_tells_what_the_lifecycle_api_said(
     assert len(commands.status_calls) >= 2
     assert set(commands.status_calls) == {"one-execution"}
     assert inspect.await_count == 0  # deprecated route is disabled by default
+
+
+async def test_a_deleted_sandbox_is_named_in_the_reason_that_a_dropped_report_leaves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A report over the header bound loses its events; the reason is also in the reply's body and the saved row."""
+    from opensandbox.adapters.converter.response_handler import handle_api_error
+
+    async def gone(*_: Any) -> Any:
+        body = SimpleNamespace(code="KUBERNETES::SANDBOX_NOT_FOUND", message="Sandbox 'sb-lost' not found")
+        handle_api_error(SimpleNamespace(status_code=404, headers={}, parsed=body), "Get command status")
+
+    monkeypatch.setattr(
+        opensandbox_provider, "_require_opensandbox_sdk", lambda: (object, object, dict, object, object)
+    )
+    provider = opensandbox_provider.OpenSandboxProvider(
+        connection={"request_timeout_s": 5},
+        probe={"command": None},
+        operations={"background_exec": True, "retries": 0, "background_poll_interval_s": 0.001},
+    )
+    handle = _lost_handle(get_info=gone, run=AsyncMock(return_value=SimpleNamespace(id="e")), status=gone)
+
+    with raises_failure(PROVIDER_REQUEST_FAILED) as lost:
+        await provider.exec(handle, "python solve.py", timeout_s=30)
+
+    assert lost.value.failure_reason == "Sandbox command status failed: OpenSandbox no longer has this sandbox"
+    assert lost.value.details.provider_state_error == "SandboxApiException (HTTP 404)"
+    assert lost.value.details.command_program == "python"
+
+
+def test_a_helper_command_keeps_its_own_name_inside_another_command() -> None:
+    with raises_failure(PROVIDER_UNAVAILABLE) as lost, names_command("sb", "outer --all"):
+        with names_command("sb", "inner"):
+            raise opensandbox_failure(operation="exec", sandbox_id="sb", failure_kind=PROVIDER_UNAVAILABLE)
+    assert lost.value.details.command_program == "inner"
+
+    with raises_failure(PROVIDER_UNAVAILABLE) as other, names_command("sb", "outer"):
+        raise opensandbox_failure(operation="exec", sandbox_id="another", failure_kind=PROVIDER_UNAVAILABLE)
+    assert other.value.details.command_program is None
 
 
 @pytest.mark.parametrize("evidence_source", ["lifecycle", "inspect", "pending"])
