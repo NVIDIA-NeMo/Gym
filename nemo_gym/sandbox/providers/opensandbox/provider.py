@@ -46,6 +46,7 @@ from nemo_gym.core.failure_kinds import (
     PROVIDER_UNAVAILABLE,
     FailureClassificationConfig,
 )
+from nemo_gym.core.failure_records import SandboxFailureDetails
 from nemo_gym.core.failure_transport import observe_failure
 from nemo_gym.core.outcome_policy import OutcomeAction, OutcomePolicyConfig, failure_outcome_policy
 from nemo_gym.core.typed_exceptions import NgFailureEvent
@@ -86,7 +87,10 @@ from nemo_gym.sandbox.providers.base import (
     SandboxStatus,
     clamp_resource_requests,
 )
-from nemo_gym.sandbox.providers.opensandbox.failures import opensandbox_failure
+from nemo_gym.sandbox.providers.opensandbox.failures import (
+    opensandbox_failure,
+    running_command,
+)
 from nemo_gym.sandbox.providers.utils import coerce_config as _coerce_config
 from nemo_gym.sandbox.resource_telemetry import ResourceAllocation
 from nemo_gym.sandbox.utils import rewrite_image
@@ -94,7 +98,7 @@ from nemo_gym.telemetry._fallbacks import is_span_group_enabled
 from nemo_gym.telemetry.gym_metrics import record_sandbox_create_retry
 from nemo_gym.telemetry.setup import is_metrics_exporter_active
 from nemo_gym.telemetry.span_groups import GymSpanGroup
-from nemo_gym.utils.exception_inspection import error_to_http_status, explicit_causes
+from nemo_gym.utils.exception_inspection import bounded_text, error_to_http_status, explicit_causes
 from nemo_gym.utils.network_policy import allowlist_policy, check_default_network, default_network_hosts
 
 
@@ -152,16 +156,29 @@ class _SandboxDeathNotice:
 
 @dataclass
 class _LifecycleAnswers:
-    """What the lifecycle API said about a sandbox whose command status was lost, also when it proves no cause."""
+    """What the lifecycle API said about a sandbox that a command lost, also when it proves no cause."""
 
     state: str | None = None
     answered_at: float = 0.0
     # Why the latest request has no answer. None once a request succeeds.
     error: str | None = None
+    reason: str | None = None
+    message: str | None = None
+    container_exit_code: int | None = None
 
-    def answered(self, state: Any, *, now: float) -> None:
+    def answered(self, status: Any, *, now: float) -> None:
+        state, reason, message = (getattr(status, name, None) for name in ("state", "reason", "message"))
         self.state = str(getattr(state, "value", state))[:256] if state is not None else None
         self.answered_at, self.error = now, None
+        self.reason = bounded_text(reason, 2000) if isinstance(reason, str) and reason else None
+        self.message = bounded_text(message, 2000) if isinstance(message, str) and message else None
+        # The controller's report of a single failed pod names the container that exited. A sidecar's is not ours.
+        exited = re.match(
+            rf"1/1 observed pods failed; .* container {_USER_CONTAINER} exited with code (\d{{1,3}}) \(",
+            self.message or "",
+        )
+        if exited:
+            self.container_exit_code = int(exited[1])
 
     def failed(self, error: BaseException) -> None:
         """Keep the type and HTTP status only: the message of an SDK error can contain request data."""
@@ -173,7 +190,17 @@ class _LifecycleAnswers:
             "provider_state": self.state,
             "provider_state_age_s": round(max(0.0, now - self.answered_at)) if self.state is not None else None,
             "provider_state_error": self.error,
+            "provider_status_reason": self.reason,
+            "provider_status_message": self.message,
+            "container_exit_code": self.container_exit_code,
         }
+
+    def add_to(self, failure: NgFailureEvent, *, now: float) -> None:
+        """Complete the details of a failure built before the lifecycle API answered. Nothing else of it changes."""
+        known = {key: value for key, value in self.details(now=now).items() if value is not None}
+        if known and isinstance(failure.details, SandboxFailureDetails):
+            missing = {key: value for key, value in known.items() if getattr(failure.details, key) is None}
+            failure.details = failure.details.model_copy(update=missing)
 
 
 # The single-pod template names its user container sandbox and its pod <sandbox-id>-0.
@@ -1350,6 +1377,19 @@ class OpenSandboxSharedStorageConfig:
 
     host_path: str | None = None
     metadata: dict[str, str] = field(default_factory=dict)
+
+
+def _names_command(run: Callable[..., Awaitable[SandboxExecResult]]) -> Callable[..., Awaitable[SandboxExecResult]]:
+    """Name the command in every failure of its sandbox that is built while ``run`` handles it."""
+
+    @functools.wraps(run)
+    async def named(
+        self: "OpenSandboxProvider", handle: SandboxHandle, command: str | Sequence[str], **kwargs: Any
+    ) -> SandboxExecResult:
+        with running_command(handle.sandbox_id, command):
+            return await run(self, handle, command, **kwargs)
+
+    return named
 
 
 class OpenSandboxProvider:
@@ -3640,6 +3680,7 @@ class OpenSandboxProvider:
     def _command_retry_count(self) -> int:
         return self._operations.command_retries
 
+    @_names_command
     async def _exec(
         self,
         handle: SandboxHandle,
@@ -3791,9 +3832,11 @@ class OpenSandboxProvider:
             deadline = asyncio.get_running_loop().time() + self._diagnostics.timeout_s
             if operation_deadline is not None:
                 deadline = min(deadline, operation_deadline)
-            evidence = await self._sandbox_death_evidence(handle, deadline=deadline)
+            answers = _LifecycleAnswers()
+            evidence = await self._sandbox_death_evidence(handle, deadline=deadline, answers=answers)
             if evidence is not None:
                 raise opensandbox_failure(
+                    facts=answers.details(now=asyncio.get_running_loop().time()),
                     operation="exec",
                     sandbox_id=handle.sandbox_id,
                     cause=error,
@@ -3802,8 +3845,10 @@ class OpenSandboxProvider:
                     provider_status_reason=evidence.provider_status_reason,
                 ) from error
             if isinstance(error, NgFailureEvent):
+                answers.add_to(error, now=asyncio.get_running_loop().time())
                 raise
             raise opensandbox_failure(
+                facts=answers.details(now=asyncio.get_running_loop().time()),
                 operation="exec",
                 sandbox_id=handle.sandbox_id,
                 cause=error,
@@ -3838,11 +3883,11 @@ class OpenSandboxProvider:
                 try:
                     async with asyncio.timeout(min(self._diagnostics.request_timeout_s, remaining)):
                         info = await get_info()
+                    status = getattr(info, "status", None)
+                    answers.answered(status, now=loop.time())
                     if evidence := _lifecycle_oom_evidence(info, sandbox_id=handle.sandbox_id):
                         return evidence
-                    status = getattr(info, "status", None)
                     state, reason = getattr(status, "state", None), getattr(status, "reason", None)
-                    answers.answered(state, now=loop.time())
                     if _to_sandbox_status(state) in {SandboxStatus.ERROR, SandboxStatus.STOPPED}:
                         # The lifecycle API exposes a workload reason without a container identity.
                         # Keep OOMKilled as evidence, but do not attribute a possible sidecar OOM.
@@ -3872,6 +3917,8 @@ class OpenSandboxProvider:
                 except Exception:
                     evidence = None
                 if evidence is not None:
+                    if exited := re.search(r"\bexit=(\d{1,3})\b", evidence):
+                        answers.container_exit_code = int(exited[1])
                     return _SandboxDeathNotice(
                         f"Sandbox was OOM-killed: inspect confirms {evidence}",
                         failure_kind=PROVIDER_OOM_KILLED,
@@ -3919,8 +3966,10 @@ class OpenSandboxProvider:
 
     async def _pty_failure(self, handle: SandboxHandle, cause: BaseException) -> NgFailureEvent:
         deadline = asyncio.get_running_loop().time() + self._diagnostics.timeout_s
-        evidence = await self._sandbox_death_evidence(handle, deadline=deadline)
+        answers = _LifecycleAnswers()
+        evidence = await self._sandbox_death_evidence(handle, deadline=deadline, answers=answers)
         return opensandbox_failure(
+            facts=answers.details(now=asyncio.get_running_loop().time()),
             operation="pty",
             sandbox_id=handle.sandbox_id,
             cause=cause,
@@ -4091,10 +4140,12 @@ class OpenSandboxProvider:
             limits = [value for value in (deadline, status_failure_deadline) if value is not None]
             remaining = min(limits) - loop.time() if limits else None
             if remaining is not None and remaining <= 0:
+                # Answers belong to the current run of failed status reads; a status that was read ends it.
                 state_details = {}
+                if status_failure_deadline is not None:
+                    state_details = lifecycle_answers.details(now=loop.time())
                 if status_failure_deadline is not None and (deadline is None or status_failure_deadline < deadline):
                     failure_kind = PROVIDER_STATUS_UNAVAILABLE
-                    state_details = lifecycle_answers.details(now=loop.time())
                     reason = (
                         "OpenSandbox command status unavailable beyond recovery deadline; command outcome is unknown"
                     )
@@ -4110,7 +4161,7 @@ class OpenSandboxProvider:
                     failure_kind=failure_kind,
                     cause=status_failure_error,
                     reason=reason,
-                    **state_details,
+                    facts=state_details,
                 ) from status_failure_error
             try:
                 status = await self._await_sdk_call(
@@ -4176,8 +4227,10 @@ class OpenSandboxProvider:
                         cause=failure,
                         reason=evidence.message,
                         provider_status_reason=evidence.provider_status_reason,
+                        facts=lifecycle_answers.details(now=loop.time()),
                     ) from failure
                 if action != OutcomeAction.RETRY:
+                    lifecycle_answers.add_to(failure, now=loop.time())
                     if failure is error:
                         raise
                     raise failure from error
@@ -4372,6 +4425,7 @@ class OpenSandboxProvider:
             retries=self._command_retry_count(),
         )
 
+    @_names_command
     async def exec_with_background_services(
         self,
         handle: SandboxHandle,
@@ -4644,10 +4698,13 @@ class OpenSandboxProvider:
                     # instead of the refusal. Keep bounded polling because the
                     # terminal lifecycle status can lag the final refusal.
                     deadline = asyncio.get_running_loop().time() + self._diagnostics.timeout_s
-                    evidence = await self._sandbox_death_evidence(handle, deadline=deadline)
+                    answers = _LifecycleAnswers()
+                    evidence = await self._sandbox_death_evidence(handle, deadline=deadline, answers=answers)
                     if evidence is None:
+                        answers.add_to(e, now=asyncio.get_running_loop().time())
                         raise
                     raise opensandbox_failure(
+                        facts=answers.details(now=asyncio.get_running_loop().time()),
                         operation="pty",
                         sandbox_id=handle.sandbox_id,
                         cause=e,

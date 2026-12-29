@@ -17,7 +17,9 @@ import asyncio
 import builtins
 import functools
 import gc
+import hashlib
 import importlib.metadata
+import json
 import logging
 import shlex
 from contextlib import contextmanager, suppress
@@ -57,7 +59,7 @@ from nemo_gym.core.failure_kinds import (
     PROVIDER_UNAVAILABLE,
 )
 from nemo_gym.core.failure_transport import RequestFailureLog
-from nemo_gym.core.typed_exceptions import NgFailureEvent
+from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.sandbox.failures import sandbox_failure
 from nemo_gym.sandbox.providers.opensandbox import provider as opensandbox_provider
 from nemo_gym.utils import network_policy
@@ -3020,6 +3022,7 @@ async def test_exec_background_inspects_current_container_after_persistent_statu
             await provider.exec(handle, "agent command", timeout_s=10_800)
         assert isinstance(exc_info.value.__cause__.__cause__, TimeoutError)
         assert exc_info.value.details.sandbox_id == "sandbox-timeout"
+        assert exc_info.value.details.container_exit_code == 137
     else:
         with raises_failure(PROVIDER_STATUS_UNAVAILABLE, match="unavailable beyond"):
             await provider.exec(handle, "agent command", timeout_s=10_800)
@@ -3463,6 +3466,114 @@ async def test_exec_hard_cap_does_not_relabel_inner_timeouts(monkeypatch: pytest
     assert "hard cap" not in str(exc_info.value)
 
 
+_EXIT_REPORT = (
+    "1/1 observed pods failed; primary reason=ContainerFailed; sample pod=sb-lost-0; "
+    "sample detail=Pod sb-lost-0 container {container} exited with code {exit} ({reason})"
+)
+
+
+def _lifecycle(state: str, reason: str, message: str) -> SimpleNamespace:
+    status = SimpleNamespace(state=state, reason=reason, message=message)
+    return SimpleNamespace(id="sb-lost", status=status)
+
+
+def _lost_handle(*, get_info: Any, run: Any, status: Any = None, **raw: Any) -> Any:
+    commands = SimpleNamespace(run=run, get_command_status=status)
+    return opensandbox_provider.SandboxHandle(
+        sandbox_id="sb-lost",
+        provider_name="opensandbox",
+        raw=SimpleNamespace(commands=commands, get_info=get_info, **raw),
+    )
+
+
+@pytest.mark.parametrize(
+    ("info", "kind", "exit_code"),
+    [
+        (
+            _lifecycle("Failed", "FAILED", _EXIT_REPORT.format(container="sandbox", exit=137, reason="OOMKilled")),
+            PROVIDER_OOM_KILLED,
+            137,
+        ),
+        (
+            _lifecycle("Failed", "FAILED", _EXIT_REPORT.format(container="sandbox", exit=2, reason="Error")),
+            PROVIDER_UNAVAILABLE,
+            2,
+        ),
+        (
+            _lifecycle("Failed", "FAILED", _EXIT_REPORT.format(container="egress", exit=2, reason="Error")),
+            PROVIDER_UNAVAILABLE,
+            None,
+        ),
+        (_lifecycle("Terminated", "ttl_expiry", "Sandbox expired"), PROVIDER_UNAVAILABLE, None),
+    ],
+    ids=["oom", "container_error", "sidecar_exit", "expired"],
+)
+async def test_lost_sandbox_keeps_the_lifecycle_reason_message_and_container_exit_code(
+    info: Any, kind: str, exit_code: int | None
+) -> None:
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"background_exec": False, "retries": 0})
+    handle = _lost_handle(get_info=AsyncMock(return_value=info), run=AsyncMock(side_effect=ConnectionError("gone")))
+
+    with raises_failure(kind) as lost:
+        await provider.exec(handle, "python solve.py", timeout_s=30)
+
+    details = lost.value.details
+    assert details.provider_status_reason == info.status.reason
+    assert details.provider_status_message == info.status.message
+    assert details.provider_state == info.status.state
+    assert details.container_exit_code == exit_code
+    assert details.exit_code is None
+    assert details.command_program == "python"
+
+
+async def test_exec_failure_keeps_what_the_lifecycle_api_said_about_a_live_sandbox() -> None:
+    """The failure of the submission itself is raised unchanged, with the lifecycle answer added to its details."""
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"background_exec": False, "retries": 0})
+    info = _lifecycle("Running", "ready", "Sandbox is running")
+    handle = _lost_handle(get_info=AsyncMock(return_value=info), run=AsyncMock(side_effect=ConnectionError("gone")))
+
+    with RequestFailureLog.capture() as log, raises_failure(PROVIDER_UNAVAILABLE) as lost:
+        await provider.exec(handle, "sleep 5", timeout_s=30)
+
+    assert lost.value.operation == "command run"
+    assert (lost.value.details.provider_state, lost.value.details.provider_status_message) == (
+        "Running",
+        "Sandbox is running",
+    )
+    # The copy observed before the lifecycle API answered is replaced in the reply's report.
+    assert failure_report_for(lost.value).merged(log.report).events[lost.value.event_id] == lost.value.event
+
+
+@pytest.mark.parametrize(
+    ("command", "program"),
+    [
+        ("/usr/bin/python3 -c 'print(1)'", "python3"),
+        (["/opt/tool/bin/pytest", "-k", "private"], "pytest"),
+        ("API_TOKEN=private-value curl https://example.com", None),
+        ("'private words' | wc", None),
+        ("x" * 40, None),
+        ("", None),
+    ],
+    ids=["path", "argv", "assignment", "quoted", "long_word", "empty"],
+)
+async def test_failure_identifies_the_command_without_its_text(
+    monkeypatch: pytest.MonkeyPatch, command: str | list[str], program: str | None
+) -> None:
+    monkeypatch.setattr(opensandbox_provider, "_sdk_sends_argv", lambda: True)
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"background_exec": False, "retries": 0})
+    handle = _lost_handle(get_info=None, run=AsyncMock(side_effect=ConnectionError("gone")))
+
+    with raises_failure(PROVIDER_UNAVAILABLE) as lost:
+        await provider.exec(handle, command, timeout_s=30)
+
+    text = command if isinstance(command, str) else shlex.join(command)
+    details = lost.value.details
+    assert details.command_program == program
+    assert details.command_chars == len(text)
+    assert details.command_sha256 == hashlib.sha256(text.encode()).hexdigest()
+    assert "private" not in json.dumps(details.model_dump(mode="json"))
+
+
 _RUNNING_SANDBOX = SimpleNamespace(status=SimpleNamespace(state="Running", reason=None, message=None))
 _UNREACHABLE = ConnectionError("https://sandbox.example/v1?key=private")
 
@@ -3527,6 +3638,9 @@ async def test_lost_command_status_tells_what_the_lifecycle_api_said(
 
     details = lost.value.event.model_dump(mode="json")["details"]
     assert {key: value for key, value in details.items() if key.startswith("provider_state")} == told
+    assert (details["command_program"], details["command_chars"]) == ("long", len("long agent command"))
+    assert details["command_sha256"] == hashlib.sha256(b"long agent command").hexdigest()
+    assert details["command_elapsed_s"] == 0
     assert commands.run_calls == 1
     assert len(commands.status_calls) >= 2
     assert set(commands.status_calls) == {"one-execution"}
