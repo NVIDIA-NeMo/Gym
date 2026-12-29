@@ -802,6 +802,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         mcp_accesses: list[MCPToolAccess],
     ) -> dict[str, Any]:
         params = self._conversation_params(body)
+        agent_instance = self.session_agent_instance("hermes", agent_session_id)
         enabled_toolsets = self.config.enabled_toolsets
         if enabled_toolsets is not None:
             # A restricted tool list would otherwise hide the tools this episode was granted.
@@ -821,17 +822,12 @@ class HermesAgent(SimpleResponsesAPIAgent):
             "model": self._model_name(),
             # The sandbox reaches the Model Server directly; the rollout prefix keeps its calls correlated.
             "model_base_url": self.resolve_model_base_url(
-                self.config.model_server.name,
-                rollout_id,
-                agent_instance=self.session_agent_instance("hermes", agent_session_id),
+                self.config.model_server.name, rollout_id, agent_instance=agent_instance
             ),
             # Compression keeps its own sampling; the configured capture/selection policy determines whether its
             # generated summary is trained.
             "compression_model_base_url": self.resolve_model_base_url(
-                self.config.model_server.name,
-                rollout_id,
-                trained=False,
-                agent_instance=self.session_agent_instance("hermes", agent_session_id),
+                self.config.model_server.name, rollout_id, trained=False, agent_instance=agent_instance
             ),
             "terminal_timeout": self.config.terminal_timeout,
         }

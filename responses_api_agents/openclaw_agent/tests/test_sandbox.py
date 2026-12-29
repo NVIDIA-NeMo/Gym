@@ -714,6 +714,7 @@ def test_default_config_unseeded_responses_run_local_cli(setup, path: str) -> No
     agent, sandbox = setup
     config = OmegaConf.load(Path(__file__).parents[1] / "configs/openclaw_agent.yaml")
     config.policy_model_name = "local-model"
+    agent.server_client.global_config_dict["policy_model"] = agent.server_client.global_config_dict["policy"]
     agent.config = OpenClawAgentConfig.model_validate(
         OmegaConf.to_container(config.openclaw_agent.responses_api_agents.openclaw_agent, resolve=True)
         | {"host": "localhost", "port": 8001, "name": "openclaw"}
@@ -748,7 +749,12 @@ def test_default_config_unseeded_responses_run_local_cli(setup, path: str) -> No
     assert response.json()["usage"]["total_tokens"] == 5
     local.assert_awaited_once()
     assert local.call_args.args == ("task", "")
-    assert local.call_args.kwargs["rollout_id"] == ("local-smoke" if "ng-rollout" in path else None)
+    if "ng-rollout" in path:
+        instance = response.json()["_ng_agent_observations"]["records"][0]["agent_instance"]
+        url = local.call_args.kwargs["model_base_url"]
+        assert url.endswith(f"/ng-rollout/local-smoke/ng-agent-instance/{instance}/v1")
+    else:
+        assert "_ng_agent_observations" not in response.json()
     provider.assert_not_called()
     sandbox.launch.assert_not_awaited()
 

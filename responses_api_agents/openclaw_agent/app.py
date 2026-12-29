@@ -1304,8 +1304,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         # workspace bootstrap files and unrelated provider/channel state.
         session_config = self._build_openclaw_config(
             {},
-            state.request.episode_id.capture_key,
-            agent_instance=self.session_agent_instance("openclaw", state.request.agent_session_id),
+            model_base_url=self._resolve_model_base_url(
+                state.request.episode_id.capture_key, agent_instance=state.agent_instance
+            ),
         )
         session_id = state.session.session_dir.rsplit("/", 1)[-1]
         provider = session_config["models"]["providers"]["nemo"]
@@ -1867,7 +1868,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 prefer_openclaw_session_id=False,
                 capture_correlated=capture_correlated,
                 model_ref=self.config.model_server,
-                agent_instance=self.session_agent_instance("openclaw", state.request.agent_session_id),
+                agent_instance=state.agent_instance,
                 runtime_log=artifacts.get("stderr.log", ""),
             )
             # Sandbox sessions disable child agents, so there is exactly one invocation.
@@ -1955,9 +1956,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         merged = list(dict.fromkeys([item for item in deny if isinstance(item, str)] + list(self._HEADLESS_TOOL_DENY)))
         tools["deny"] = merged
 
-    def _build_openclaw_config(
-        self, base: dict[str, Any], rollout_id: Optional[str] = None, *, agent_instance: str | None = None
-    ) -> dict[str, Any]:
+    def _build_openclaw_config(self, base: dict[str, Any], *, model_base_url: str | None = None) -> dict[str, Any]:
         cfg = copy.deepcopy(base)
         # OpenClaw 2026.11.5 enables tool search by default: it hides MCP and other non-coding tools behind
         # tool_search/tool_describe/dispatch_action. Keep the tool list 2026.6.11 exposed; 2026.6.11 accepts the key.
@@ -1994,7 +1993,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             nemo.update(
                 {
                     "api": "openai-completions",
-                    "baseUrl": self._resolve_model_base_url(rollout_id, agent_instance=agent_instance),
+                    "baseUrl": model_base_url or self._resolve_model_base_url(),
                     "apiKey": "EMPTY",  # pragma: allowlist secret
                     "models": [model_entry],
                 }
@@ -2164,13 +2163,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         self,
         instruction: str,
         system_prompt: Optional[str],
-        rollout_id: Optional[str] = None,
         observation_collector: Optional[
             Callable[[str, list[dict[str, Any]], OpenClawSessionTree, list[ObservationGap]], None]
         ] = None,
         *,
         terminal_id_collector: Optional[Callable[[str], None]] = None,
-        agent_instance: str | None = None,
+        model_base_url: str | None = None,
         timeout: float | None = None,
     ) -> tuple[list[Any], dict[str, int], str]:
         """setup and run agent. returns (output_items, usage, model_name)."""
@@ -2232,7 +2230,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             if not config_path.is_file():
                 raise RuntimeError(f"openclaw onboard did not produce a config at {config_path}: {stderr}")
             base_cfg = json.loads(config_path.read_text())
-            config = self._build_openclaw_config(base_cfg, rollout_id, agent_instance=agent_instance)
+            config = self._build_openclaw_config(base_cfg, model_base_url=model_base_url)
             config_path.write_text(json.dumps(config, indent=2) + "\n")
 
             # A known session id lets the SQLite export find a stopped run's history without an envelope.
@@ -2366,12 +2364,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     async def _create_response(
         self,
         body: NeMoGymResponseCreateParamsNonStreaming,
-        rollout_id: Optional[str] = None,
+        *,
+        model_base_url: str | None = None,
         observation_collector: Optional[
             Callable[[str, list[dict[str, Any]], OpenClawSessionTree, list[ObservationGap]], None]
         ] = None,
         output_collector: Optional[Callable[[list[Any]], None]] = None,
-        agent_instance: str | None = None,
     ) -> NeMoGymResponse:
         body = body.model_copy(deep=True)
         if isinstance(body.input, str):
@@ -2393,10 +2391,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             output_items, usage, model_name = await self._run_openclaw(
                 user_message,
                 system_prompt,
-                rollout_id=rollout_id,
+                model_base_url=model_base_url,
                 observation_collector=observation_collector,
                 terminal_id_collector=terminal_ids.append,
-                agent_instance=agent_instance,
                 timeout=timeout,
             )
         except TimeoutError:
@@ -2519,10 +2516,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         agent_instance = f"openclaw.{uuid4().hex}"
         response = await self._create_response(
             body,
-            rollout_id=rollout_id,
+            model_base_url=self._resolve_model_base_url(rollout_id, agent_instance=agent_instance),
             observation_collector=collect,
             output_collector=collect_output,
-            agent_instance=agent_instance,
         )
         try:
             if session_tree:
