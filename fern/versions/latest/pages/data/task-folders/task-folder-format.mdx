@@ -84,7 +84,7 @@ need a named user. A `uid:gid` pair runs only on Docker.
 | `environment_mode` | `shared` | `shared` runs `test.sh` in the agent's sandbox, `separate` in a fresh one. |
 | `environment` | none | A `[verifier.environment]` table with the keys of `[environment]`. Selects separate mode. |
 | `collect` | `[]` | `[[verifier.collect]]` hooks, run before `test.sh` and any artifact collection: `command`, `service` (`main`), `timeout_sec` (`60`) and `user` (unset: the service's default, in `main` the task's agent user). A hook that fails, times out or names a missing service only logs a warning; one the sandbox cannot run masks the sample. |
-| `network_mode`, `allowed_hosts` | `public`, none | `no-network`, or `allowlist` with `allowed_hosts`. Needs OpenSandbox and separate mode, on every step of a multi-step task. An allowlist fails at seed if the deployment's `network_policy` denies by default. |
+| `network_mode`, `allowed_hosts` | `public`, none | `no-network`, or `allowlist` with `allowed_hosts`. Needs OpenSandbox and separate mode, on every step of a multi-step task. Unset, a single-step task's `[verifier.environment]` restriction applies; set next to one, it must be that same policy. An allowlist fails at seed if the deployment's `network_policy` denies by default. |
 
 ### [solution]
 
@@ -121,6 +121,7 @@ memory_mb = 4096
 | `allowed_agents` | any | Harnesses that may run the dataset, by full folder name under `responses_api_agents/`, such as `hermes_agent`. The oracle is always admitted. `--allow-unsupported-pairing` skips the check. |
 | `domain` | none | One of Gym's domain values, such as `coding`. |
 | `verified` | `false` | Whether the rewards were baselined and reviewed. |
+| `overlay_copy` | `false` | Run plain `COPY` lines in [overlay mode](#dockerfile-modes) instead of building the image. |
 | `source` | none | The hub reference a committed entry under `environments/harbor/` is pulled from. |
 
 None of these keys enters a task digest.
@@ -156,8 +157,17 @@ Prepare puts each distinct `environment/Dockerfile` in one of three modes.
 | Mode | Dockerfile | How it runs |
 | --- | --- | --- |
 | Pull | `FROM` plus `WORKDIR`, `ENV`, `USER` and `LABEL` | The base image starts, pinned to its digest at prepare, with the Dockerfile's settings applied. |
-| Overlay | The same plus `RUN` lines | The base image starts and each `RUN` line runs at seed. Nothing is built or pushed. A failing line fails the seed with its output. |
-| Build | Anything else, such as `COPY`, `ARG`, multi-stage builds, `RUN --mount`, a heredoc `RUN`, or a non-empty `ENTRYPOINT` or `CMD` | Gym builds the image once from `environment/` and runs it like a pulled image. |
+| Overlay | The same plus `RUN` lines, and `COPY` lines when `[gym] overlay_copy = true` | The base image starts and each `RUN` line runs at seed, each `COPY` line uploads its source from `environment/` at its place among them. Nothing is built or pushed. A failing line fails the seed with its output. |
+| Build | Anything else, such as a `COPY` without `overlay_copy`, `ARG`, multi-stage builds, `RUN --mount`, a heredoc `RUN`, or a non-empty `ENTRYPOINT` or `CMD` | Gym builds the image once from `environment/` and runs it like a pulled image. |
+
+With `overlay_copy`, a `COPY` takes literal sources inside `environment/` (no flag, wildcard, URL, exec form or
+heredoc) and the Dockerfile still needs a build when it has other build-only instructions. A source must exist, not
+be a link, not be a name the task digest skips and not be left out by `environment/.dockerignore`. Otherwise
+prepare plans the Dockerfile as a build, and the task runs the image it records. The seed runs under the task's network policy, as
+every overlay line does. Files arrive owned by root, as in a build, a single file keeps its mode, and what `.dockerignore` leaves out of the
+context is not uploaded. The upload
+counts against `build_timeout_sec`, and a `COPY` that fails in the sandbox fails the seed as a failing `RUN` line
+does.
 
 Pull and overlay mode read the base image's configuration from its registry at prepare. A built image is named
 `hb__<hash>` after Harbor's content hash of `environment/`, so identical folders share one image. A task whose
@@ -214,7 +224,7 @@ When no task loads at all, it prints the error instead of a table and exits 2.
 | --- | --- |
 | Missing files | No `instruction.md` (single-step), no `tests/` folder (single-step, without a dataset `verifier.py`), or a step with no `steps/<name>/` folder, `instruction.md` there, or `test.sh` in its own or the task's `tests/`. A folder without `task.toml` is never refused: Gym searches it for task folders. |
 | Missing images | A build-mode Dockerfile, base image or `tests/Dockerfile` with no record from prepare, or a separate verifier with no image. |
-| Unsupported settings | Windows, TPU, network restrictions outside separate-mode `[verifier]`, or a shared verifier with its own environment. |
+| Unsupported settings | Windows, TPU, network restrictions outside separate-mode `[verifier]` (and a single-step task's `[verifier.environment]`), a `[verifier]` policy that differs from a restricted `[verifier.environment]`, or a shared verifier with its own environment. |
 | Invalid values | A malformed `task.toml` or override, a bad `inputs` entry, an MCP server without an endpoint, or an artifact whose source is `/` or under `/tests` or `/logs/verifier`, whose path has a `..` part, or whose `destination` is absolute. |
 | Dataset settings | `type = "example"`, a harness outside `allowed_agents` (without `--allow-unsupported-pairing`), or a `[gym.tasks]` table naming no task. These stop the whole command. |
 

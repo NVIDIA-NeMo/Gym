@@ -16,6 +16,7 @@ proof_bench_judge_math_proof_judgement_simple_agent:
       datasets:
         - name: proof_bench_judge
           type: benchmark
+          taskset: proof_bench_judge
           jsonl_fpath: benchmarks/proof_bench_judge/data/proof_bench_judge_benchmark.jsonl
           prompt_config: benchmarks/prompts/judge/math-proof-judge.yaml
           prepare_script: benchmarks/proof_bench_judge/prepare.py

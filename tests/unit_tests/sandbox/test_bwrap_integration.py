@@ -118,6 +118,42 @@ async def test_real_bwrap_isolation(provider: BwrapProvider, tmp_path: Path) -> 
     assert not inst.root.exists()
 
 
+# Each signal operation gets its own target in the exec, whose exit status shows the operation reached it.
+_KILL_COMMANDS = """
+# Signal everything only from a new pid namespace (bwrap's init is pid 1, this shell pid 2), so a provider
+# regression fails the test instead of signalling the test runner's processes.
+[ "$$" = 2 ] || { echo "not in a new pid namespace: pid $$"; exit 1; }
+m="61.$((7776 + 1))"  # built here, so this shell's own argv does not match the pattern
+sleep "$m" & target=$!
+until pgrep -f "sleep $m" > /dev/null; do sleep 0.05; done
+pkill -f "sleep $m"; wait "$target"; echo "pkill $?"
+sleep "$m" & target=$!
+until pgrep -f "sleep $m" > /dev/null; do sleep 0.05; done
+kill -9 -1; wait "$target"; echo "kill -9 -1 $?"
+"""
+
+
+async def test_kill_commands_cannot_reach_processes_outside_the_exec(provider: BwrapProvider) -> None:
+    # The property the provider exists for: an agent's pkill or kill -9 -1 stays inside its exec's pid namespace.
+    sandbox = await AsyncSandbox(provider).start(SandboxSpec(workdir="/workspace"))
+    try:
+        host = subprocess.Popen(["sleep", "61.7777"])
+        try:
+            result = await sandbox.exec(_KILL_COMMANDS, timeout_s=30)
+            # A timeout means an operation left its target running, and the shell waited for it.
+            assert result.error_type is None, f"an operation did not end its target: {result.error_type}"
+            # Each operation ended its target in the exec (SIGTERM: 128 + 15, SIGKILL: 128 + 9) ...
+            assert result.stdout.splitlines() == ["pkill 143", "kill -9 -1 137"], (result.stdout, result.stderr)
+            # ... but neither reached the host's sleep with the same command line, nor this test process.
+            assert host.poll() is None
+            assert (await sandbox.exec("true")).return_code == 0
+        finally:
+            host.kill()
+            host.wait()
+    finally:
+        await sandbox.stop()
+
+
 async def _wait_for(predicate, timeout: float = 10.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
     while not predicate():

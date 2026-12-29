@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+config_paths:
+  - benchmarks/apex_agents_pro/common.yaml
+  - responses_api_agents/react_toolbelt_agent/configs/react_toolbelt_agent.yaml
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      harness_setup_allowance_s: 1800
+
+react_toolbelt_agent:
+  responses_api_agents:
+    react_toolbelt_agent:
+      model_name: ${policy_model_name}
+      concurrency: 4
+      sandbox_install_timeout_seconds: 1800
+      max_steps: 1000
+      wall_clock_timeout_sec: 21600
+      # Pin the window so ReSum does not fall back to 128k for a local model name.
+      context_window_tokens: 262144
+      orchestrator_extra_args:
+        max_tokens: 131072
+        reasoning_effort: high
+        temperature: ${policy_model.responses_api_models.vllm_model.sampling_overrides.temperature}
+        top_p: ${policy_model.responses_api_models.vllm_model.sampling_overrides.top_p}

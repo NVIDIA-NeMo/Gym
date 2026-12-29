@@ -12,6 +12,7 @@ swebench_pro_v2_opencode_sandboxed_agent:
       datasets:
         - name: swebench_pro_v2_hard
           type: benchmark
+          taskset: swebench/pro_v2_hard
           jsonl_fpath: benchmarks/swebench/data/swebench_pro_v2_hard_benchmark.jsonl
           prepare_script: benchmarks/swebench/pro_v2_hard/prepare.py
           num_repeats: 3

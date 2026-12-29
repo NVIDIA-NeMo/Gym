@@ -1,0 +1,16 @@
+# The instruction of get_aci_bench_run_spec (src/helm/benchmark/run_specs/medhelm_run_specs.py) and the input heading
+# of src/helm/benchmark/scenarios/aci_bench_scenario.py in https://github.com/stanford-crfm/helm at revision
+# 63754d05db6f874e41a395880fb573890a13e791 (Apache-2.0), laid out as HELM's generation adapter assembles them.
+user: |-
+  Summarize the conversation to generate a clinical note with four sections:
+  1. HISTORY OF PRESENT ILLNESS
+  2. PHYSICAL EXAM
+  3. RESULTS
+  4. ASSESSMENT AND PLAN
+
+  The conversation is:
+
+  Conversation: Doctor-patient dialogue:
+
+  {dialogue}
+  Clinical Note:

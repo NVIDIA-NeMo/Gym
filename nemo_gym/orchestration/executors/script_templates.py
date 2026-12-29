@@ -329,7 +329,7 @@ _UV_VERSION_CHECK = (
     '[ -n "$_gym_uv_req" ] && '
     '[ "$(printf \'%s\\n%s\\n\' "$_gym_uv_req" "$_gym_uv_have" | sort -V | head -n 1)" != "$_gym_uv_req" ]; }; '
     "if _gym_uv_old; then "
-    'curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin" sh || true; hash -r; '
+    'curl -LsSf https://astral.sh/uv/0.13.8/install.sh | env UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin" sh || true; hash -r; '
     "if _gym_uv_old; then "
     'echo "gym: uv $_gym_uv_have is older than the $_gym_uv_req this Gym checkout requires '
     "(required-version in pyproject.toml); update it with 'uv self update'\" >&2; exit 1; fi; fi"
@@ -405,7 +405,7 @@ def render_driver_entrypoint(
                 # receipt pointing at a directory this read deletes, and leaves PATH files alone.
                 'if _gym_uv="$(command -v uv)" && "$_gym_uv" --version >/dev/null 2>&1 '
                 '&& cp "$_gym_uv" "$GYM_SRC/uv-bin/uv" && "$GYM_SRC/uv-bin/uv" --version >/dev/null 2>&1; then :; '
-                "else curl -LsSf https://astral.sh/uv/install.sh | "
+                "else curl -LsSf https://astral.sh/uv/0.13.8/install.sh | "
                 'env UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin" sh; fi',
                 # The cache and managed Pythons stay on this host's local disk, reused by its later readers: a
                 # rename there leaves a running uv's open files intact, where a network home does not. A shared
@@ -424,7 +424,7 @@ def render_driver_entrypoint(
             ]
         else:
             uv_setup = [
-                "curl -LsSf https://astral.sh/uv/install.sh | sh",
+                "curl -LsSf https://astral.sh/uv/0.13.8/install.sh | sh",
                 # Not `source "$HOME/.local/bin/env"`: the installer skips writing that file when
                 # the directory is already on PATH, and the file only does this export anyway.
                 'export PATH="$HOME/.local/bin:$PATH"',

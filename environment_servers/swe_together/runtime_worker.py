@@ -30,6 +30,13 @@ def publish(target: Path, staging: Path, count: int, expected: str):
     if digest(staging) != expected:
         raise ValueError("Uploaded runtime SHA-256 mismatch")
     staging.chmod(0o755)
+    # A host-path mount of a missing file creates an empty directory at that path; replace it,
+    # but never a directory with content. Another publisher may have replaced it already.
+    if target.is_dir() and not target.is_symlink():
+        try:
+            target.rmdir()
+        except (FileNotFoundError, NotADirectoryError):
+            pass
     os.replace(staging, target)
     for part in parts:
         part.unlink()

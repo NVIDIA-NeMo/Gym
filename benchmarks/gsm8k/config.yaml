@@ -15,6 +15,7 @@ gsm8k_math_with_judge_simple_agent:
       datasets:
       - name: gsm8k
         type: benchmark
+        taskset: gsm8k
         jsonl_fpath: benchmarks/gsm8k/data/gsm8k_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/math.yaml
         prepare_script: benchmarks/gsm8k/prepare.py

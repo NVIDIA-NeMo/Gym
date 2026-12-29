@@ -80,12 +80,18 @@ Gym masks the rollout.
 
 `get_key_metrics` returns `mAM`, `mLGM`, `VQA_acc`, the four mIoU values and `parsed_rate_mean`.
 
+`answer_tag_rate_<sub_task>` and `answer_tag_rate_mean` are the fractions of replies that had an
+`<answer>...</answer>` block (`answer_tag_found` on each rollout). An answer is read from the first such block, or
+from the whole reply when there is none, so a reply without the block can earn the full reward unless
+`missing_answer_tag_penalty` is set.
+
 ## Configuration
 
 | Field | Meaning |
 | --- | --- |
 | `judge_model_server` | Model server that rates VQA answers. Without one, a VQA task with a non-empty answer fails |
 | `judge_responses_create_params` | Sampling for the judge; default temperature 0 and 512 output tokens |
+| `missing_answer_tag_penalty` | Fraction of a task's reward withheld when the reply has no `<answer>...</answer>` block; default 0 (reward as scored), 1 gives such a reply no reward. Changes only the reward: `temporal_iou`, `spatial_miou`, `vqa_score` and the benchmark metrics built from them stay as scored |
 
 ## Example data
 

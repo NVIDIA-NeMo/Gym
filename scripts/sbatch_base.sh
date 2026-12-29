@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # One log file for both stdout and stderr
 #SBATCH --output=slurm-logs/%j-%x.log
 ### Give all resources to a single Ray task, ray can manage the resources internally

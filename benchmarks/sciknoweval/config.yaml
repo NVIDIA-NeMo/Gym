@@ -19,6 +19,7 @@ sciknoweval:
       datasets:
       - name: sciknoweval
         type: benchmark
+        taskset: sciknoweval
         jsonl_fpath: benchmarks/sciknoweval/data/test.jsonl
         prepare_script: benchmarks/sciknoweval/prepare.py
         num_repeats: 1

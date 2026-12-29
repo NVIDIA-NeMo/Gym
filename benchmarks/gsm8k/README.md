@@ -17,6 +17,7 @@ gym eval prepare --benchmark gsm8k
 
 # Running servers
 gym env start \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --model-type vllm_model \
     --benchmark gsm8k
 

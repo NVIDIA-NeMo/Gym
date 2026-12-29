@@ -69,7 +69,7 @@ sandbox:
       reachable_timeout_s: null
       restore_login_env: false
       secure: true
-      allow_internet_access: true
+      allow_internet_access: null
       network: null
       custom_extension_params: null
       strict_resources: false
@@ -201,8 +201,30 @@ stream interruption. Output emitted before reconnection is not replayed. If the 
 during the gap, its result cannot be recovered. Reconnects consume the original wait budget
 rather than starting a new one.
 
-Create is not automatically retried because an ambiguous failure could allocate two billable
-sandboxes. Rate-limit responses are returned without automatic retries so callers can choose
+Ordinary template creation is not automatically retried because an ambiguous failure could
+allocate two billable sandboxes. Snapshot restoration has one narrow exception on the direct
+REST create path used by `create.custom_extension_params` or `snapshots.keep_guest_clock`:
+an HTTP 500 naming a failed sandbox in `operation WaitReady failed` and reporting
+`Connection reset by peer`. NeMo Gym attempts to delete the named failed sandbox after every
+matching failure, including the final attempt. Another create requires the failed sandbox to be
+confirmed gone: the delete returns HTTP 204, or it returns 404 and a second delete, sent at least
+`operations.new_sandbox_grace_s` after the failure, returns 204 or 404. A single 404 can come from a
+stale gateway replica, and a 202 only acknowledges acceptance. Uncertain cleanup leaves the original
+restore error with the caller and is logged with the failed sandbox ID.
+
+There are at most four restore attempts, with backoff waits of 5, 15 and 30 seconds
+(50 seconds total), plus up to four cleanups of at most 25 seconds each with the default 15-second
+grace period (two deletes of up to 10 seconds each and the wait between them). Each create has its
+own `ready_timeout_s` budget, so the complete restore can take four such budgets plus 150 seconds.
+The snapshot ID, sandbox specification and guest-clock setting are preserved. Other failures,
+missing snapshots, ambiguous create transport failures and SDK-only restores are not replayed.
+Direct cancellation of the provider call stops retries. During checkpoint restore, the sandbox
+owner shields startup so it can obtain and stop the returned sandbox: after caller cancellation,
+it waits up to `ready_timeout_s` plus 120 seconds for a handle, during which retries may continue.
+If startup still has not finished, the owner cancels it and allows up to 120 seconds to settle.
+This does not make creation generally idempotent or guarantee snapshot restoration.
+
+Rate-limit responses are returned without automatic retries so callers can choose
 their backoff window. Close retries transient kill failures, deletes paused sandboxes, treats a
 sandbox that is already gone as closed, and clears the local handle only after confirmed cleanup. Serialized handles
 carry the E2B sandbox ID for reconnection through another configured provider instance. E2B's
@@ -251,10 +273,21 @@ E2B supplies the sandbox isolation boundary; when using a compatible gateway, it
 responsible for the deployment's security posture. The shipped config uses `secure: true`, so
 the sandbox envd service requires an access token.
 
-Outbound internet access is enabled by default for workloads that install dependencies. Set
-`create.allow_internet_access: false` for offline or untrusted workloads. To allow only some
-destinations, set `create.network` with `allow_out`/`deny_out` lists of CIDRs, IPs or hostnames.
-For example, this permits only the listed package registries:
+Outbound access is denied by default. A sandbox with no `provider_options.network_policy` of its own
+gets the egress rule `create.network_rule` names, one of the typed rules a server's sandbox block also
+uses, with the same meaning as on OpenSandbox. `model_only`, the default, denies all egress but the hosts
+of the model servers in the run's config and the hosts in `create.allowed_hosts`, so a harness inside the
+sandbox reaches the model. `no_network` and `hosts_only` allow only `create.allowed_hosts`. `inherit` is
+unrestricted egress, for workloads such as installing dependencies at runtime.
+
+E2B's own `create.allow_internet_access` is unset by default. When a config sets it, it takes priority
+over the rule: `true` is unrestricted egress, and `false` denies all of it, the model servers included.
+To allow only specific destinations, list them in `create.allowed_hosts`, or pass a per-sandbox
+`provider_options.network_policy`. A `create.network` of your own, with `allow_out`/`deny_out` lists of
+CIDRs, IPs or hostnames, is used as written in place of the rule. Under the default `model_only`, a server
+gives a task that declares public internet access an allow-by-default policy, so the task keeps that
+access; a `create.network_rule` other than `model_only`, a `create.allow_internet_access` that is set, and a
+`create.network` of your own are the deployment's choice and apply to such tasks too. For example, this permits only the listed package registries:
 
 ```yaml
 create:

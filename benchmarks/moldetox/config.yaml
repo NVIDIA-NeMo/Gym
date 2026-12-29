@@ -21,6 +21,7 @@ moldetox_benchmark_simple_agent:
       datasets:
       - name: moldetox
         type: benchmark
+        taskset: moldetox
         jsonl_fpath: benchmarks/moldetox/data/moldetox_benchmark.jsonl
         prepare_script: benchmarks/moldetox/prepare.py
         prompt_config: null

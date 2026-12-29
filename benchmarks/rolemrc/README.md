@@ -11,7 +11,7 @@ resources server's two scoring modes — one config each:
 | Config | Benchmark name | Mode | Reward | Needs a judge? |
 |--------|----------------|------|--------|----------------|
 | `config.yaml` | `rolemrc` | `reference` | ROUGE-L vs the gold reply | no |
-| `config_judge.yaml` | `rolemrc/config_judge` | `judge` | mean 0/1 over the relevant aspects | **yes** |
+| `config_judge.yaml` | `rolemrc/judge` | `judge` | mean 0/1 over the relevant aspects | **yes** |
 
 Reference mode also reports BLEU / METEOR / BERTScore alongside the reward.
 Judge mode scores five aspects — `knowledge_range`, `style_compliance`,
@@ -46,7 +46,7 @@ along — so `prompt_config` is `null` and the pre-built input is used untouched
 
 ```bash
 gym eval prepare --benchmark rolemrc                 # reference
-gym eval prepare --benchmark rolemrc/config_judge    # judge
+gym eval prepare --benchmark rolemrc/judge    # judge
 ```
 
 Either command builds `resources_servers/rolemrc/data/test.jsonl` **and**
@@ -67,7 +67,7 @@ gym env start --benchmark rolemrc --model-type vllm_model \
     --model-api-key dummy
 
 # LLM-as-judge — a judge endpoint is REQUIRED on top of the policy one
-gym env start --benchmark rolemrc/config_judge --model-type vllm_model \
+gym env start --benchmark rolemrc/judge --model-type vllm_model \
     --model <served-model-name> \
     --model-url http://<vllm-host>:8000/v1 \
     --model-api-key dummy \

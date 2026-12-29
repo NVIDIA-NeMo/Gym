@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 # See https://huggingface.co/zai-org/GLM-5.3-Flash#footnotes
 GYM_MODEL_PARAMS=(

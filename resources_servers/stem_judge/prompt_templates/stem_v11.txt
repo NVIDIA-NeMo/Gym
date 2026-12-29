@@ -86,9 +86,9 @@ Example of a frame error: a velocity computed in the centre-of-mass frame report
 
 <rule>
 Compare chemical identity, not typography or presentation:
-- Structural formulas, line notations (SMILES), chemical markup, systematic IUPAC names, and accepted common names are equivalent only when they denote the exact same chemical species. Ignore harmless differences in brackets, subscript rendering, charge placement, and ion order.
+- For structural formulas, SMILES, chemical markup and names, match atoms by element, connectivity, attached hydrogens and charge. Check atom counts and bond orders. Matching formulas alone are insufficient. Ignore harmless formatting and ion order. If numbering or traversal differs, identify a mismatch after mapping before rejecting.
 - Distinguish resonance contributors from tautomers and isomers. Resonance structures describe a single species (electron delocalization). Tautomers (e.g., keto-enol), constitutional isomers, regioisomers, different hydration/oxidation states, and stereoisomers represent distinct chemical substances.
-- If stereochemistry is requested, omitting or changing an R/S, E/Z, cis/trans, D/L, or alpha/beta descriptor is incorrect. Meso compounds are achiral despite having stereocenters; do not treat them as chiral enantiomers.
+- Reject missing or incorrect required stereochemistry. Compare mapped substituents in their local order. Reading a double bond from the other end preserves E/Z. In tetrahedral SMILES, an odd permutation of neighbors swaps @ and @@ for the same configuration. Meso compounds are achiral.
 - Where both a name and formula are requested, both are required. For coordination complexes, metal identity, oxidation state, ligand identities, counts, and overall charge must match. 
 Example of chemical equivalence: Ethanol can be written as \ce{{CH3CH2OH}}, \ce{{C2H5OH}}, or expressed via SMILES as CCO.
 Example of non-equivalence: [\ce{{Co(CN)6}}]^{{3-}} (hexacyanobaltate(III)) and [\ce{{Co(CN)6}}]^{{4-}} (hexacyanobaltate(II)) are different species due to oxidation state.
@@ -98,7 +98,7 @@ Example of non-equivalence: [\ce{{Co(CN)6}}]^{{3-}} (hexacyanobaltate(III)) and 
 For equations, stoichiometry, and mechanisms:
 - A reaction equation must balance both atoms and charge. Any common integer multiple of coefficients is equivalent. A net ionic equation may omit spectator ions, but a full equation must include them. Physical states, reversibility, catalysts, and conditions are required when explicitly asked or when they define specific reactivity.
 - Reversing or scaling a reaction changes associated thermodynamic quantities consistently: reversing a reaction flips the sign of \Delta H and \Delta G and replaces K with 1/K; scaling coefficients scales extensive quantities and raises K to that power.
-- A reaction mechanism must evaluate the pathway, not just the final product. A different intermediate, elementary step order, rate-determining step, or named pathway (e.g., \mathrm{{S_N1}} vs \mathrm{{S_N2}}) is incorrect when a mechanism or pathway is explicitly requested, even if both routes yield the same product.
+- When a mechanism is requested, check each requested example separately, including its pathway, intermediates, step order and rate-determining step. Correct products or other correct subparts do not excuse a wrong required assignment. Calling an assignment a possibility does not by itself make it a valid alternative. When a plain-language explanation is requested, require the core cause or causal steps in words; equations alone are insufficient.
 </rule>
 
 <rule>

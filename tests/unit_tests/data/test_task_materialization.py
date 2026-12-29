@@ -8,11 +8,11 @@ import pytest
 from omegaconf import OmegaConf
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
-from nemo_gym.config.global_config import GlobalConfigDictParser
+from nemo_gym.config.global_config import TASKSET_STAMP_KEY_NAME, GlobalConfigDictParser
 from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.data.dataset_preparation import TrainDataProcessor
 from nemo_gym.data.task_data import TaskDataValidator
-from nemo_gym.data.task_materialization import materialize_task
+from nemo_gym.data.task_materialization import materialize_task, require_row_in_taskset
 from nemo_gym.rollouts.rollout_collection import (
     RolloutCollectionConfig,
     RolloutCollectionHelper,
@@ -84,6 +84,59 @@ def test_already_materialized_task_is_not_converted_twice() -> None:
         materialize_task(task, taskset="test")
 
 
+def _prepared(taskset: str) -> dict[str, JsonValue]:
+    return {"task_id": {"taskset": taskset, "task_id": "7"}, "task_input": {"q": 1}}
+
+
+def test_a_row_of_the_datasets_taskset_keeps_its_task_id(caplog) -> None:
+    assert require_row_in_taskset(_prepared("aime24"), "aime24", source="a.jsonl") == {
+        "taskset": "aime24",
+        "task_id": "7",
+    }
+    assert not caplog.records
+
+
+def test_a_row_under_an_old_name_with_one_new_name_runs_as_the_new_name(caplog) -> None:
+    # `terminal-bench-2.1` was renamed to `terminal_bench_2_1` alone.
+    row = _prepared("terminal-bench-2.1")
+    task_id = require_row_in_taskset(row, "terminal_bench_2_1", source="tb21_one.jsonl")
+
+    assert task_id == {"taskset": "terminal_bench_2_1", "task_id": "7"}
+    assert row["task_id"]["taskset"] == "terminal-bench-2.1"  # the prepared row is not rewritten
+    (record,) = caplog.records
+    assert record.levelname == "WARNING"
+    assert all(
+        part in record.getMessage() for part in ("tb21_one.jsonl", "'terminal-bench-2.1'", "'terminal_bench_2_1'")
+    )
+
+
+def test_a_row_under_an_old_name_with_several_new_names_runs_as_its_datasets_one(caplog) -> None:
+    # `bird_interact:a_interact` became the Lite and the Full a-Interact tasksets; the dataset says which applies.
+    for taskset in ("bird_interact/lite/a_interact", "bird_interact/full/a_interact"):
+        task_id = require_row_in_taskset(_prepared("bird_interact:a_interact"), taskset, source=f"{taskset}.jsonl")
+        assert task_id["taskset"] == taskset
+    assert len(caplog.records) == 2
+
+
+def test_the_warning_is_given_once_per_file_and_name(caplog) -> None:
+    for _ in range(3):
+        require_row_in_taskset(_prepared("swebench:verified"), "swebench/verified", source="verified_once.jsonl")
+    assert len(caplog.records) == 1
+
+
+@pytest.mark.parametrize(
+    "named, taskset",
+    [
+        ("other", "aime24"),  # an unrelated name
+        ("bird_interact:a_interact", "swebench/verified"),  # an old name, but not one this dataset's taskset replaced
+        (None, "aime24"),  # no taskset at all
+    ],
+)
+def test_a_row_of_any_other_taskset_is_refused(named: str | None, taskset: str) -> None:
+    with pytest.raises(ValueError, match="differs from the dataset taskset"):
+        require_row_in_taskset(_prepared(named), taskset, source="other.jsonl")
+
+
 def test_response_parameters_are_validated_by_the_environment_request() -> None:
     task = materialize_task({"task_id": "task", "responses_create_params": {"input": 123}}, taskset="test")
     with pytest.raises(ValidationError):
@@ -140,7 +193,11 @@ def test_collation_routes_declared_taskset_without_rewriting_shared_source(tmp_p
     assert len(configs) == 2
     with pytest.warns(DeprecationWarning, match="stripped legacy agent_ref"):
         paths = TrainDataProcessor()._collate_samples_single_type(
-            dataset["type"], configs, task_data_validation="off", output_dir=tmp_path / "prepared"
+            dataset["type"],
+            configs,
+            task_data_validation="off",
+            output_dir=tmp_path / "prepared",
+            routed_tasksets={"swe:test"},
         )
     materialized, flat = ([json.loads(line) for line in path.read_text().splitlines()] for path in paths)
     assert len(materialized) == len(flat) == 4
@@ -306,7 +363,7 @@ def test_prompt_config_is_applied_before_materialization(tmp_path):
         OmegaConf.create(_resources_server("rs", [dataset]))
     )
     (path,) = TrainDataProcessor()._collate_samples_single_type(
-        "benchmark", configs, task_data_validation="off", output_dir=tmp_path / "prepared"
+        "benchmark", configs, task_data_validation="off", output_dir=tmp_path / "prepared", routed_tasksets={"bench"}
     )
     row = json.loads(path.read_text())
     assert row["task_id"] == {"taskset": "bench", "task_id": "i1"}
@@ -341,10 +398,107 @@ def test_collation_rejects_misplaced_fields_before_materialization(tmp_path, tas
     configs = GlobalConfigDictParser().filter_for_server_instance_configs(
         OmegaConf.create(_resources_server("resources", [dataset], implementation="code_gen"))
     )
+    # The named case routes its taskset, so the row is bound for materialization and must fail before conversion.
     with pytest.raises(ValueError, match=r"wire reads from verifier_metadata.*unit_tests \(1 rows\)"):
         TrainDataProcessor()._collate_samples_single_type(
-            "example", configs, task_data_validation="error", output_dir=tmp_path / "prepared"
+            "example",
+            configs,
+            task_data_validation="error",
+            output_dir=tmp_path / "prepared",
+            routed_tasksets={"code"},
         )
+
+
+@pytest.mark.parametrize("dataset_type", ["example", "benchmark"])
+def test_a_taskset_without_a_route_only_names_the_tasks(tmp_path, dataset_type):
+    # Without an environment_server_routes entry, declaring a taskset changes no row's shape or route: the rows stay
+    # flat, as if no taskset were declared, and each carries the taskset name for its result.
+    rows = [
+        {"instance_id": "a", "responses_create_params": {"input": "first"}},
+        {"responses_create_params": {"input": "2"}},
+    ]
+    source = tmp_path / "source.jsonl"
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    dataset = {"name": "tasks", "type": dataset_type, "jsonl_fpath": str(source), "taskset": "aime24"}
+    if dataset_type == "benchmark":
+        dataset["prepare_script"] = "prepare.py"
+    configs = GlobalConfigDictParser().filter_for_server_instance_configs(
+        OmegaConf.create(_resources_server("resources", [dataset]))
+    )
+
+    (path,) = TrainDataProcessor()._collate_samples_single_type(
+        dataset_type, configs, task_data_validation="off", output_dir=tmp_path / "prepared", routed_tasksets={"other"}
+    )
+
+    collated = [json.loads(line) for line in path.read_text().splitlines()]
+    assert collated == [row | {"task_source": "resources", TASKSET_STAMP_KEY_NAME: "aime24"} for row in rows]
+    routing = RolloutCollectionConfig(input_jsonl_fpath=str(path), output_jsonl_fpath="unused")
+    assert [_environment_server_for_config_row(row, routing) for row in collated] == [None, None]
+
+
+class StrictAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    answer: str
+
+
+@pytest.mark.parametrize("routed_on_second_pass", [False, True])
+def test_named_flat_output_collates_again_under_a_strict_schema(tmp_path, monkeypatch, routed_on_second_pass):
+    # The taskset stamp is collation's own metadata, not a task field. A strict schema accepts collated output as a
+    # new source, and a route added on the second pass keeps the stamp out of the episode's task_input.
+    monkeypatch.setattr(
+        TrainDataProcessor,
+        "_task_data_validator_for",
+        classmethod(
+            lambda cls, c, d, configs, task_data_validation="warn": TaskDataValidator(
+                "strict", TypeAdapter(StrictAnswer), str(d.jsonl_fpath)
+            )
+        ),
+    )
+    source = tmp_path / "source.jsonl"
+    source.write_text(json.dumps({"responses_create_params": {"input": "2+2?"}, "answer": "4"}) + "\n")
+
+    def collate(path, routed_tasksets):
+        dataset = {"name": "tasks", "type": "example", "jsonl_fpath": str(path), "taskset": "aime24"}
+        configs = GlobalConfigDictParser().filter_for_server_instance_configs(
+            OmegaConf.create(_resources_server("resources", [dataset]))
+        )
+        (collated,) = TrainDataProcessor()._collate_samples_single_type(
+            "example",
+            configs,
+            task_data_validation="error",
+            output_dir=tmp_path / f"{path.stem}_collated",
+            routed_tasksets=routed_tasksets,
+        )
+        return collated
+
+    first = collate(source, set())
+    assert json.loads(first.read_text())[TASKSET_STAMP_KEY_NAME] == "aime24"
+
+    second = json.loads(collate(first, {"aime24"} if routed_on_second_pass else set()).read_text())
+
+    if routed_on_second_pass:
+        assert second["task_id"]["taskset"] == "aime24"
+        assert second["task_input"]["answer"] == "4"
+        assert TASKSET_STAMP_KEY_NAME not in second["task_input"]
+    else:
+        assert second[TASKSET_STAMP_KEY_NAME] == "aime24"
+
+
+@pytest.mark.parametrize("routed, offending", [(set(), [0]), ({"custom"}, [])])
+def test_validation_requires_responses_only_when_the_taskset_has_no_route(tmp_path, routed, offending):
+    # A flat row needs `responses_create_params`; an episode request's input belongs to its Environment Server.
+    source = tmp_path / "custom.jsonl"
+    source.write_text(json.dumps({"scenario": "order"}) + "\n")
+    dataset = {"name": "custom", "type": "example", "jsonl_fpath": str(source), "taskset": "custom"}
+    (config,) = GlobalConfigDictParser().filter_for_server_instance_configs(
+        OmegaConf.create(_resources_server("resources", [dataset]))
+    )
+
+    state = TrainDataProcessor()._validate_samples_and_aggregate_metrics_single_dataset(
+        config.datasets[0], routed_tasksets=routed
+    )
+
+    assert state.offending_example_idxs == offending
 
 
 class CustomTaskInput(BaseModel):
@@ -365,11 +519,13 @@ def test_custom_task_collation_metrics_validation_and_dispatch(tmp_path):
         OmegaConf.create(_resources_server("resources", [dataset], implementation="external_custom"))
     )
     processor = TrainDataProcessor()
-    metrics = processor._validate_samples_and_aggregate_metrics_single_dataset(configs[0].datasets[0])
+    metrics = processor._validate_samples_and_aggregate_metrics_single_dataset(
+        configs[0].datasets[0], routed_tasksets={"custom"}
+    )
     assert metrics.offending_example_idxs == []
     assert metrics.metrics.number_of_examples == 2
     (path,) = processor._collate_samples_single_type(
-        "example", configs, task_data_validation="error", output_dir=tmp_path / "prepared"
+        "example", configs, task_data_validation="error", output_dir=tmp_path / "prepared", routed_tasksets={"custom"}
     )
     prepared = [json.loads(line) for line in path.read_text().splitlines()]
     assert prepared == [{"task_id": {"taskset": "custom", "task_id": "0"}, "task_input": row}] * 2

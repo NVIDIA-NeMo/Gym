@@ -7,7 +7,7 @@ import json
 import logging
 import shlex
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from time import monotonic
 from uuid import uuid4
@@ -29,6 +29,9 @@ from nemo_gym.trajectory import AgentObservationBundle
 
 LOG = logging.getLogger(__name__)
 
+# What provider_plugin/index.mjs writes in the session when OpenClaw resolves the nemo provider's replay policy.
+PROVIDER_REPLAY_RECEIPT = "provider_plugin/policy.ready"
+PROVIDER_REPLAY_READY = "nemo-gym-replay-v1\n"
 # Exports a session's SQLite history through the runtime's OpenClaw SDK (see export_sessions.mjs).
 _EXPORT_SCRIPT = Path(__file__).with_name("export_sessions.mjs")
 
@@ -82,6 +85,10 @@ class OpenClawSandboxSession(AgentSessionState):
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
     # An MCP probe whose termination is not yet confirmed; close stops it before releasing the sandbox.
     probe: SandboxSession[dict[str, str]] | None = None
+    # The task's own MCP servers and skills directory, as the borrowed sandbox's task context file declares them,
+    # and the names of the skills in that directory.
+    task_context: dict[str, JsonValue] = field(default_factory=dict)
+    task_skills: list[str] = field(default_factory=list)
 
     async def upload_json(self, name: str, payload: JsonValue) -> None:
         """Stage adapter input using the shared text-transfer utility."""
@@ -246,7 +253,7 @@ class OpenClawSandboxSession(AgentSessionState):
         """Retain transcript and diagnostics before releasing the task sandbox."""
         artifacts = {}
         session_id = self.session.session_dir.rsplit("/", 1)[-1]
-        for name in ("stdout.log", "stderr.log"):
+        for name in ("stdout.log", "stderr.log", PROVIDER_REPLAY_RECEIPT):
             try:
                 artifacts[name] = await self.read_text(name)
             except Exception:

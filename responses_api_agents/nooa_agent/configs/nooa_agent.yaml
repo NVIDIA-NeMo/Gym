@@ -5,21 +5,48 @@ nooa_agent:
     nooa_agent:
       entrypoint: app.py
       num_workers: 1
+      # The agent runs in agent sessions only: an environment server supplies the task and its sandbox.
+      resources_server: null
       model_server:
         type: responses_api_models
         name: policy_model
-      nooa:
-        agent_class: nooa_bench.bench_agent:BenchAgent
-        invocation_adapter: responses_api_agents.nooa_agent.bench_agent_adapter:invoke_bench_agent
-        init_kwargs: {}
-        execution_mode: embedded
-        # execution_mode: sandboxed  # Requires Resources-provided sandbox_access.
+      # NOOA agent to run, as module:Class. A harness class (BenchAgentHarness, AtomHarness) is built as
+      # Harness(llm, setup, **agent_kwargs), where setup holds what the task brings. Any other class is a
+      # plain agent, built as Agent(llm=..., **agent_kwargs). No shell is handed in: the agent opens its own
+      # in the task's workspace.
+      agent: nooa_bench.gym:BenchAgentHarness
+      # The run's settings for the agent class, as keyword arguments. nooa_atom.gym:AtomHarness needs its
+      # three benchmark policy settings; nooa_atom_agent.yaml sets them. What the task brings (its workspace,
+      # tools, MCP servers, skills folder, session folder) is not a setting and is refused here.
+      agent_kwargs: {}
+      # The policy model, required for every run: set them in the run's config or as
+      # ++<instance>.responses_api_agents.nooa_agent.<key>=<value> overrides.
+      context_window: ???         # served context window in tokens; NOOA's context planner budget
+      max_output_tokens: ???      # reply cap, sent on every model call
+      temperature: ???            # sent on every model call
+      top_p: ???                  # sent on every model call
+      reasoning_effort: ???       # none, minimal, low, medium, high or max; none sends no reasoning setting
+      media_inputs: ???           # what the policy accepts: image, pdf; [] is text only
+      # NOOA runs inside the task sandbox as `python -m nooa_bench.gym_worker`. `sandboxed` is the only value.
+      execution_mode: sandboxed
+      # NOOA's trace of each rollout is copied to <artifacts_dir>/<rollout_id>/. Set it to null to
+      # keep nothing: then none of NOOA's own records leave the sandbox.
+      artifacts_dir: nooa-artifacts
+      # Also keep the agent's session records, as <artifacts_dir>/<rollout_id>/sessions/ (BenchAgent: one
+      # database file per agent). It needs artifacts_dir: set it to false where artifacts_dir is null.
+      artifact_sessions: true
+      runtime_python: null
+      # Another NOOA commit, and other repositories that hold the agent (see the README).
+      nooa_source: null           # {commit: <40 hex>} or {repository: <url>, commit: <40 hex>}
+      agent_sources: []           # [{repository: <url>, commit: <40 hex>, packages: {<name>: <folder>}, import_paths: [...]}]
+      runtime_constraints: null   # requirement lines that pin the sandbox environment of such a run
+      timeout: 21420              # the agent's time for one task, in seconds
+      close_timeout: 30
       max_policy_calls: null
-      # Worker ceiling is below the episode timeout; setup can still make the episode deadline fire first.
-      sandbox_runner_timeout_seconds: 21420
-      session_close_timeout_seconds: 30
+      shell_timeout_seconds: 180
 
-# Recipes bind Resources and rename this instance through _inherit_from.
+# The environment server that drives a task through this agent: it seeds the task, opens the agent session,
+# asks for the response, verifies and closes. A benchmark sets the resources server's name.
 nooa_environment_server:
   environment_servers:
     single_agent_turn:

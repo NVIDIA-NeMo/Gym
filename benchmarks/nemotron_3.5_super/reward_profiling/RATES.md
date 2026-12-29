@@ -4,6 +4,11 @@ Per-environment throughput, measured lane by lane against `manifests/nemotron_3_
 (now archived; `nemotron_3_5_super.yaml` has the identical entry list, so the rates carry) on
 1 prefill + 2 decode = **12 GPUs**, `num_repeats: 8`.
 
+The four `sandbox` lane entries below (`math_tir`, `stem_mcqa_tools_ultra_0`,
+`stem_openqa_tools_ultra_0`, `lean`) have since been removed from both manifests, with the
+`ns_tools` and `math_formal_lean` servers. Their rows and the totals that include them are kept as
+the record of what was measured.
+
 **These are shares of one fleet, not independent capacities.** Every environment in a lane shared
 one endpoint, so a fast environment's rate reflects queueing behind slow ones. Use them to rank
 which environments dominate; do not sum them for GPU-hours — that overcounts by roughly the number

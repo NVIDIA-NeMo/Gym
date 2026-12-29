@@ -263,6 +263,7 @@ def test_configured_component_collates_generic_rows_with_strict_validation(tmp_p
         server_instance_configs=[instance],
         task_data_validation="error",
         output_dir=tmp_path / "collated",
+        routed_tasksets=["judge"],  # a routed taskset collates into episode requests
     )
     materialized = json.loads(output.read_text())
     assert materialized["task_id"] == {"taskset": "judge", "task_id": "capital"}

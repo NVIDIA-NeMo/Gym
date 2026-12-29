@@ -5,7 +5,9 @@
     "prepare_script": "benchmarks/flores200/prepare.py",
     "prompt_config": "benchmarks/flores200/prompts/default.yaml",
     "num_repeats": 1,
-    "Number of examples": 0,
+    "prepare_project": null,
+    "prepare_dependencies": [],
+    "Number of examples": 221628,
     "Number of tools": {
         "Total # non-null values": 0,
         "Average": 0.0,
@@ -33,5 +35,29 @@
         "Min": 0.0,
         "Max": 0.0,
         "Standard deviation": 0.0
+    },
+    "text": {
+        "unique_count": 1012,
+        "total_count": 221628
+    },
+    "translation": {
+        "unique_count": 219713,
+        "total_count": 221628
+    },
+    "source_language": {
+        "unique_count": 1,
+        "total_count": 221628
+    },
+    "target_language": {
+        "unique_count": 219,
+        "total_count": 221628
+    },
+    "source_lang_name": {
+        "unique_count": 1,
+        "total_count": 221628
+    },
+    "target_lang_name": {
+        "unique_count": 219,
+        "total_count": 221628
     }
 }

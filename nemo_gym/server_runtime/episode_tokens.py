@@ -12,14 +12,13 @@ from itsdangerous import BadData, URLSafeSerializer
 from pydantic import ValidationError
 
 from nemo_gym.core.episode_types import EpisodeId
+from nemo_gym.core.run_session_secrets import EPISODE_TOKEN_SECRET_ENV
 
 
 # The header that carries an episode token on a direct HTTP tool call.
 EPISODE_TOKEN_HEADER = "X-NeMo-Gym-Episode-Token"
 # Namespaces the signature, so an episode token cannot pass for another token signed with the same key.
 _EPISODE_TOKEN_SALT = "nemo-gym-episode-token"
-# The signing secret of this server run. Workers inherit it from the main process.
-EPISODE_TOKEN_SECRET_ENV = "NEMO_GYM_EPISODE_TOKEN_SECRET"
 
 
 def episode_token_secret() -> str:
@@ -27,7 +26,9 @@ def episode_token_secret() -> str:
 
     The first call in a process without the secret makes one and sets it in ``EPISODE_TOKEN_SECRET_ENV``. A
     multi-worker server builds its server object in the main process before uvicorn starts the workers, so every
-    worker inherits the same secret and reads tokens that another worker minted.
+    worker inherits the same secret and reads tokens that another worker minted. The variable is named with the run's
+    other secrets (``nemo_gym.core.run_session_secrets``), which sandbox providers leave out of the environment they
+    pass.
     """
     secret = os.environ.get(EPISODE_TOKEN_SECRET_ENV)
     if not secret:

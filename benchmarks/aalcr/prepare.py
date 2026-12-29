@@ -136,6 +136,7 @@ END QUESTION
             "responses_create_params": {"input": [{"role": "user", "content": prompt}]},
             "document_category": row["document_category"],
             "document_set_id": row["document_set_id"],
+            "task_id": str(row["question_id"]),
             "question_id": row["question_id"],
             "question": row["question"],
             "answer": row["answer"],
