@@ -133,9 +133,9 @@ task at seed with a terminal failure. A task whose MCP servers are all granted a
 any harness that takes the grants.
 
 The server also writes the list to `/tmp/.nemo-gym/task.json` in the agent's sandbox. A `stdio` or `sse` server, a
-`streamable-http` entry that is not granted, and `skills_dir` reach the agent only there. Both
-`miniswe_sandboxed_agent` and `hermes_agent` read these settings from the file. A harness that cannot read them
-receives a terminal failure that names the missing capability. The oracle of
+`streamable-http` entry that is not granted, and `skills_dir` reach the agent only there. An agent server that
+reads these declarations from the file reports `supports_task_tool_context` when it seeds the session. If a task
+needs that capability and the agent server lacks it, Harbor returns a terminal failure that names the reason. The oracle of
 `gym dataset validate` always takes the task.
 
 To grade that the agent used the tool, not only what it saved, the example's server appends each `get_greeting` call
