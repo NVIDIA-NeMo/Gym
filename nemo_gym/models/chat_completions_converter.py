@@ -118,6 +118,36 @@ def leading_message_text(content: Any) -> str:
     )
 
 
+def _keep_prompt_cache_breakpoint(part: dict[str, Any], converted: dict[str, Any]) -> dict[str, Any]:
+    """The converted Chat Completions part, carrying the Responses part's prompt-cache breakpoint if it has one.
+
+    ``prompt_cache_options`` is forwarded as is, so a request in explicit mode keeps the breakpoints it names.
+    """
+    if part.get("prompt_cache_breakpoint") is not None:
+        converted["prompt_cache_breakpoint"] = part["prompt_cache_breakpoint"]
+    return converted
+
+
+def _chat_text_part(part: dict[str, Any]) -> dict[str, Any]:
+    """A Chat Completions text part for a Responses ``input_text`` part, keeping its prompt-cache breakpoint."""
+    return _keep_prompt_cache_breakpoint(part, {"type": "text", "text": part["text"]})
+
+
+def _image_placeholder_part(part: dict[str, Any]) -> dict[str, Any]:
+    """The text part that stands in for an image a chat tool message cannot carry, keeping its breakpoint."""
+    return _keep_prompt_cache_breakpoint(part, {"type": "text", "text": _IMAGE_OUTPUT_PLACEHOLDER})
+
+
+def _last_prompt_cache_breakpoint(content: Any) -> dict[str, Any] | None:
+    """The prompt-cache breakpoint of the last marked text part of a converted message content, if any."""
+    marks = [
+        part["prompt_cache_breakpoint"]
+        for part in (content if isinstance(content, list) else [])
+        if isinstance(part, dict) and part.get("prompt_cache_breakpoint") is not None
+    ]
+    return marks[-1] if marks else None
+
+
 def _optional_token_count(value: Any) -> Optional[int]:
     """Return a provider-reported token count without coercing missing/invalid values to zero."""
     return value if type(value) is int and value >= 0 else None
@@ -185,6 +215,8 @@ class ChatCompletionsConverterState:
     messages: List[NeMoGymChatCompletionMessageParam] = field(default_factory=list)
 
     content_buffer: str = ""
+    # The latest prompt-cache breakpoint on the buffered assistant text; the flushed message carries it.
+    content_cache_breakpoint: Optional[Dict[str, Any]] = None
     refusal_buffer: str = ""
     tool_calls_buffer: List[NeMoGymChatCompletionMessageToolCallParam] = field(default_factory=list)
     # Provider-signed thinking blocks replayed onto the next assistant message (preserve_thinking_blocks).
@@ -198,8 +230,12 @@ class ChatCompletionsConverterState:
             self.token_information = None
             return
 
+        content: Any = self.content_buffer or None
+        if content is not None and self.content_cache_breakpoint is not None:
+            # One text part renders as the string does and keeps the breakpoint at the end of the message.
+            content = [{"type": "text", "text": content, "prompt_cache_breakpoint": self.content_cache_breakpoint}]
         shared_params = dict(
-            content=self.content_buffer or None,
+            content=content,
             role="assistant",
         )
         # Omit rather than send `tool_calls: []` — OpenAI rejects empty arrays.
@@ -221,6 +257,7 @@ class ChatCompletionsConverterState:
         self.messages.append(message)
 
         self.content_buffer = ""
+        self.content_cache_breakpoint = None
         self.refusal_buffer = ""
         self.tool_calls_buffer = []
         self.thinking_blocks_buffer = []
@@ -610,11 +647,22 @@ class ChatCompletionsConverter(BaseModel):
         instructions = responses_create_params.pop("instructions", None)
         if instructions:
             leading_parts = [instructions]
+            breakpoint_mark = None
             while state.messages and state.messages[0]["role"] in ("system", "developer"):
-                leading_parts.append(leading_message_text(state.messages.pop(0)["content"]))
+                content = state.messages.pop(0)["content"]
+                leading_parts.append(leading_message_text(content))
+                breakpoint_mark = _last_prompt_cache_breakpoint(content) or breakpoint_mark
+            folded = "\n\n".join(leading_parts)
             state.messages.insert(
                 0,
-                NeMoGymChatCompletionSystemMessageParam(content="\n\n".join(leading_parts), role="system"),
+                NeMoGymChatCompletionSystemMessageParam(
+                    # One text part renders as the joined string does; it carries the folded run's latest
+                    # breakpoint, which then marks the end of the system message.
+                    content=[{"type": "text", "text": folded, "prompt_cache_breakpoint": breakpoint_mark}]
+                    if breakpoint_mark is not None
+                    else folded,
+                    role="system",
+                ),
             )
 
         model = responses_create_params.pop("model", None)
@@ -788,7 +836,7 @@ class ChatCompletionsConverter(BaseModel):
             for part in output:
                 match part["type"]:
                     case "input_text":
-                        content.append({"type": "text", "text": part["text"]})
+                        content.append(_chat_text_part(part))
                     case "input_video":
                         content.append(self._input_video_to_chat(part))
                     case "input_image":
@@ -799,7 +847,7 @@ class ChatCompletionsConverter(BaseModel):
                                 )
                             )
                         else:
-                            content.append({"type": "text", "text": _IMAGE_OUTPUT_PLACEHOLDER})
+                            content.append(_image_placeholder_part(part))
         else:  # pragma: no cover - guarded by NeMoGymFunctionCallOutput validation
             raise TypeError(
                 "Responses function_call_output must be a string or a list of structured content parts, "
@@ -821,7 +869,7 @@ class ChatCompletionsConverter(BaseModel):
         if not image_url and drop_unrepresentable_request_fields:
             # A file_id or an empty URL has nothing to inline. Dropping keeps its place as the placeholder;
             # raising would fail every later turn too, since the whole transcript is converted each turn.
-            return {"type": "text", "text": _IMAGE_OUTPUT_PLACEHOLDER}
+            return _image_placeholder_part(part)
         if part.get("detail") == "original":
             # Chat has no "original" detail (full resolution). The Codex CLI sends it when the model
             # asks view_image for it; "high" is the closest chat level.
@@ -853,7 +901,9 @@ class ChatCompletionsConverter(BaseModel):
             raise NotImplementedError(
                 "Responses input image detail 'original' has no Chat Completions representation."
             )
-        return {"type": "image_url", "image_url": {"url": image_url, "detail": detail}}
+        return _keep_prompt_cache_breakpoint(
+            part_param, {"type": "image_url", "image_url": {"url": image_url, "detail": detail}}
+        )
 
     def _format_message(
         self,
@@ -876,7 +926,7 @@ class ChatCompletionsConverter(BaseModel):
             for part_param in content:
                 match part_param["type"]:
                     case "input_text":
-                        converted_parts.append({"type": "text", "text": part_param["text"]})
+                        converted_parts.append(_chat_text_part(part_param))
                     case "input_image":
                         converted_parts.append(self._input_image_to_chat(part_param))
                     case "input_video":
@@ -903,6 +953,8 @@ class ChatCompletionsConverter(BaseModel):
                         refusal = part.get("refusal")
                         if isinstance(text, str):
                             text_parts.append(text)
+                            if part.get("prompt_cache_breakpoint") is not None:
+                                state.content_cache_breakpoint = part["prompt_cache_breakpoint"]
                         if isinstance(refusal, str):
                             refusal_parts.append(refusal)
                         if not isinstance(text, str) and not isinstance(refusal, str):
