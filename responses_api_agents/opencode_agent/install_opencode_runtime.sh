@@ -117,9 +117,34 @@ if [ "$cached" = false ] && [ -n "$release_digests" ]; then
   # EX_CONFIG lets the session refuse an unsupported release/platform pairing before installing dependencies.
   [ -n "$expected_digest" ] || { echo "No pinned SHA-256 for opencode-linux-${arch}.tar.gz ${version}" >&2; exit 78; }
 fi
+# BusyBox wget is not used: its built-in TLS does not verify the server's certificate.
+has_gnu_wget() {
+  case "$(wget --version 2>/dev/null || true)" in
+    *'GNU Wget'*) return 0 ;;
+  esac
+  return 1
+}
+# Fetch a URL into a file with curl, or else GNU wget, or else Python 3, whose urllib checks the server's
+# certificate against the system's certificates.
+download() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fSL --retry 3 "$1" -o "$2"
+  elif has_gnu_wget; then
+    wget -nv -t 3 -O "$2" "$1"
+  else
+    python3 -c 'import shutil, sys, urllib.request
+with urllib.request.urlopen(sys.argv[1], timeout=120) as response, open(sys.argv[2], "wb") as file:
+    shutil.copyfileobj(response, file)' "$1" "$2"
+  fi
+}
 missing=()
 if [ "$cached" = false ]; then
-  for tool in curl tar gzip; do
+  # An image with GNU wget or Python 3 needs no curl package: an image that runs as another user than root cannot
+  # install one.
+  if ! command -v curl >/dev/null 2>&1 && ! has_gnu_wget && ! command -v python3 >/dev/null 2>&1; then
+    missing+=(curl)
+  fi
+  for tool in tar gzip; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
   done
   if [ ! -s /etc/ssl/certs/ca-certificates.crt ] && [ ! -s /etc/pki/tls/certs/ca-bundle.crt ]; then
@@ -168,7 +193,7 @@ fi
 if [ -n "$expected_digest" ]; then
   command -v sha256sum >/dev/null 2>&1 || { echo 'Verifying the OpenCode download requires sha256sum' >&2; exit 1; }
 fi
-curl -fSL --retry 3 "https://github.com/anomalyco/opencode/releases/download/v${version}/opencode-linux-${arch}.tar.gz" -o "$runtime/opencode.tar.gz"
+download "https://github.com/anomalyco/opencode/releases/download/v${version}/opencode-linux-${arch}.tar.gz" "$runtime/opencode.tar.gz"
 if [ -n "$expected_digest" ]; then
   digest=$(sha256sum "$runtime/opencode.tar.gz")
   if [ "${digest%% *}" != "$expected_digest" ]; then

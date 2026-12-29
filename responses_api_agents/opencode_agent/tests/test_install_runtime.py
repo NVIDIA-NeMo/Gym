@@ -127,6 +127,57 @@ def test_missing_curl_without_bootstrap_support_explains_remedy(
     assert not (root / "download.log").exists()
 
 
+def add_downloader(root: Path, name: str, version: str = "") -> None:
+    """Add a wget or python3 that logs its arguments, writes no file and exits 21; wget answers --version."""
+    downloader = root / "bin" / name
+    downloader.write_text(
+        "#!/bin/bash\n"
+        f'if [ "$1" = --version ]; then echo "{version}"; exit 0; fi\n'
+        f'echo "$*" >> "$TEST_ROOT/{name}.log"\n'
+        "exit 21\n"
+    )
+    downloader.chmod(0o755)
+
+
+def test_wget_downloads_opencode_in_an_image_without_curl(sandbox: tuple[Path, dict[str, str]]) -> None:
+    """An image with GNU wget and no curl, which runs as another user than root, installs no package."""
+    root, env = sandbox
+    add_downloader(root, "wget", version="GNU Wget 1.21.4 built on linux-gnu.")
+    result = run_installer(root, env | {"TEST_UID": "1000"})
+    assert result.returncode == 21, result.stderr
+    release = "https://github.com/anomalyco/opencode/releases/download/v1.17.11/opencode-linux-"
+    assert f"-O {root}/runtime/opencode.tar.gz {release}" in (root / "wget.log").read_text()
+    assert not (root / "packages.log").exists()
+    assert not (root / "download.log").exists()
+
+
+def test_python_downloads_opencode_in_an_image_without_curl_and_wget(sandbox: tuple[Path, dict[str, str]]) -> None:
+    """An image with Python 3 and neither curl nor GNU wget, not running as root, installs no package."""
+    root, env = sandbox
+    # BusyBox wget may fetch without verifying the server's certificate, so it is never used.
+    add_downloader(root, "wget", version="BusyBox v1.36.1 multi-call binary.")
+    add_downloader(root, "python3")
+    result = run_installer(root, env | {"TEST_UID": "65534"})
+    assert result.returncode == 21, result.stderr
+    assert not (root / "wget.log").exists()
+    arguments = (root / "python3.log").read_text()
+    assert "https://github.com/anomalyco/opencode/releases/download/v1.17.11/opencode-linux-" in arguments
+    assert arguments.rstrip().endswith(f"{root}/runtime/opencode.tar.gz")
+    assert "preinstall them in the task image" not in result.stderr
+    assert not (root / "packages.log").exists()
+    assert not (root / "download.log").exists()
+
+
+def test_busybox_wget_alone_still_installs_curl(sandbox: tuple[Path, dict[str, str]]) -> None:
+    root, env = sandbox
+    add_downloader(root, "wget", version="BusyBox v1.36.1 multi-call binary.")
+    result = run_installer(root, env)
+    assert result.returncode == 19, result.stderr
+    assert not (root / "wget.log").exists()
+    assert "curl" in (root / "packages.log").read_text()
+    assert (root / "download.log").exists()
+
+
 def test_package_failure_stops_before_download(sandbox: tuple[Path, dict[str, str]]) -> None:
     root, env = sandbox
     result = run_installer(root, env | {"TEST_INSTALL_FAIL": "1"})

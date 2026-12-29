@@ -167,9 +167,10 @@ bypasses it; `dns+nft` also enforces it at the IP layer and is needed for full i
 Session setup installs the pinned OpenCode runtime inside the sandbox. The image
 needs Linux and Bash; it does not need Python. Missing Bash can be installed with
 apt-get or apk when running as root; otherwise preinstall it.
-Online installation needs GitHub access, curl, tar, gzip and a Debian or RHEL CA
-bundle, and `sha256sum` for a release whose digests are pinned (`OPENCODE_RELEASE_SHA256` in `runtime.py`: 1.17.11,
-1.19.6, 2.2.7 and 2.3.2), which setup does not install. Missing required packages are installed with apt-get or apk as root;
+Online installation needs GitHub access, tar, gzip, a Debian or RHEL CA bundle and one program that downloads the
+release: curl, or else GNU wget, or else Python 3 (BusyBox wget is not used, as it does not verify the server's
+certificate). It also needs `sha256sum` for a release whose digests are pinned (`OPENCODE_RELEASE_SHA256` in
+`runtime.py`: 1.17.11, 1.19.6, 2.2.7 and 2.3.2), which setup does not install. Missing required packages are installed with apt-get or apk as root;
 non-root images must preinstall them. OpenCode's grep and glob tools need `rg`, and
 would otherwise fail inside the trajectory with no failure recorded. Setup runs
 `rg --version` on the task `PATH` and keeps a working `rg`. Without one, the agent
