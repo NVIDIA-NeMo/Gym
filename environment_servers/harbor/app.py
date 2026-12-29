@@ -80,6 +80,7 @@ from environment_servers.harbor.steps import HarborStepsMixin, StepPrepareError
 from environment_servers.harbor.users import HarborUsersMixin
 from environment_servers.harbor.verifier import (
     COLLECT_HOOK_GRACE_S,
+    VERIFIER_TIMEOUT_KIND,
     HarborVerificationMixin,
     _verifier_gets_overlay,
     _verifier_image,
@@ -126,6 +127,7 @@ from nemo_gym.core import (
     NeMoGymResponse,
     NgFailureEvent,
     TaskId,
+    classify_failure,
     failure_kinds,
     model_sampling_path_segment,
     sdk_error_details,
@@ -1090,7 +1092,7 @@ class HarborEnvironmentServer(
             LOGGER.error(f"{task.task_id}: could not export the agent transcript to ATIF: {error}")
             return self._masked(TRAJECTORY_EXPORT_KIND, f"Could not export the agent transcript to ATIF: {error}")
         if turn is None:
-            return await self._run_verifier(session, trajectory, response=agent_response)
+            return counted_verifier_deadline(await self._run_verifier(session, trajectory, response=agent_response))
         step = turn[0]
         # Harbor's per-step order: the collection pass (hooks, /logs/artifacts, the task's and the step's artifacts)
         # after the agent and before the verifier, into the turn's own logs folder. Nothing is stopped, except on the
@@ -2231,6 +2233,22 @@ def candidate_oom_outcome(response: NeMoGymResponse) -> dict[str, Any] | None:
         "failure_reason": "The sandbox provider killed the task's sandbox at its memory limit during the agent's turn",
         "failure_outcome_action": OutcomeAction.COUNT_AS_ZERO,
         "failure_outcome_attribution": FailureClass.MODEL,
+    }
+
+
+def counted_verifier_deadline(outcome: dict[str, Any]) -> dict[str, Any]:
+    """``outcome`` with the decision a single-turn episode's verifier deadline carries, else ``outcome`` unchanged.
+
+    ``test.sh`` that ran past ``[verifier].timeout_sec`` without writing a reward is a measured 0 with the kind
+    ``harbor:verifier_timeout``, as Harbor scores it. The row records that ``count_as_zero`` decision with the shared
+    classification of a verification-stage failure (``classify_failure``), so ``gym eval inspect`` counts it in the
+    evaluation-side failure rate instead of as a failure of unknown cause. A multi-step roll-up keeps its fields.
+    """
+    if outcome.get("failure_kind") != VERIFIER_TIMEOUT_KIND or outcome.get("mask_sample") or outcome.get("reward"):
+        return outcome
+    return outcome | {
+        "failure_outcome_action": OutcomeAction.COUNT_AS_ZERO,
+        "failure_outcome_attribution": classify_failure(failure_kind=VERIFIER_TIMEOUT_KIND, stage="verification"),
     }
 
 
