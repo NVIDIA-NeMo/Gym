@@ -55,7 +55,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, computed_field, field_validator
 
 from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.artifacts import run_files
@@ -141,12 +141,16 @@ class BenchmarkJob(BaseModel):
     # Set by a recovery that raised the walltime: the Slurm walltime this benchmark's job now runs with.
     walltime: str | None = None
     log_sources: list[LogSource] = []
-    # The benchmark's directory (the same as `job_dir`) and what it holds.
-    bench_dir: str | None = None
     artifacts_dir: str | None = None
     otel_dir: str | None = None
     model_calls_dir: str | None = None
     exports_dir: str | None = None
+
+    @computed_field
+    @property
+    def bench_dir(self) -> str | None:
+        """The job directory when the executor recorded where it writes artifacts."""
+        return self.job_dir if self.artifacts_dir is not None else None
 
 
 class SubmissionTelemetry(BaseModel):

@@ -380,14 +380,15 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
             # the shell died before reaching it, or the transport truncated. That
             # is a failure, not a success with a missing id.
             job_id, error = results.get(name, (None, "sbatch produced no result for this benchmark"))
+            job_dir = remote_run_dir / name
             benchmarks.append(
                 BenchmarkJob(
                     benchmark=name,
-                    job_dir=str(remote_run_dir / name),
+                    job_dir=str(job_dir),
                     job_id=job_id,
                     error=error,
                     log_sources=log_sources,
-                    **planned_directories(config, name, remote_run_dir / name),
+                    **planned_directories(config, name, job_dir),
                 )
             )
         return SubmissionRecord(

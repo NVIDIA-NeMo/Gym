@@ -625,8 +625,11 @@ def test_the_record_follows_the_jobs_own_settings_and_names_no_unused_directory(
     config.driver.benchmarks["bench_a"].run = run
     config.otel.enabled = False
 
-    directories = _directories(SlurmExecutor().run(config).benchmarks[0])
+    record = SlurmExecutor().run(config)
+    directories = json.loads(record.dumps())["benchmarks"][0]
 
+    assert directories["bench_dir"] == directories["job_dir"] == f"{record.run_dir}/bench_a"
+    assert directories["artifacts_dir"] == f"{record.run_dir}/bench_a/artifacts"
     assert directories["model_calls_dir"] == expected
     assert directories["otel_dir"] is None
     assert directories["exports_dir"] is None

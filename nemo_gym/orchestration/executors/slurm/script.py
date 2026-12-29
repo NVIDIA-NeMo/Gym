@@ -1344,7 +1344,6 @@ def planned_directories(config: SubmitConfig, benchmark_name: str, remote_bench_
         if run[OBSERVABILITY_ENABLED_KEY_NAME] and run.get(MODEL_CALL_CAPTURE_DIR_KEY_NAME):
             capture_dir = str(run[MODEL_CALL_CAPTURE_DIR_KEY_NAME])
     return {
-        "bench_dir": str(remote_bench_dir),
         "artifacts_dir": str(remote_bench_dir / ARTIFACTS_DIRNAME),
         "otel_dir": str(remote_bench_dir / COLLECTOR_DIR) if otel_active(config) else None,
         "model_calls_dir": capture_dir,
