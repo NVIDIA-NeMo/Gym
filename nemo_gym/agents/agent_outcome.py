@@ -312,9 +312,15 @@ def decide_agent_turn(response: "NeMoGymResponse", *, config: AgentOutcomePolicy
     extra = response.model_extra or {}
     report = extra.get("failure_report")
     # A report that selects nothing (e.g. a provider 400 without a Gym failure) keeps the policy action.
-    unselected = isinstance(report, dict) and report.get("failure_id") is None and not report.get("omitted")
-    if cause is None and "failure_report" in extra and not unselected:
-        action = OutcomeAction.FAIL
+    if cause is None and "failure_report" in extra:
+        if not isinstance(report, dict) or report.get("failure_id") is not None:
+            action = OutcomeAction.FAIL
+        elif report.get("omitted"):
+            # An agent sandbox OOM is diagnostic. Missing events prevent Harbor from counting it as a zero,
+            # but the configured outcome policy still applies.
+            outcome = reported_agent_outcome(response)
+            if outcome is None or outcome.failure_kind != PROVIDER_OOM_KILLED:
+                action = OutcomeAction.FAIL
     elif cause is not None and cause.failure_kind == MODEL_REQUEST_ERROR and cause.http_status is None:
         action = action if model_request_not_sent(response) else OutcomeAction.FAIL
     return AgentTurnDecision(action, cause)
