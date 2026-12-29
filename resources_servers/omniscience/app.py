@@ -294,6 +294,13 @@ class OmniscienceServer(SimpleResourcesServer):
             answer_key="extracted_answer",
         )
 
+        # judge_incorrect is already negative, so add its penalty to each repeat's correct percentage.
+        if per_sample := metrics.get("per_sample_aggregate"):
+            per_sample["judge_omni_index"] = [
+                correct + penalty
+                for correct, penalty in zip(per_sample["judge_correct"], per_sample["judge_incorrect"], strict=True)
+            ]
+
         # Compute derived omniscience metrics for each aggregation level
         for prefix in list(metrics.keys()):
             if "/judge_correct" in prefix:

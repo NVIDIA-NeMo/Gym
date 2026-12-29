@@ -838,7 +838,12 @@ def test_compute_metrics_index_and_hallucination_rate() -> None:
     # NeMo Skills OmniMetrics: index = 100 * (correct - incorrect) / n; hallucination = 100 * incorrect / not correct.
     assert metrics["pass@1[avg-of-4]/judge_correct"] == approx(100 * 2 / 8)
     assert metrics["pass@1[avg-of-4]/judge_omni_index"] == approx(100 * (2 - 3) / 8)
+    assert metrics["per_sample_aggregate"]["judge_omni_index"] == [0, -100, 50, 0]
     assert metrics["pass@1[avg-of-4]/judge_omni_hallucination"] == approx(100 * 3 / 6)
     key_metrics = server.get_key_metrics(metrics)
     for name in ("judge_omni_index", "judge_correct", "judge_omni_hallucination"):
         assert f"pass@1[avg-of-4]/{name}" in key_metrics
+
+    uneven = server.compute_metrics([tasks[0][:2], tasks[1]])
+    assert uneven["per_sample_aggregate"]["judge_omni_index"] == [0, -100, 100, 0]
+    assert server.compute_metrics([]) == {}
