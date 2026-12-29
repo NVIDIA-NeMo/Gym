@@ -17,6 +17,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from nemo_gym.artifacts.run_files import (
+    ARTIFACTS_DIRNAME,
+    EXPORTS_DIRNAME,
+    JOB_MANIFEST_FILENAME,
+    JOB_SCRIPT_FILENAME,
+    LOGS_DIRNAME,
+    MODEL_CALLS_DIRNAME,
+    OTEL_DIRNAME,
+)
 from nemo_gym.utils.path_utils import (
     aggregate_metrics_path_for,
     export_done_path_for,
@@ -54,6 +63,45 @@ class RunArtifacts:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "rollouts_jsonl_fpath", Path(self.rollouts_jsonl_fpath))
+
+    @property
+    def bench_dir(self) -> Path | None:
+        """The benchmark's directory in a submitted job, or None for a run that is not part of one.
+
+        A submitted job keeps the rollouts in `<job>/<benchmark>/artifacts/`, and its telemetry, logs and exports beside
+        that directory. A directory that is only named `artifacts` may sit in a folder with unrelated files, so the
+        layout is identified by the submission's manifest or, where that is out of sight (the job's own container mounts
+        the benchmark's directory alone), by the job script and the logs directory that every submission creates.
+        """
+        artifacts_dir = self.rollouts_jsonl_fpath.absolute().parent
+        bench_dir = artifacts_dir.parent
+        if artifacts_dir.name != ARTIFACTS_DIRNAME:
+            return None
+        is_job = (bench_dir.parent / JOB_MANIFEST_FILENAME).is_file() or (
+            (bench_dir / JOB_SCRIPT_FILENAME).is_file() and (bench_dir / LOGS_DIRNAME).is_dir()
+        )
+        return bench_dir if is_job else None
+
+    @property
+    def artifacts_dir(self) -> Path:
+        return self.rollouts_jsonl_fpath.parent
+
+    @property
+    def otel_dir(self) -> Path | None:
+        return self._beside_artifacts(OTEL_DIRNAME)
+
+    @property
+    def model_calls_dir(self) -> Path | None:
+        """Where a submitted job captures model calls by default. A run that sets its own directory is not reflected."""
+        return self._beside_artifacts(MODEL_CALLS_DIRNAME)
+
+    @property
+    def exports_dir(self) -> Path | None:
+        return self._beside_artifacts(EXPORTS_DIRNAME)
+
+    def _beside_artifacts(self, name: str) -> Path | None:
+        bench_dir = self.bench_dir
+        return None if bench_dir is None else bench_dir / name
 
     @property
     def failures_jsonl_fpath(self) -> Path:

@@ -15,9 +15,11 @@
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -35,6 +37,7 @@ from nemo_gym.artifacts.exporters.evalrdl import EvalRDLExportConfig, EvalRDLExp
 from nemo_gym.artifacts.exporters.isolated import ensure_exporter_environment
 from nemo_gym.artifacts.run_artifacts import RunArtifacts
 from nemo_gym.orchestration.executors.utils import flatten_export_args
+from nemo_gym.orchestration.exports import export_run_settings
 
 
 # A stand-in for the `evalrdl` SDK with the same names and signatures, driven by environment variables. The worker
@@ -86,6 +89,7 @@ class _Uploads:
             "path": str(staged), "url": self.url, "label": label, "meta": meta, "tags": list(tags), "parallel": parallel, "wait": wait,
             "timeout": timeout, "files": sorted(p.name for p in staged.iterdir()),
             "symlinks": [p.name for p in staged.iterdir() if p.is_symlink()],
+            "tree": {str(p.relative_to(staged)): p.stat().st_ino for p in staged.rglob("*") if p.is_file()},
         }))
         mode = os.environ["FAKE_EVALRDL_MODE"]
         if mode == "refused":
@@ -273,6 +277,18 @@ class TestRunDirectory:
         call = _sdk_call(fake_sdk)
         assert call["path"] == str(tmp_path.resolve())
         assert {"artifacts", "eval.exit"} <= set(call["files"])
+
+    def test_an_artifacts_directory_outside_a_submitted_job_does_not_upload_its_parent(
+        self, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        artifacts_dir = tmp_path / "project" / "artifacts"
+        artifacts_dir.mkdir(parents=True)
+        artifacts = _make_run(artifacts_dir)
+        (tmp_path / "project" / "unrelated.txt").write_text("not part of the run")
+
+        _exporter(artifacts, tmp_path).export(artifacts)
+
+        assert _sdk_call(fake_sdk)["path"] == str(artifacts_dir)
 
     def test_a_run_dir_that_does_not_hold_the_rollouts_is_refused(self, tmp_path: Path) -> None:
         artifacts = _make_run(tmp_path)
@@ -579,6 +595,292 @@ class TestUpload:
 
         assert "no verdict before the timeout" in result.error
         assert result.detail["upload_token"] == "tok-1"
+
+
+BATCH_SCRIPT = "#!/bin/bash\n#SBATCH --job-name=gpqa\ngym eval run\n"
+# What a submitted job's directory uploads, beside `artifacts/`. The last ones are files real jobs have there.
+JOB_FILES = {
+    "otel/traces.jsonl",
+    "model-calls/0-0.capture.jsonl",
+    "exports/atif/0-0.json",
+    "logs/driver-7.log",
+    "eval.exit",
+    ".gym_job_chain",
+    "job-allocations.jsonl",
+    "submission-resolved-config.yaml",
+    "harbor-jobs/task-1/run.sh",
+}
+# Slurm scripts: the job's, a reverify job's, one a repin replaced, and an operator's copies.
+JOB_SCRIPTS = {
+    "job.sh",
+    "reverify-1a2b.sh",
+    "job.sh.pre-repin-2026",
+    "job.sh.bak",
+    "startup-hardening/spooled",
+}
+
+
+@pytest.fixture
+def job(tmp_path: Path) -> RunArtifacts:
+    """A finished benchmark of a submitted job, with its Slurm scripts."""
+    bench_dir = tmp_path / "gym-job-x" / "gpqa"
+    (bench_dir / "artifacts").mkdir(parents=True)
+    (bench_dir.parent / "gym-job.json").write_text("{}")
+    for name in JOB_FILES | JOB_SCRIPTS:
+        (bench_dir / name).parent.mkdir(parents=True, exist_ok=True)
+        (bench_dir / name).write_text(
+            BATCH_SCRIPT if name in JOB_SCRIPTS else "#!/bin/bash\necho a script of a task\n"
+        )
+    return _make_run(bench_dir / "artifacts")
+
+
+class TestSubmittedJob:
+    """A submitted job's Slurm scripts are owner-only, so everything in its directory but those is uploaded."""
+
+    @staticmethod
+    def _uploaded(fake_sdk: dict[str, Any]) -> set[str]:
+        return {name for name in _sdk_call(fake_sdk)["tree"] if not name.startswith("artifacts/")}
+
+    def test_a_manual_export_uploads_the_job_without_its_scripts(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        assert _exporter(job, tmp_path).export(job).state is ExportState.SUCCEEDED
+
+        assert self._uploaded(fake_sdk) == JOB_FILES
+        call = _sdk_call(fake_sdk)
+        assert "artifacts/gpqa_rollouts.jsonl" in call["tree"]
+        # The SDK labels a run without a label after its directory.
+        assert Path(call["path"]).name == "gpqa"
+        assert call["symlinks"] == []
+
+    @pytest.mark.parametrize("manifest", [True, False])
+    def test_the_export_in_the_job_uploads_the_job_without_its_scripts(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any], manifest: bool
+    ) -> None:
+        bench_dir = job.artifacts_dir.parent
+        if not manifest:
+            # Writing the manifest can fail after the job was queued.
+            (bench_dir.parent / "gym-job.json").unlink()
+        settings = export_run_settings(
+            "evalrdl", {}, benchmark_name="gpqa", gym_job_id="gym-job-x", bench_dir=bench_dir
+        )
+        assert settings["run_dir"] == str(bench_dir)
+
+        assert _exporter(job, tmp_path, run_dir=settings["run_dir"]).export(job).state is ExportState.SUCCEEDED
+
+        assert self._uploaded(fake_sdk) == JOB_FILES
+
+    def test_no_uploaded_file_is_a_copy_of_the_job_script(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+
+        exporter = _exporter(job, tmp_path)  # Its staged files are removed with it.
+        payload = exporter.build_payload(job, workdir)
+
+        files = [path for path in Path(payload["run_dir"]).rglob("*") if path.is_file()]
+        assert files and not [path for path in files if path.read_text() == BATCH_SCRIPT]
+
+    def test_a_rollouts_path_that_is_not_normalized_uploads_no_script(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        bench_dir = job.artifacts_dir.parent
+        roundabout = RunArtifacts(bench_dir / "logs" / ".." / "artifacts" / job.rollouts_jsonl_fpath.name)
+
+        _exporter(roundabout, tmp_path, run_dir=str(bench_dir)).export(roundabout)
+
+        assert self._uploaded(fake_sdk) == JOB_FILES
+
+    def test_files_are_hard_linked_and_the_job_directory_is_left_as_it_was(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        bench_dir = job.artifacts_dir.parent
+        before = {path: path.stat().st_mtime_ns for path in bench_dir.rglob("*") if path.is_file()}
+
+        _exporter(job, tmp_path).export(job)
+
+        traces = "otel/traces.jsonl"
+        assert _sdk_call(fake_sdk)["tree"][traces] == (bench_dir / traces).stat().st_ino
+        assert {path: path.stat().st_mtime_ns for path in bench_dir.rglob("*") if path.is_file()} == before
+        assert not list(bench_dir.glob(".gym-export-*"))
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the modes")
+    def test_a_read_only_results_directory_keeps_its_modes(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        # Removing the staged files must not go through the read-only modes: they are the run's own files.
+        directory = job.artifacts_dir / "workspace"
+        directory.mkdir()
+        (directory / "answer.txt").write_text("42")
+        (directory / "answer.txt").chmod(0o444)
+        directory.chmod(0o555)
+        try:
+            assert _exporter(job, tmp_path).export(job).state is ExportState.SUCCEEDED
+
+            assert "artifacts/workspace/answer.txt" in _sdk_call(fake_sdk)["tree"]
+            assert [oct(path.stat().st_mode & 0o777) for path in (directory, directory / "answer.txt")] == [
+                "0o555",
+                "0o444",
+            ]
+            assert not list(job.artifacts_dir.parent.glob(".gym-export-*"))
+        finally:
+            directory.chmod(0o755)
+
+    def test_links_stay_links_and_special_files_are_left_out(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        # A link is uploaded as a link, so one to the job script does not carry its content.
+        logs = job.artifacts_dir.parent / "logs"
+        (logs / "script").symlink_to("../job.sh")
+        os.mkfifo(logs / "pipe")
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+
+        exporter = _exporter(job, tmp_path)  # Its staged files are removed with it.
+        staged = Path(exporter.build_payload(job, workdir)["run_dir"])
+
+        assert os.readlink(staged / "logs" / "script") == "../job.sh"
+        assert not (staged / "logs" / "script").exists()
+        assert not os.path.lexists(staged / "logs" / "pipe")
+
+    @pytest.mark.parametrize("rollouts_dir", ["reverification/1a2b", "."])
+    def test_scripts_are_left_out_wherever_the_rollouts_are(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any], rollouts_dir: str
+    ) -> None:
+        # A reverify job writes its rollouts beside `artifacts/`, not in it.
+        bench_dir = job.artifacts_dir.parent
+        (bench_dir / rollouts_dir).mkdir(parents=True, exist_ok=True)
+        other = _make_run(bench_dir / rollouts_dir)
+
+        _exporter(other, tmp_path, run_dir=str(bench_dir)).export(other)
+
+        assert not JOB_SCRIPTS & set(_sdk_call(fake_sdk)["tree"])
+
+    def test_a_copied_job_without_its_script_or_manifest_leaves_out_the_other_scripts(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        bench_dir = job.artifacts_dir.parent
+        (bench_dir / "job.sh").unlink()
+        (bench_dir.parent / "gym-job.json").unlink()
+
+        _exporter(job, tmp_path, run_dir=str(bench_dir)).export(job)
+
+        assert self._uploaded(fake_sdk) == JOB_FILES
+
+    def test_a_directory_without_scripts_is_uploaded_itself(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        # Not a copy of it: the SDK resumes an interrupted upload by its path.
+        (job.artifacts_dir / "answer.sh").write_text(BATCH_SCRIPT)
+
+        _exporter(job, tmp_path, run_dir=str(job.artifacts_dir)).export(job)
+
+        assert _sdk_call(fake_sdk)["path"] == str(job.artifacts_dir)
+
+    def test_a_script_a_task_produced_is_part_of_the_results(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        (job.artifacts_dir / "answer.sh").write_text("#!/bin/bash\n#SBATCH --nodes=1\n")
+
+        _exporter(job, tmp_path).export(job)
+
+        assert "artifacts/answer.sh" in _sdk_call(fake_sdk)["tree"]
+
+    def test_an_export_ended_at_the_time_limit_removes_its_working_directory(
+        self, job: RunArtifacts, tmp_path: Path
+    ) -> None:
+        bench_dir, uploading = job.artifacts_dir.parent, tmp_path / "uploading"
+        worker = tmp_path / "worker.py"
+        worker.write_text(
+            f"import pathlib, time\ndef run(payload):\n    pathlib.Path({str(uploading)!r}).touch()\n    time.sleep(60)\n"
+        )
+        step = f"""
+import sys
+from pathlib import Path
+import nemo_gym.artifacts.exporters.isolated as isolated
+from nemo_gym.artifacts.exporters.evalrdl import EvalRDLExporter
+from nemo_gym.orchestration import export_step
+isolated.ensure_exporter_environment = lambda *args: Path(sys.executable)
+EvalRDLExporter.worker_fpath = Path({str(worker)!r})
+export_step.main()
+"""
+        result = bench_dir / "exports" / "evalrdl.result.json"
+        settings = {
+            "rollouts_jsonl_fpath": job.rollouts_jsonl_fpath,
+            "result_json_fpath": result,
+            "run_dir": bench_dir,
+            "uv_venv_dir": tmp_path / "v",
+        }
+        arguments = [f"+{key}={value}" for key, value in settings.items()]
+        process = subprocess.Popen([sys.executable, "-c", step, "evalrdl", *arguments], cwd=tmp_path)
+        try:
+            deadline = time.monotonic() + 60
+            while not uploading.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert list(bench_dir.glob(".gym-export-*"))
+            process.terminate()
+            assert process.wait(timeout=30) == 128 + signal.SIGTERM
+        finally:
+            process.kill()
+
+        assert not list(bench_dir.glob(".gym-export-*"))
+        assert json.loads(result.read_text()) == {"state": "running"}
+        assert {name for name in JOB_FILES if not (bench_dir / name).is_file()} == set()
+
+    def test_what_a_killed_export_left_behind_is_not_uploaded(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        stale = job.artifacts_dir.parent / ".gym-export-evalrdl-abc" / "run" / "gpqa"
+        stale.mkdir(parents=True)
+        (stale / "rollouts.jsonl").write_text("{}")
+
+        _exporter(job, tmp_path).export(job)
+
+        assert self._uploaded(fake_sdk) == JOB_FILES
+
+    def test_files_that_cannot_be_linked_are_copied(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any], monkeypatch: MonkeyPatch
+    ) -> None:
+        def refuse(*args: Any, **kwargs: Any) -> None:
+            raise PermissionError("not the owner")
+
+        monkeypatch.setattr("nemo_gym.artifacts.exporters.evalrdl.os.link", refuse)
+
+        assert _exporter(job, tmp_path).export(job).state is ExportState.SUCCEEDED
+
+        assert self._uploaded(fake_sdk) == JOB_FILES
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can read and write everything")
+    def test_another_accounts_read_only_job_is_uploaded_without_what_it_cannot_read(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        bench_dir = job.artifacts_dir.parent
+        (bench_dir / "logs" / "driver-7.log").chmod(0)
+        for name in JOB_SCRIPTS - {"startup-hardening/spooled"}:
+            (bench_dir / name).chmod(0)
+        bench_dir.chmod(0o555)
+        try:
+            assert _exporter(job, tmp_path).export(job).state is ExportState.SUCCEEDED
+        finally:
+            bench_dir.chmod(0o755)
+
+        assert self._uploaded(fake_sdk) == JOB_FILES - {"logs/driver-7.log"}
+        assert str(bench_dir / "logs" / "driver-7.log") in caplog.text
+
+    def test_files_that_cannot_be_collected_fail_the_export(
+        self, job: RunArtifacts, tmp_path: Path, monkeypatch: MonkeyPatch
+    ) -> None:
+        def full(*args: Any, **kwargs: Any) -> None:
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr("nemo_gym.artifacts.exporters.evalrdl.os.link", full)
+        monkeypatch.setattr("nemo_gym.artifacts.exporters.evalrdl.shutil.copy2", full)
+
+        result = _exporter(job, tmp_path).export(job)
+
+        assert result.state is ExportState.FAILED
+        assert "Could not collect the files" in result.error and "No space left" in result.error
 
 
 @pytest.mark.with_evalrdl_sdk

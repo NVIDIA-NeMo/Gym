@@ -28,7 +28,15 @@ QUALITY_SUMMARY_SOURCES_KEY = "rollouts"
 # the status files, and the export step writes one typed result per exporter into the exports directory, named
 # ``<exporter><EXPORT_RESULT_SUFFIX>``. The export step writes them and `gym eval status` reads them.
 ARTIFACTS_DIRNAME = "artifacts"
+# The submission's manifest, in the directory that holds the benchmarks' directories.
+JOB_MANIFEST_FILENAME = "gym-job.json"
 EXPORTS_DIRNAME = "exports"
+# Beside them: the logs, the telemetry collector's files and the model calls captured per rollout.
+LOGS_DIRNAME = "logs"
+OTEL_DIRNAME = "otel"
+MODEL_CALLS_DIRNAME = "model-calls"
+# The job's script, also in the benchmark's directory. Only its owner may read it, so it is not part of an export.
+JOB_SCRIPT_FILENAME = "job.sh"
 EXPORT_RESULT_SUFFIX = ".result.json"
 
 AGGREGATION_ERROR_KEY = "aggregation_error"
