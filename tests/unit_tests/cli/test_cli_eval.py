@@ -20,14 +20,14 @@ from textwrap import dedent
 
 import pytest
 import requests
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from pytest import MonkeyPatch
 
 import nemo_gym.cli.eval as cli_eval
 import nemo_gym.client.server_client
 import nemo_gym.config.global_config
 import nemo_gym.server_runtime.base_server
-from nemo_gym import NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME
+from nemo_gym import NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, PARENT_DIR
 from nemo_gym.cli.eval import _validate_prepared_split_file_exists, _validate_split_datasets_declared
 from nemo_gym.cli.main import main
 from nemo_gym.config.config_types import ConfigError, ResponsesAPIAgentServerInstanceConfig
@@ -364,3 +364,56 @@ def test_output_limit_hint_names_the_flag_only_for_a_refused_limit_the_harness_c
         )
     else:
         assert hint is None
+
+
+@pytest.mark.parametrize(
+    "model_type",
+    [
+        "azure_openai_model",
+        "base_model",
+        "inference_provider",
+        "litellm_model",
+        "local_vllm_model",
+        "openai_model",
+        "switchyard_model",
+        "vllm_model",
+    ],
+)
+def test_policy_model_name_is_read_from_every_kind_of_model_server(model_type):
+    config = OmegaConf.load(PARENT_DIR / "responses_api_models" / model_type / "configs" / f"{model_type}.yaml")
+    config.policy_model_name = "org/some-model"
+
+    assert cli_eval._policy_model_name(config) == "org/some-model"
+
+
+def test_policy_model_name_is_the_one_the_server_sends_when_its_config_names_the_model_literally():
+    config = OmegaConf.create(
+        {
+            "policy_model_name": "from-env-yaml",
+            "policy_model": {"responses_api_models": {"openai_model": {"openai_model": "from-the-server-config"}}},
+            "judge_model": {"responses_api_models": {"openai_model": {"openai_model": "judge"}}},
+        }
+    )
+
+    assert cli_eval._policy_model_name(config) == "from-the-server-config"
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"policy_model": None},
+        {"judge_model": {"responses_api_models": {"openai_model": {"openai_model": "judge"}}}},
+        {"policy_model": {"responses_api_models": {"custom_model": {"entrypoint": "app.py"}}}},
+    ],
+    ids=["no-servers", "unset", "judge-only", "server-names-no-model"],
+)
+def test_policy_model_name_is_none_when_the_config_names_no_policy_model(config):
+    assert cli_eval._policy_model_name(OmegaConf.create(config)) is None
+
+
+def test_policy_model_name_leaves_out_credentials_in_a_url():
+    server = {"model": "https://user:secret@models.example/checkpoint?token=secret"}  # pragma: allowlist secret
+    config = OmegaConf.create({"policy_model": {"responses_api_models": {"vllm_model": server}}})
+
+    assert cli_eval._policy_model_name(config) == "https://models.example/checkpoint"
