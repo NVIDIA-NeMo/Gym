@@ -612,7 +612,7 @@ def _recover(
         return decision, collected, gate_task, mlflow
 
     # A run pinned at another commit is planned with the installed Gym's rules; its pin moves only when it must.
-    pinned = executor.gym_pin(record) if repin is None else None
+    pinned = executor.gym_pin(record, benchmark=benchmark) if repin is None else None
     installed = executor.installed_commit() if pinned is not None else None
     pin_plan: dict[str, Any] | None = None
     if (
@@ -694,6 +694,21 @@ def _recover(
             mlflow=mlflow,
             pin_plan=pin_plan,
         )
+    exports = []
+    if decision.action == RecoveryAction.NOOP and decision.complete and not decision.scheduler_live and collected:
+        for name in collected.pending_exports:
+            result = executor.export_tracking(record, benchmark, collected, post_run=name)
+            exports.append(result)
+            if result["state"] not in ("succeeded", "skipped"):
+                reason = f"{decision.reason}; {name} export failed: {result.get('error')}"
+                return RecoveryOutcome(
+                    decision=decision.model_copy(update={"reason": reason}),
+                    ok=False,
+                    dispatched="export",
+                    gate_task=gate_task,
+                    mlflow=mlflow,
+                    exports=exports,
+                )
     if decision.action == RecoveryAction.NOOP and tracking_export_due(
         decision, collected, mlflow["tracking_required"]
     ):
@@ -712,9 +727,17 @@ def _recover(
             dispatched=None if export.get("state") == "unsupported" else "export",
             gate_task=gate_task,
             mlflow={**mlflow, "export": export},
+            exports=exports or None,
         )
     if decision.action == RecoveryAction.NOOP:
-        return RecoveryOutcome(decision=decision, ok=True, dispatched=None, gate_task=gate_task, mlflow=mlflow)
+        return RecoveryOutcome(
+            decision=decision,
+            ok=True,
+            dispatched="export" if exports else None,
+            gate_task=gate_task,
+            mlflow=mlflow,
+            exports=exports or None,
+        )
     if decision.action == RecoveryAction.REVERIFY:
         # Each option only when given, so an executor that predates it is called as before.
         options: dict[str, Any] = {}

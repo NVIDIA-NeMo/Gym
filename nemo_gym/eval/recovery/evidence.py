@@ -1414,6 +1414,7 @@ def _identity(row: Mapping[str, Any]) -> Identity | None:
 
 
 class CollectedEvidence(BaseModel):
+    pending_exports: list[str] = Field(default_factory=list)
     materialized: list[dict[str, Any]] | None
     results: list[dict[str, Any]] | None
     failures: list[dict[str, Any]]

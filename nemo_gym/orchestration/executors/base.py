@@ -85,7 +85,7 @@ class BaseExecutor(ABC):
 
         return installed_gym_commit()
 
-    def gym_pin(self, record: SubmissionRecord) -> str | None:
+    def gym_pin(self, record: SubmissionRecord, *, benchmark: str | None = None) -> str | None:
         """The full Gym commit the run's saved config pins its driver to; None when there is none or it is unknown."""
         return None
 
@@ -154,13 +154,18 @@ class BaseExecutor(ABC):
         )
 
     def export_tracking(
-        self, record: SubmissionRecord, benchmark: str, evidence: CollectedEvidence | None
+        self,
+        record: SubmissionRecord,
+        benchmark: str,
+        evidence: CollectedEvidence | None,
+        *,
+        post_run: str | None = None,
     ) -> dict[str, Any]:
         """Send a complete run without an MLflow export receipt to MLflow with Gym's post-run export, and report
         what happened: ``state`` (``succeeded``, ``skipped``, ``failed`` or ``unsupported``), ``run_id`` and ``error``.
         """
         return {
-            "exporter": "mlflow",
+            "exporter": post_run or "mlflow",
             "state": "unsupported",
             "error": f"{type(self).__name__} cannot export a saved run; run `gym eval export mlflow "
             "+rollouts_jsonl_fpath=<job dir>/artifacts/rollouts.jsonl` with the run's MLflow settings",

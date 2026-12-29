@@ -236,9 +236,14 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         return record
 
     def export_tracking(
-        self, record: SubmissionRecord, benchmark: str, evidence: CollectedEvidence | None
+        self,
+        record: SubmissionRecord,
+        benchmark: str,
+        evidence: CollectedEvidence | None,
+        *,
+        post_run: str | None = None,
     ) -> dict[str, Any]:
-        """Run `gym eval export mlflow` on the run's saved artifacts from the login host, and report its result.
+        """Run a configured export or finalize live MLflow tracking on the login host.
 
         The export runs where the remote Store reader runs, with the run's saved pinned Gym install (and its MLflow
         extra) in a temporary checkout: it only reads the saved artifacts and talks to the tracking server, so it needs
@@ -247,31 +252,48 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         the run lock, prepares the health metrics and writes the receipt bound to the artifact digests, and skips a run
         that already has one. The resubmit lock is held and no job of the chain may be live meanwhile.
         """
-        from nemo_gym.orchestration.executors.utils import flatten_run_args
+        from nemo_gym.orchestration.executors.utils import flatten_export_args, flatten_run_args
+        from nemo_gym.orchestration.exports import effective_exports, export_install_extras, export_run_settings
+
+        name = post_run or "mlflow"
 
         def failed(error: str) -> dict[str, Any]:
-            return {"exporter": "mlflow", "host": "login", "state": "failed", "error": error}
+            return {"exporter": name, "host": "login", "state": "failed", "error": error}
 
         job_dir = Path(record.benchmark_job(benchmark).job_dir)
         try:
             with get_connection(record.hostname) as conn:
-                config = self._saved_config(conn, Path(record.run_dir))
+                config = self._saved_config(conn, self._config_dir(conn, record, benchmark))
                 install = config.driver.gym_install
                 if install is None or re.fullmatch(r"[0-9a-fA-F]{40}", install.ref) is None:
                     return failed("the post-run export requires the run's saved immutable Gym ref")
-                run = config.driver.benchmarks[benchmark].run
-                settings = {k: v for k, v in run.items() if k.startswith("mlflow_") or k == "upload_rollouts"}
-                rollouts = job_dir / "artifacts" / "rollouts.jsonl"
-                command = " ".join(
-                    ["gym eval export mlflow", shlex.quote(f"+rollouts_jsonl_fpath={rollouts}")]
-                    + flatten_run_args(settings)
-                )
+                if post_run is not None:
+                    exports = effective_exports(config, benchmark)
+                    if name not in exports:
+                        return failed(f"{name} is no longer configured for {benchmark}")
+                    settings = export_run_settings(
+                        name, exports[name], benchmark_name=benchmark, gym_job_id=record.gym_job_id, bench_dir=job_dir
+                    )
+                    command = " ".join(
+                        ["python3 -m nemo_gym.orchestration.export_step", shlex.quote(name)]
+                        + flatten_export_args(settings)
+                    )
+                    extras = export_install_extras([name])
+                else:
+                    run = config.driver.benchmarks[benchmark].run
+                    settings = {k: v for k, v in run.items() if k.startswith("mlflow_") or k == "upload_rollouts"}
+                    rollouts = job_dir / "artifacts" / "rollouts.jsonl"
+                    command = " ".join(
+                        ["gym eval export mlflow", shlex.quote(f"+rollouts_jsonl_fpath={rollouts}")]
+                        + flatten_run_args(settings)
+                    )
+                    extras = ("mlflow",)
                 entrypoint = render_driver_entrypoint(
                     repo=install.repo,
                     ref=install.ref,
                     prepare_cmd=None,
                     command=command,
-                    extras=("mlflow",),
+                    extras=extras,
                     cleanup=True,
                 )
                 chain = evidence.job_chain if evidence is not None else []
@@ -290,10 +312,10 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                 output = conn.run(commands)
         except (RuntimeError, OSError, ValueError) as error:
             return failed(str(error))
-        state = re.findall(r"^Export mlflow: (\w+)$", output, re.MULTILINE)
+        state = re.findall(rf"^Export {re.escape(name)}: (\w+)$", output, re.MULTILINE)
         run_id = re.findall(r"^  run_id: (\S+)$", output, re.MULTILINE)
         rc = re.findall(r"^__GYM_EXPORT_RC:(\d+)$", output, re.MULTILINE)
-        result = {"exporter": "mlflow", "host": "login", "state": state[-1] if state else "failed"}
+        result = {"exporter": name, "host": "login", "state": state[-1] if state else "failed"}
         if run_id:
             result["run_id"] = run_id[-1]
         if result["state"] not in ("succeeded", "skipped") or rc != ["0"]:
@@ -305,11 +327,11 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         """The Gym commit this launcher runs; the same value the judge-only job and a repin are checked against."""
         return installed_gym_commit()
 
-    def gym_pin(self, record: SubmissionRecord) -> str | None:
+    def gym_pin(self, record: SubmissionRecord, *, benchmark: str | None = None) -> str | None:
         """The full Gym commit the run's saved config pins its driver to; None when there is none or it is unreadable."""
         try:
             with get_connection(record.hostname) as conn:
-                install = self._saved_config(conn, Path(record.run_dir)).driver.gym_install
+                install = self._saved_config(conn, self._config_dir(conn, record, benchmark)).driver.gym_install
         except (OSError, RuntimeError, ValueError):
             return None
         ref = install.ref if install is not None else None
@@ -351,6 +373,16 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         with get_connection(record.hostname) as conn:
             output = conn.run(render_read_log_script(path, tail))
         return iter(parse_log_output(output, path))
+
+    @staticmethod
+    def _config_dir(conn: Connection, record: SubmissionRecord, benchmark: str | None) -> Path:
+        """Use the benchmark's own config after its first independent recovery."""
+        if benchmark is not None and len(record.benchmarks) > 1:
+            job_dir = Path(record.benchmark_job(benchmark).job_dir)
+            path = shlex.quote(str(job_dir / RESOLVED_CONFIG_NAME))
+            if conn.run([f"if test -e {path}; then echo present; fi"]).strip() == "present":
+                return job_dir
+        return Path(record.run_dir)
 
     @staticmethod
     def _saved_config(conn: Connection, run_dir: Path) -> SubmitConfig:
