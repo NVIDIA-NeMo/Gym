@@ -430,7 +430,7 @@ class TestSanity:
             )
 
         await hermes.seed_agent_session(
-            SimpleNamespace(session={}), seed("memory", MCPSSEConnection(url="http://memory:9000/sse"))
+            SimpleNamespace(session={}), seed("notes", MCPSSEConnection(url="http://notes:9000/sse"))
         )
         hermes._initialize_agent_session_state.assert_awaited_once()
         await hermes.seed_agent_session(
@@ -626,9 +626,9 @@ class TestSanity:
                 _mcp_access("search", required=False),
                 MCPToolAccess(name="magic", required=True, connection=stdio),
                 MCPToolAccess(
-                    name="memory",
+                    name="notes",
                     required=False,
-                    connection=MCPSSEConnection(url="http://m:9000/sse", headers={"X-Memory": "m"}),
+                    connection=MCPSSEConnection(url="http://n:9000/sse", headers={"X-Notes": "n"}),
                 ),
             ],
         )
@@ -638,9 +638,9 @@ class TestSanity:
         )
 
         runner_input = json.loads(sandbox.uploaded["/session/input.json"])
-        assert runner_input["mcp_servers"] == ["weather-v1.0", "search", "magic", "memory"]
+        assert runner_input["mcp_servers"] == ["weather-v1.0", "search", "magic", "notes"]
         assert runner_input["required_mcp_servers"] == ["weather-v1.0", "magic"]
-        assert runner_input["enabled_toolsets"] == ["terminal", "weather-v1.0", "search", "magic", "memory"]
+        assert runner_input["enabled_toolsets"] == ["terminal", "weather-v1.0", "search", "magic", "notes"]
         mcp_servers = yaml.safe_load(runner_input["config_yaml"])["mcp_servers"]
         assert mcp_servers["weather-v1.0"] == {
             "url": "http://resources:8000/mcp",
@@ -655,13 +655,13 @@ class TestSanity:
             "tools": {"resources": False, "prompts": False},
         }
         # An SSE grant names its transport, or Hermes would try streamable HTTP at the URL first.
-        assert mcp_servers["memory"] == {
-            "url": "http://m:9000/sse",
-            "headers": {"X-Memory": "m"},
+        assert mcp_servers["notes"] == {
+            "url": "http://n:9000/sse",
+            "headers": {"X-Notes": "n"},
             "transport": "sse",
             "tools": {"resources": False, "prompts": False},
         }
-        assert set(mcp_servers) == {"weather-v1.0", "search", "magic", "memory"}
+        assert set(mcp_servers) == {"weather-v1.0", "search", "magic", "notes"}
         # Verifiers see Gym's MCP naming, not Hermes'.
         assert [item.name for item in response.output if item.type == "function_call"] == [
             "mcp__weather-v1.0__get_weather"
