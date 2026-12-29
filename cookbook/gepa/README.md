@@ -58,33 +58,28 @@ The recipe connects GEPA to NeMo Gym through an evaluator in [optimize.py](optim
 
    and a separate held-out comparison.
 
-To reuse the pattern, supply an evaluator that places candidates in your task input
-and returns scores and useful feedback. NeMo Gym runs the tasks; GEPA controls the search.
-To use an existing Gym benchmark, load its tasks with `plan_benchmark(...)`, define
-separate train/validation/test sets, and adapt baseline and candidate placement and
-evaluator feedback to that benchmark.
+One `TaskRunner` reuses copied train and validation rows. Sequential candidate placement
+leaves GEPA's examples unchanged. Finite, unmasked graded rewards pass through, including
+wrong-answer zero. Gym's model attribution counts policy-caused failures as zero with their
+reason in feedback, subject to source, delivery, stage, status, and grade checks. Known
+setup/authentication errors, provider errors, and verification faults are not model zeros.
+Stage-less kinds rely on correct producer tagging because the adapter may omit evidence.
 
-Finite, unmasked graded rewards pass through unchanged, including wrong-answer zero;
-zero is never retried. As a recipe convention, explicitly identified policy context-limit,
-confirmed policy-response timeout, budget-limit, and malformed-output failures count as
-wrong (zero), with their kind and reason in reflection feedback. Setup/authentication errors,
-unsupported parameters, provider outages, judge faults, and ambiguous failures are not model zeros.
-Masked, missing, nonfinite, or conflicting grades stop the search with diagnostics.
-Stage-less policy-specific kinds rely on correct producer tagging: the outcome adapter
-may omit stage and other evidence.
+Masked, nonfinite, ungraded, and infrastructure outcomes receive up to three whole-episode
+attempts; explicit terminal failures stop early. This retry convention is specific to this
+stateless, single-turn dates benchmark and its exact-match verifier, with no environment
+tools. Stateful or judge-backed reuse needs its own safe episode/regrading policy. Each
+attempt closes its HTTP pools on their owning loop before another attempt or reflection.
 
-Only a nonterminal collector refused-connection or connect-timeout failure confirmed
-`not_sent` is retried, once after one second, with the same candidate and task.
-DNS, TLS, and unidentified connector faults stop. Each `TaskRunner` call already retries
-refused connections for up to 60 seconds and dropped calls twice; the extra attempt can
-therefore add another 60-second connection window. Delivered or possibly delivered failures
-(including provider 503s) stop; replay could duplicate an episode. Judge failures need
-saved-answer regrading, which this recipe does not implement. Retry history stays in feedback
-or the final error. Adapt these explicit boundaries when using another benchmark; reporting
-classification alone does not authorize scoring or replay. GEPA's evaluation cache is
-disabled because version 0.1.4 can reuse train entries during validation. Use a
-fresh output directory for each search; resuming a partial search is not supported.
-An aborted search does not export `best_prompt.yaml` or `search_history.json`.
+GEPA's own evaluation cache and `run_dir` checkpointing handle reruns in the same output
+directory. In version 0.1.4, seed validation is requested before loading the engine
+checkpoint; its disk cache can reuse completed evaluations. This does not guarantee exact
+partial-work or in-flight proposal recovery. **Known upstream limitation:** GEPA 0.1.4's
+positional cache IDs can collide between train and validation, so cached validation scores
+may be wrong. This recipe retains that native behavior. There is no custom cache, resume
+manifest, or configuration validation; use a fresh directory after changing tasks or
+model/verifier settings. Standard pickle is selected explicitly, without requiring the
+optional `cloudpickle` package.
 
 ## Run
 
@@ -243,7 +238,7 @@ gym eval compare \
 
 ### Recorded results
 
-A fresh run of the current cache-disabled recipe used `gpt-6.1-terra` as the
+A prior run with GEPA evaluation caching disabled used `gpt-6.1-terra` as the
 policy and `gpt-6.1-sol` for reflection, with GEPA 0.1.4. Search used the full
 48-task train and 48-task validation sets. GEPA made three proposals and 114
 evaluator calls: two full 48-task validation evaluations and 18 train evaluations
@@ -278,9 +273,36 @@ and policy definition. The commands above include the flags used successfully.
 This is a deliberately constructed synthetic example: the baseline prompt omits
 the day-first rule used by the verifier, and 36 of the 48 test tasks are ambiguous
 slash dates. Recovering that missing convention can therefore produce a large
-gain. This run demonstrates the current optimization workflow; it does not
-establish general performance.
+gain. These historical results predate the restored native-cache configuration;
+they do not validate its cached scores or establish general performance.
 
-## Next steps
+## Adapt it
 
-TODO: Add links to related cookbook recipes as more recipes become available.
+- **Choose the data to optimize against.**
+  - **Use your own data or evaluation set.** Split it into train, validation, and
+    held-out test sets. Replace benchmark planning with your prepared task rows,
+    pass the train and validation lists to GEPA, and write an evaluator that uses
+    `TaskRunner` to return a score plus useful feedback. No benchmark registration
+    is required.
+  - **Use a Gym benchmark.**
+    - **Have a benchmark?** Load its tasks with `plan_benchmark(...)` and load its
+      baseline prompt. Define separate train/validation/test sets, and adapt
+      baseline and candidate placement and evaluator feedback to that benchmark.
+    - **Want to add one?** Follow the
+      [benchmark setup guide](../../fern/versions/latest/pages/contribute/environments/adding-a-benchmark.mdx),
+      then use this recipe.
+
+  This recipe covers JSONL rows today. For either data option,
+  `place_candidate` assumes an existing system message at
+  `task_input.responses_create_params.input`. Task folders need the candidate
+  placed in each task's input consumed by its environment server and agent harness;
+  changing only the benchmark name does not implement that adaptation. See
+  [#7448](https://github.com/NVIDIA-NeMo/Gym/issues/7448).
+- **Match feedback and failure handling to your task.** Preserve task identity and
+  verifier settings, keep expected answers out of policy and reflection inputs,
+  and leave GEPA's example rows unchanged when placing candidates.
+- **Configure models and search.** Set the policy CLI flags and reflection model
+  in `config.yaml`, then adjust the objective and proposal budget in `optimize.py`.
+  Use a fresh output directory for each search. Compare the baseline and frozen
+  selection on the same held-out tasks, inspecting failures, masks, and coverage
+  alongside reward before claiming a gain.

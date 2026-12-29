@@ -7,7 +7,6 @@ import asyncio
 import json
 import math
 from copy import deepcopy
-from dataclasses import asdict
 from pathlib import Path
 
 import yaml
@@ -15,6 +14,7 @@ from gepa.optimize_anything import EngineConfig, GEPAConfig, ReflectionConfig, o
 
 from nemo_gym.client import ModelServerClient, close_global_aiohttp_client
 from nemo_gym.config import BaseServerConfig
+from nemo_gym.core import FailureClass, classify_failure
 from nemo_gym.data import load_prompt_config
 from nemo_gym.environment import TaskRunner, plan_benchmark
 
@@ -31,89 +31,60 @@ def place_candidate(candidate: str, row: dict[str, object]) -> dict[str, object]
     return placed
 
 
-async def evaluate_task(
-    row: dict[str, object], *, registry_server: BaseServerConfig
-) -> tuple[float, dict[str, object]]:
-    """Score one candidate/task, retrying only a confirmed never-sent episode once."""
-    retried_failures = []
-    for attempt in range(2):
-        try:
-            task = TaskRunner([deepcopy(row)], registry_server=registry_server)
-            outcome = await task.run_task(row["task_id"]["task_id"])
-        except Exception as error:
-            if retried_failures:
-                error.add_note(
-                    f"Task {row['task_id']}, attempt {attempt + 1}/2; previous retries={retried_failures!r}"
-                )
-            raise
-        finally:
-            # Release owner-loop pools before backoff, reflection, or exception propagation.
-            await close_global_aiohttp_client()
-        score, failure = outcome.reward, outcome.failure
-        diagnostic = (
-            f"Task {row['task_id']} has no valid score after {attempt + 1}/2 attempts: {outcome!r}; "
-            f"previous retries={retried_failures!r}. Check deployment/settings and failure cause; "
-            "verification faults need saved-answer regrading, not a fresh policy answer."
-        )
-        if outcome.masked or (score is not None and not math.isfinite(score)):
-            raise RuntimeError(diagnostic)
-        feedback = {"input": outcome.prompt, "output": outcome.output, "reward": score}
-        if retried_failures:
-            feedback["retried_failures"] = retried_failures
-        if failure is not None:
-            feedback["failure"] = asdict(failure)
-
-        if failure is None and score is not None:
-            return score, feedback  # A measured wrong-answer zero is final too.
-        # Only these explicit policy outcomes permit zero; known non-agent stages/statuses veto it.
-        if (
-            failure is not None
-            and failure.kind
-            in {"model_context_limit", "model_policy_response_timeout", "agent_limit", "agent_invalid_output"}
-            and failure.source == "environment"
-            and failure.delivery == "delivered"
-            and failure.stage in (None, "agent")
-            and failure.http_status is None
-            and score in (None, 0.0)
-        ):
-            return 0.0, {**feedback, "reward": 0.0}
-        # Replay only a confirmed never-sent connector failure, within the one-retry budget.
-        if (
-            failure is not None
-            and failure.kind == "agent_request_failed"
-            and failure.exception_type in ("ClientConnectorError", "ConnectionTimeoutError")
-            and failure.source == "collector"
-            and failure.delivery == "not_sent"
-            and not failure.terminal
-            and failure.stage is None
-            and failure.http_status is None
-            and score is None
-            and attempt == 0
-        ):
-            retried_failures.append(asdict(failure))
-            await asyncio.sleep(1.0)
-            continue
-        raise RuntimeError(diagnostic)
-
-
 def optimize(*, output_dir: Path, registry_server: BaseServerConfig) -> Path:
-    """Run up to three GEPA proposals and save the selected prompt and search result.
-
-    Policy and reflection calls use the running Gym deployment at ``registry_server``.
-    """
+    """Run up to three GEPA proposals using policy and reflection models from Gym."""
     prompt = load_prompt_config(str(_PROMPT))
     if prompt.system is None:
         raise ValueError("prompt.yaml must contain a system prompt")
     planned = plan_benchmark("house_style_dates/search")
     train = [row for row in planned.rows if row["task_input"]["split"] == "train"]
     validation = [row for row in planned.rows if row["task_input"]["split"] == "validation"]
-    output_dir.mkdir(parents=True)  # A fresh search avoids accidentally resuming GEPA state.
+    runner_rows = deepcopy(train + validation)
+    task = TaskRunner(runner_rows, registry_server=registry_server)
+    rows_by_id = {row["task_id"]["task_id"]: row for row in runner_rows}
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     with asyncio.Runner() as loop:
 
         def evaluate(candidate: str, example: dict[str, object]) -> tuple[float, dict[str, object]]:
-            row = place_candidate(candidate, example)
-            return loop.run(evaluate_task(row, registry_server=registry_server))
+            task_id = example["task_id"]["task_id"]
+            # TaskRunner retains these row mappings. Only sequential evaluations may replace their inputs;
+            # keep GEPA's examples unchanged so its evaluation cache remains keyed by the original task.
+            rows_by_id[task_id]["task_input"] = place_candidate(candidate, example)["task_input"]
+            # Whole-episode retries are specific to this stateless, tool-free dates benchmark.
+            for attempt in range(3):
+                try:
+                    outcome = loop.run(task.run_task(task_id))
+                finally:
+                    # Close on the owner loop before another attempt or GEPA reflection.
+                    loop.run(close_global_aiohttp_client())
+                score = outcome.reward
+                feedback = {"input": outcome.prompt, "output": outcome.output, "reward": score}
+                failure = outcome.failure
+                valid_grade = not outcome.masked and (score is None or math.isfinite(score))
+                if valid_grade and failure is None and score is not None:
+                    return score, feedback
+                if (
+                    valid_grade
+                    and failure is not None
+                    and failure.source == "environment"
+                    and failure.delivery == "delivered"
+                    and failure.stage in (None, "agent")
+                    and failure.http_status is None
+                    and failure.kind not in {"model_request_error", "provider_oom_killed"}
+                    and score in (None, 0.0)
+                    and classify_failure(
+                        failure_kind=failure.kind, stage=failure.stage, http_status=failure.http_status
+                    )
+                    is FailureClass.MODEL
+                ):
+                    return 0.0, {**feedback, "reward": 0.0, "error": failure.reason or failure.kind}
+                if failure is not None and failure.terminal:
+                    break
+            raise RuntimeError(
+                f"Task {task_id} has no valid score after {attempt + 1} attempts: "
+                f"score={score!r}, masked={outcome.masked}, failure={outcome.failure!r}"
+            )
 
         try:
             with ModelServerClient("reflection_model", head_server=registry_server) as reflect:
@@ -129,8 +100,8 @@ def optimize(*, output_dir: Path, registry_server: BaseServerConfig) -> Path:
                             parallel=False,
                             max_candidate_proposals=3,
                             run_dir=str(output_dir),
-                            # GEPA 0.1.4 cache IDs collide across train and validation.
-                            cache_evaluation=False,
+                            cache_evaluation=True,
+                            use_cloudpickle=False,
                         ),
                         reflection=ReflectionConfig(reflection_lm=reflect),
                     ),

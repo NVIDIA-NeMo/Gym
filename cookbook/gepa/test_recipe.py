@@ -5,7 +5,6 @@
 
 import asyncio
 import json
-import socket
 from collections.abc import Iterator
 from contextlib import nullcontext
 from copy import deepcopy
@@ -90,7 +89,7 @@ def test_optimizer_separates_train_validation_and_excludes_held_out_tasks(
     def runner(selected: list[dict[str, object]], *, registry_server: BaseServerConfig) -> SimpleNamespace:
         assert registry_server == registry
         by_id = {row["task_id"]["task_id"]: row for row in selected}
-        assert len(by_id) == 1
+        assert len(by_id) == len(expected["train"] | expected["validation"])
         assert set(by_id) <= expected["train"] | expected["validation"]
 
         async def run_task(task_id: str) -> RolloutOutcome:
@@ -102,7 +101,7 @@ def test_optimizer_separates_train_validation_and_excludes_held_out_tasks(
 
     def search(*, dataset, valset, evaluator, **kwargs) -> SimpleNamespace:
         assert kwargs["config"].engine.max_candidate_proposals == 3
-        assert kwargs["config"].engine.cache_evaluation is False
+        assert kwargs["config"].engine.cache_evaluation is True
         assert {row["task_id"]["task_id"] for row in dataset} == expected["train"]
         assert {row["task_id"]["task_id"] for row in valset} == expected["validation"]
         for example in dataset + valset:
@@ -255,7 +254,7 @@ def test_reflection_uses_model_server_client_and_closes_both_event_loops(
         assert reflect("first reflection") == "proposed prompt"
         reflection_sessions.append(get_global_aiohttp_client())
         # Rebinding after reflection must leave evaluation on a live session.
-        evaluator("candidate", valset[0])
+        evaluator("second candidate", valset[0])
         if failure == "no_message":
             reflection_server.body = {"output": [], "status": "incomplete"}
         elif failure == "http":
@@ -267,7 +266,7 @@ def test_reflection_uses_model_server_client_and_closes_both_event_loops(
         if failure == "search":
             raise RuntimeError("search failed")
         fail_evaluation = failure == "evaluation"
-        evaluator("candidate", valset[0])
+        evaluator("third candidate", valset[0])
         return SimpleNamespace(best_candidate="candidate", to_dict=lambda: {})
 
     monkeypatch.setattr(optimizer_module, "TaskRunner", runner)
@@ -387,10 +386,10 @@ def test_real_gepa_selects_and_exports_the_prompt(
 @pytest.mark.parametrize(
     "outcome,diagnostic",
     [
-        (RolloutOutcome(reward=None), "reward=None"),
-        (RolloutOutcome(reward=float("nan")), "reward=nan"),
-        (RolloutOutcome(reward=float("inf")), "reward=inf"),
-        (RolloutOutcome(reward=float("-inf")), "reward=-inf"),
+        (RolloutOutcome(reward=None), "score=None"),
+        (RolloutOutcome(reward=float("nan")), "score=nan"),
+        (RolloutOutcome(reward=float("inf")), "score=inf"),
+        (RolloutOutcome(reward=float("-inf")), "score=-inf"),
         (RolloutOutcome(reward=0.0, masked=True), "masked=True"),
         (
             RolloutOutcome(
@@ -448,7 +447,7 @@ def test_ungraded_scores_abort_and_close_the_client(
             registry_server=BaseServerConfig(host="127.0.0.1", port=11000),
         )
     assert diagnostic in str(raised.value)
-    assert len(sessions) == 1 and all(session.closed for session in sessions)
+    assert len(sessions) == 3 and all(session.closed for session in sessions)
     assert not (output / "best_prompt.yaml").exists()
 
 
@@ -468,7 +467,7 @@ def small_plan(monkeypatch: pytest.MonkeyPatch, optimizer_module: ModuleType) ->
 
 
 @pytest.mark.usefixtures("small_plan")
-def test_fresh_runners_place_candidates_without_mutating_tasks(
+def test_shared_runner_places_candidates_without_mutating_tasks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, optimizer_module: ModuleType
 ) -> None:
     planned = optimizer_module.plan_benchmark("house_style_dates/search")
@@ -518,9 +517,9 @@ def test_fresh_runners_place_candidates_without_mutating_tasks(
     monkeypatch.setattr(optimizer_module, "ModelServerClient", lambda *args, **kwargs: nullcontext(lambda p: "unused"))
     optimizer_module.optimize(output_dir=tmp_path / "search", registry_server=registry)
 
-    assert len(runners) == 3
-    assert [runner.task_ids() for runner in runners] == [["2"], ["0"], ["2"]]
-    assert config_reads == [registry] * 3
+    assert len(runners) == 1
+    assert runners[0].task_ids() == ["2", "0", "1"]
+    assert config_reads == [registry]
     assert [row["task_id"]["task_id"] for row in dispatched] == ["2", "0", "2"]
     assert [row["task_input"]["responses_create_params"]["input"][0]["content"] for row in dispatched] == [
         candidate,
@@ -564,13 +563,7 @@ def failure_case(
     small_plan: None,
 ) -> SimpleNamespace:
     """Exercise evaluator decisions with typed outcomes and real pooled HTTP connections."""
-    state = SimpleNamespace(outcomes=[], calls=[], sessions=[], feedback=None, backoffs=[])
-    original_sleep = asyncio.sleep
-
-    async def backoff(delay: float) -> None:
-        assert all(session.closed for session in state.sessions)
-        state.backoffs.append(delay)
-        await original_sleep(0)
+    state = SimpleNamespace(outcomes=[], calls=[], sessions=[], feedback=None)
 
     def runner(rows: list[dict[str, object]], *, registry_server: BaseServerConfig) -> SimpleNamespace:
         async def run_task(task_id: str) -> RolloutOutcome:
@@ -579,7 +572,7 @@ def failure_case(
             state.sessions.append(session)
             async with session.get(f"http://{registry_server.host}:{registry_server.port}/") as reply:
                 await reply.read()
-            result = state.outcomes.pop(0)
+            result = state.outcomes.pop(0) if len(state.outcomes) > 1 else state.outcomes[0]
             if isinstance(result, BaseException):
                 raise result
             return result
@@ -604,7 +597,6 @@ def failure_case(
 
     monkeypatch.setattr(optimizer_module, "TaskRunner", runner)
     monkeypatch.setattr(optimizer_module, "optimize_anything", search)
-    monkeypatch.setattr(optimizer_module.asyncio, "sleep", backoff)
     state.run = run
     return state
 
@@ -635,26 +627,22 @@ def policy_failure(kind: str, **overrides: object) -> TaskFailure:
     )
 
 
-def test_never_sent_failure_retries_exact_candidate_task_then_reflects(failure_case: SimpleNamespace) -> None:
+def test_date_failure_retries_exact_candidate_task_then_reflects(failure_case: SimpleNamespace) -> None:
     failure_case.run(RolloutOutcome(reward=None, failure=never_sent()), RolloutOutcome(reward=0.25))
     assert failure_case.score == 0.25
     assert failure_case.calls[0] == failure_case.calls[1]
-    assert failure_case.backoffs == [1.0]
     assert failure_case.sessions[0] is not failure_case.sessions[1]
-    (previous,) = failure_case.feedback["retried_failures"]
-    assert previous["kind"] == "agent_request_failed" and previous["delivery"] == "not_sent"
-    assert "refused" in previous["reason"]
 
 
-def test_never_sent_retry_budget_exhausts_with_both_causes(failure_case: SimpleNamespace) -> None:
-    with pytest.raises(RuntimeError, match="after 2/2 attempts") as error:
+def test_three_date_attempts_exhaust_without_a_score(failure_case: SimpleNamespace) -> None:
+    with pytest.raises(RuntimeError, match="after 3 attempts") as error:
         failure_case.run(
             RolloutOutcome(reward=None, failure=never_sent(reason="first refusal")),
             RolloutOutcome(reward=None, failure=never_sent(reason="second refusal")),
+            RolloutOutcome(reward=None, failure=never_sent(reason="third refusal")),
         )
-    assert "first refusal" in str(error.value) and "second refusal" in str(error.value)
-    assert failure_case.calls[0] == failure_case.calls[1]
-    assert failure_case.backoffs == [1.0]
+    assert "third refusal" in str(error.value)
+    assert failure_case.calls[0] == failure_case.calls[1] == failure_case.calls[2]
     assert failure_case.feedback is None
 
 
@@ -663,11 +651,18 @@ def test_finite_grade_including_wrong_answer_zero_is_final(failure_case: SimpleN
     failure_case.run(RolloutOutcome(reward=reward, prompt="question", output="answer"))
     assert failure_case.score == reward
     assert failure_case.feedback == {"input": "question", "output": "answer", "reward": reward}
-    assert not failure_case.backoffs
 
 
 @pytest.mark.parametrize(
-    "kind", ["model_context_limit", "model_policy_response_timeout", "agent_limit", "agent_invalid_output"]
+    "kind",
+    [
+        "model_context_limit",
+        "model_policy_response_timeout",
+        "agent_limit",
+        "agent_invalid_output",
+        "agent_timeout",
+        "malformed_answer",
+    ],
 )
 @pytest.mark.parametrize("stage", [None, "agent"])
 def test_explicit_model_failures_count_once_with_diagnostics(
@@ -675,16 +670,13 @@ def test_explicit_model_failures_count_once_with_diagnostics(
 ) -> None:
     failure_case.run(RolloutOutcome(reward=None, failure=policy_failure(kind, stage=stage), output="partial answer"))
     assert failure_case.score == 0.0
-    assert failure_case.feedback["failure"]["kind"] == kind
-    assert failure_case.feedback["failure"]["reason"] == "specific policy outcome"
+    assert failure_case.feedback["error"] == "specific policy outcome"
     assert failure_case.feedback["output"] == "partial answer"
-    assert not failure_case.backoffs
 
 
 @pytest.mark.parametrize(
     "outcome",
     [
-        RolloutOutcome(reward=None, failure=never_sent(terminal=True)),
         RolloutOutcome(reward=None, failure=never_sent(exception_type=None)),
         RolloutOutcome(reward=None, failure=never_sent(exception_type="ClientConnectorDNSError")),
         RolloutOutcome(reward=None, failure=never_sent(exception_type="ClientConnectorCertificateError")),
@@ -703,7 +695,6 @@ def test_explicit_model_failures_count_once_with_diagnostics(
         RolloutOutcome(reward=None, failure=policy_failure("provider_oom_killed")),
         RolloutOutcome(reward=None, failure=policy_failure("unknown")),
         RolloutOutcome(reward=None, failure=policy_failure("")),
-        RolloutOutcome(reward=None, failure=policy_failure("agent_timeout")),
         RolloutOutcome(reward=None, failure=policy_failure("model_server_queue_timeout")),
         RolloutOutcome(
             reward=None, failure=policy_failure("judge_failed", stage="verification"), output="saved answer"
@@ -717,49 +708,13 @@ def test_explicit_model_failures_count_once_with_diagnostics(
         RolloutOutcome(reward=1.0, failure=policy_failure("agent_limit")),
     ],
 )
-def test_faults_and_conflicting_contracts_neither_score_nor_replay(
+def test_inconclusive_faults_retry_three_times_without_scoring(
     failure_case: SimpleNamespace, outcome: RolloutOutcome
 ) -> None:
-    with pytest.raises(RuntimeError, match="no valid score after 1/2 attempts") as error:
+    with pytest.raises(RuntimeError, match="no valid score after 3 attempts") as error:
         failure_case.run(outcome)
     assert outcome.failure.kind in str(error.value)
-    assert not failure_case.backoffs
-    assert failure_case.feedback is None
-
-
-@pytest.mark.parametrize("during_construction", [False, True])
-def test_exception_after_retry_closes_pool_and_preserves_history(
-    failure_case: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-    optimizer_module: ModuleType,
-    during_construction: bool,
-) -> None:
-    original = ValueError("broken producer")
-    runner = optimizer_module.TaskRunner
-
-    def construct(*args, **kwargs):
-        if failure_case.calls:
-            failure_case.sessions.append(get_global_aiohttp_client())
-            raise original
-        return runner(*args, **kwargs)
-
-    if during_construction:
-        monkeypatch.setattr(optimizer_module, "TaskRunner", construct)
-    with pytest.raises(ValueError, match="broken producer") as error:
-        failure_case.run(RolloutOutcome(reward=None, failure=never_sent(reason="first refusal")), original)
-    assert error.value is original
-    assert error.value.args == ("broken producer",)
-    (note,) = error.value.__notes__
-    assert "first refusal" in note and "agent_request_failed" in note and "not_sent" in note
-    assert "Task {'taskset': 'dates', 'task_id': '2'}" in note and "attempt 2/2" in note
-    assert "fixed candidate" not in note
-    traceback = error.value.__traceback__
-    while traceback.tb_next is not None:
-        traceback = traceback.tb_next
-    assert traceback.tb_frame.f_code.co_name == ("construct" if during_construction else "run_task")
-    assert all(session.closed for session in failure_case.sessions)
-    assert len(failure_case.sessions) == 2
-    assert failure_case.backoffs == [1.0]
+    assert len(failure_case.calls) == 3
     assert failure_case.feedback is None
 
 
@@ -771,7 +726,6 @@ def test_first_attempt_exception_is_unchanged(failure_case: SimpleNamespace) -> 
     assert not hasattr(original, "__notes__")
     assert all(session.closed for session in failure_case.sessions)
     assert len(failure_case.sessions) == 1
-    assert not failure_case.backoffs
 
 
 @pytest.mark.parametrize("after_retry", [False, True])
@@ -784,7 +738,6 @@ def test_cancellation_propagates_and_closes_pools(failure_case: SimpleNamespace,
     assert not hasattr(original, "__notes__")
     assert len(failure_case.sessions) == (2 if after_retry else 1)
     assert all(session.closed for session in failure_case.sessions)
-    assert failure_case.backoffs == ([1.0] if after_retry else [])
 
 
 @pytest.mark.parametrize(
@@ -811,17 +764,13 @@ def test_reporting_class_is_not_recipe_scoring_permission(
 
 
 @pytest.mark.usefixtures("small_plan")
-def test_real_task_runner_proves_never_sent_before_recipe_replay(
+def test_real_task_runner_retries_masked_date_result_with_one_configuration_read(
     monkeypatch: pytest.MonkeyPatch,
     optimizer_module: ModuleType,
     reflection_server: SimpleNamespace,
+    tmp_path: Path,
 ) -> None:
-    # Shorten the EXISTING connector window on CPU; keep real collector delivery evidence.
-    monkeypatch.setattr("nemo_gym.environment.in_process.task_runner._CONNECT_GRACE_S", 0.01)
-    with socket.socket() as reserved:
-        reserved.bind(("127.0.0.1", 0))
-        unused_port = reserved.getsockname()[1]
-    server = {"host": "127.0.0.1", "port": unused_port, "name": "dates_environment"}
+    server = {"host": "127.0.0.1", "port": reflection_server.registry.port, "name": "dates_environment"}
     reflection_server.config = {
         "environment_server_routes": {"dates": "dates_environment"},
         "dates_environment": {"environment_servers": {"single_agent_turn": server}},
@@ -829,24 +778,127 @@ def test_real_task_runner_proves_never_sent_before_recipe_replay(
     reflection_server.episodes = []
     observed = []
 
-    class ObservedRunner(TaskRunner):
+    class MaskedFirstRunner(TaskRunner):
         async def run_task(self, task_id: str) -> RolloutOutcome:
             outcome = await super().run_task(task_id)
             observed.append(outcome)
-            # The next attempt gets a fresh runner and reads the recovered route.
-            server["port"] = reflection_server.registry.port
-            return outcome
+            return RolloutOutcome(reward=outcome.reward, masked=len(observed) == 1)
 
-    monkeypatch.setattr(optimizer_module, "TaskRunner", ObservedRunner)
-    row = optimizer_module.plan_benchmark("house_style_dates/search").rows[0]
-    with asyncio.Runner() as loop:
-        score, feedback = loop.run(optimizer_module.evaluate_task(row, registry_server=reflection_server.registry))
-    first, recovered = observed
-    assert first.reward is None
-    assert first.failure.kind == "agent_request_failed"
-    assert first.failure.delivery == "not_sent" and first.failure.source == "collector"
-    assert first.failure.exception_type == "ClientConnectorError"
-    assert score == recovered.reward == 0.5
-    assert feedback["retried_failures"][0]["delivery"] == "not_sent"
-    assert len(reflection_server.episodes) == 1  # The refused attempt could not start an episode.
+    def search(*, evaluator, valset, **kwargs):
+        assert evaluator("candidate", valset[0])[0] == 0.5
+        return SimpleNamespace(best_candidate="candidate", to_dict=lambda: {})
+
+    monkeypatch.setattr(optimizer_module, "ModelServerClient", lambda *a, **kw: nullcontext(None))
+    monkeypatch.setattr(optimizer_module, "TaskRunner", MaskedFirstRunner)
+    monkeypatch.setattr(optimizer_module, "optimize_anything", search)
+    optimizer_module.optimize(output_dir=tmp_path / "search", registry_server=reflection_server.registry)
+    assert len(observed) == len(reflection_server.episodes) == 2
+    assert reflection_server.paths.count("/global_config_dict_yaml") == 1
     assert not is_global_aiohttp_client_setup()
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        (RolloutOutcome(reward=0.0, masked=True), RolloutOutcome(reward=None)),
+        (RolloutOutcome(reward=float("nan")), RolloutOutcome(reward=float("inf"))),
+        (
+            RolloutOutcome(reward=None, failure=policy_failure("model_request_error", http_status=503)),
+            RolloutOutcome(reward=None, failure=policy_failure("judge_failed", stage="verification")),
+        ),
+    ],
+)
+def test_third_date_attempt_can_recover(
+    failure_case: SimpleNamespace, first: RolloutOutcome, second: RolloutOutcome
+) -> None:
+    failure_case.run(first, second, RolloutOutcome(reward=0.0))
+    assert failure_case.score == 0.0
+    assert len(failure_case.calls) == 3
+    assert failure_case.calls[0] == failure_case.calls[1] == failure_case.calls[2]
+
+
+def test_terminal_infrastructure_failure_stops_without_model_zero(failure_case: SimpleNamespace) -> None:
+    with pytest.raises(RuntimeError, match="after 1 attempts"):
+        failure_case.run(RolloutOutcome(reward=None, failure=never_sent(terminal=True)))
+    assert len(failure_case.calls) == 1
+    assert failure_case.feedback is None
+
+
+@pytest.mark.usefixtures("small_plan")
+@pytest.mark.parametrize("after_checkpoint", [False, True])
+def test_real_gepa_native_cache_and_checkpoint_after_interruption(
+    monkeypatch: pytest.MonkeyPatch,
+    optimizer_module: ModuleType,
+    reflection_server: SimpleNamespace,
+    tmp_path: Path,
+    after_checkpoint: bool,
+) -> None:
+    from gepa.core.state import GEPAState
+
+    records, sessions, loads = [], [], []
+    interrupt = not after_checkpoint
+
+    def runner(rows, **kwargs):
+        by_id = {row["task_id"]["task_id"]: row for row in rows}
+
+        async def run_task(task_id):
+            nonlocal interrupt
+            candidate = by_id[task_id]["task_input"]["responses_create_params"]["input"][0]["content"]
+            records.append((task_id, candidate))
+            sessions.append(get_global_aiohttp_client())
+            async with sessions[-1].get(
+                f"http://{reflection_server.registry.host}:{reflection_server.registry.port}/"
+            ) as r:
+                await r.read()
+            if interrupt and len(records) == 2:
+                interrupt = False
+                raise RuntimeError("interrupted unfinished evaluation")
+            return RolloutOutcome(reward=0.5, prompt="date", output="normalized date")
+
+        return SimpleNamespace(run_task=run_task)
+
+    reflection_interrupted = False
+    reflector = optimizer_module.ModelServerClient
+
+    class InterruptingReflector(reflector):
+        def __call__(self, prompt, **params):
+            nonlocal reflection_interrupted
+            if after_checkpoint and not reflection_interrupted:
+                reflection_interrupted = True
+                raise KeyboardInterrupt("interrupted proposal after checkpoint")
+            return super().__call__(prompt, **params)
+
+    monkeypatch.setattr(optimizer_module, "ModelServerClient", InterruptingReflector)
+    original_load = GEPAState.load
+
+    def load(path):
+        loads.append(path)
+        return original_load(path)
+
+    monkeypatch.setattr(GEPAState, "load", load)
+    monkeypatch.setattr(optimizer_module, "TaskRunner", runner)
+    engine = optimizer_module.EngineConfig
+    monkeypatch.setattr(optimizer_module, "EngineConfig", lambda **kw: engine(**{**kw, "max_candidate_proposals": 1}))
+    output = tmp_path / "resume"
+    with pytest.raises(KeyboardInterrupt if after_checkpoint else RuntimeError, match="interrupted"):
+        optimizer_module.optimize(output_dir=output, registry_server=reflection_server.registry)
+    checkpoint = output / "gepa_state.bin"
+    assert checkpoint.exists() == after_checkpoint
+    assert len(list((output / "fitness_cache").glob("*.pkl"))) >= 1
+    assert not (output / "best_prompt.yaml").exists()
+    first = records[0]
+    unfinished = records[1] if not after_checkpoint else None
+    reflection_server.status = 200
+    best = optimizer_module.optimize(output_dir=output, registry_server=reflection_server.registry)
+    assert best.exists() and checkpoint.exists()
+    assert records.count(first) == 1  # Seed validation is requested before GEPA loads its checkpoint.
+    if unfinished:
+        assert records.count(unfinished) == 2
+    assert bool(loads) == after_checkpoint
+    assert not (output / "completed_evaluations").exists()
+    assert not (output / "run_identity.json").exists()
+    assert all(session.closed for session in sessions)
+    assert not is_global_aiohttp_client_setup()
+    count = len(records)
+    optimizer_module.optimize(output_dir=output, registry_server=reflection_server.registry)
+    assert len(records) == count  # This installed GEPA version reuses these completed native-cache entries.
