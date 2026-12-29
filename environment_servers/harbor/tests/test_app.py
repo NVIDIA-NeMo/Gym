@@ -33,6 +33,7 @@ from environment_servers.harbor.app import (
     HarborEpisodeRequest,
     _split_request_sampling,
     _TurnProgress,
+    counted_verifier_deadline,
 )
 from environment_servers.harbor.sandboxes import SEED_CREATE_GRACE_S, _is_image_pull_failure
 from environment_servers.harbor.tests.conftest import (
@@ -78,7 +79,14 @@ from environment_servers.harbor.verifier import (
 from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcomePolicyConfig, ModelSidecarConfig, OutcomeAction
 from nemo_gym.client import ServerClient
 from nemo_gym.config import AggregateMetricsRequest
-from nemo_gym.core import ModelCallSampling, NgFailureEvent, RequestFailureLog, encode_model_sampling, failure_kinds
+from nemo_gym.core import (
+    ModelCallSampling,
+    NgFailureEvent,
+    RequestFailureLog,
+    encode_model_sampling,
+    failure_kinds,
+    is_policy_counted_zero,
+)
 from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION
 from nemo_gym.data.tasks.harbor import (
     BUILT_IMAGES_FILE,
@@ -2176,6 +2184,17 @@ class TestVerify:
         assert event.operation == SCORED_DESPITE_FAILURE_OPERATION
         assert event.failure_kind == result.failure_kind
         assert event.failure_reason == result.failure_reason
+        # The measured zero is recorded as the row's decision, classified as a verification-stage failure.
+        row = result.model_dump(mode="json")
+        assert (row["failure_outcome_action"], row["failure_outcome_attribution"]) == ("count_as_zero", "evaluation")
+        assert is_policy_counted_zero(row)
+
+    def test_only_an_unmasked_verifier_deadline_carries_the_counted_zero(self):
+        assert counted_verifier_deadline(
+            {"reward": 0.0, "mask_sample": False, "failure_kind": "harbor:missing_reward"}
+        ) == {"reward": 0.0, "mask_sample": False, "failure_kind": "harbor:missing_reward"}
+        masked = {"reward": 0.0, "mask_sample": True, "failure_kind": "harbor:verifier_timeout"}
+        assert counted_verifier_deadline(masked) == masked
 
     async def test_reward_written_before_the_kill_still_counts(self, tmp_path, monkeypatch):
         sandbox = FakeSandbox(

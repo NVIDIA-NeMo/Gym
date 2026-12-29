@@ -859,6 +859,8 @@ async def test_a_later_turn_whose_verifier_times_out_counts_as_zero_in_the_mean(
     assert sum(path.endswith("/v1/responses") for path in server.server_client.paths()) == 2
     assert result.failure_kind == "harbor:verifier_timeout"
     assert result.failure_reason.startswith("turn 'build': test.sh exceeded [verifier].timeout_sec=")
+    # The single-turn decision is not applied to a roll-up, whose reward the other turns also make.
+    assert result.failure_outcome_action is None and result.failure_outcome_attribution is None
 
 
 async def test_a_turn_without_a_reward_file_ends_the_episode_measured(tmp_path, monkeypatch):
