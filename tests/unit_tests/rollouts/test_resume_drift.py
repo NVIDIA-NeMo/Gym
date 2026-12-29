@@ -334,6 +334,31 @@ def test_a_changed_agent_time_limit_refuses_the_resume(tmp_path: Path, saved, cu
     assert not resume_drift_path_for(path).exists()
 
 
+def harbor_server_without_override() -> dict:
+    config = harbor_server()
+    del config["harbor"]["environment_servers"]["harbor"]["agent_timeout_sec_override"]
+    return config
+
+
+def test_a_run_saved_before_the_agent_time_limit_resumes_on_its_null_default(tmp_path: Path) -> None:
+    # An older config omits the key; the current one supplies null. Both keep each task's own limit.
+    path, materialized = saved_run(tmp_path, harbor_server_without_override())
+    resumed = current_manifest(tmp_path, harbor_server())
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert validate_resume(path, resumed, materialized) is not None
+    assert not resume_drift_path_for(path).exists() and not caught
+
+
+def test_a_run_saved_before_the_agent_time_limit_refuses_a_set_one(tmp_path: Path) -> None:
+    path, materialized = saved_run(tmp_path, harbor_server_without_override())
+    resumed = current_manifest(tmp_path, harbor_server(agent_timeout_sec_override=21600))
+
+    with pytest.raises(ConfigError, match=r"semantic settings differ: .*harbor\.agent_timeout_sec_override"):
+        validate_resume(path, resumed, materialized)
+
+
 def test_the_same_agent_time_limit_resumes_across_an_episode_timeout_change(tmp_path: Path) -> None:
     path, materialized = saved_run(tmp_path, harbor_server(agent_timeout_sec_override=21600))
     resumed = current_manifest(

@@ -1063,11 +1063,13 @@ def _configuration_identity(
     )
 
 
-# Null defaults a server config once declared and later dropped. Null and absent resolve alike, so a run saved while a
-# config still declared them resumes on the config without them; any other difference keeps the identities apart.
+# Null defaults a server config once declared and later dropped, or added later. Null and absent resolve alike, so a
+# run saved with or without them resumes on the config the other way; any other difference keeps the identities apart.
 # These are the settings whose default is null, so only here a null and an absent setting are the same identity.
 _REMOVED_NULL_DEFAULTS: dict[tuple[str, str], tuple[str, ...]] = {
     ("responses_api_models", "vllm_model"): ("chat_template_kwargs", "sampling_overrides", "extra_body"),
+    # Added with the Harbor agent time limit: null keeps each task's own limit, as a config without the key did.
+    ("environment_servers", "harbor"): ("agent_timeout_sec_override",),
 }
 
 
