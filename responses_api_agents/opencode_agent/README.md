@@ -383,11 +383,12 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   failure (a retryable API error, 429 or 5xx, or a lost connection) and the sandbox still runs and answers
   a command. A model error OpenCode reported itself (an API error, a failure that the model server reported
   inside its reply, or context overflow on a completed turn) is not graded here: it keeps its classified
-  cause (`ng_agent_outcome`) for the Environment Server's outcome policy. A failed run returned here whose last assistant turn ended on a request the model endpoint
-  rejected carries the same classified cause (`model_request_error` with the endpoint's HTTP status) beside
-  `graded_agent_error`, so that policy decides it too: a 400, 413 or 422 is verified by default, any other status
-  fails without verification, and `agent_outcome_policy.by_status_code` overrides either. Anything else stays an
-  execution error and the episode is retried.
+  cause (`ng_agent_outcome`) for the Environment Server's outcome policy. If the endpoint rejected the last
+  request of a failed run returned for grading, the response carries `model_request_error` and the HTTP status
+  alongside `graded_agent_error`. The default policy verifies a 400, 413 or 422 and fails a 401 or 403.
+  `agent_outcome_policy.by_status_code` overrides these actions. A task-folder run that enables
+  `forward_configuration_refusals` reports a 400 for invalid run settings as `model_request_rejected` and skips
+  verification. Other execution errors are retried.
 
 ## Configuration compatibility
 

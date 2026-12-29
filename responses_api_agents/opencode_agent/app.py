@@ -3868,8 +3868,15 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 )
                 raise HTTPException(502, detail, headers=FailureHeader.encode(failure_report_for(unavailable)))
             raise HTTPException(502, detail)
+        # Even with partial work to grade, a rejected model request goes through the outcome policy.
+        # Task-folder runs need its message to distinguish invalid run settings from a malformed tool call.
+        graded_rejection = (
+            graded_error is not None
+            and status == "failed"
+            and self.classify_outcome(native_result).failure_kind == MODEL_REQUEST_ERROR
+        )
         reported_message = None
-        if reported_error and not context_limit:
+        if (reported_error and not context_limit) or (graded_rejection and self._configuration_refusals_forwarded()):
             reported_message = _provider_error_message(native_result["error"])
         response = self._make_session_response(
             state,
@@ -3887,12 +3894,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             response = response.model_copy(
                 update={"metadata": {**(response.metadata or {}), HARNESS_STEP_LIMIT_METADATA_KEY: "true"}}
             )
-        if graded_error is not None:
-            # A graded run is the agent's result, not a provider report. One whose last turn ended on a request the
-            # model endpoint rejected still names that cause and its HTTP status, so the Environment Server's outcome
-            # policy can be told not to verify it; by default a 400, 413 or 422 is verified.
-            if self.classify_outcome(native_result).failure_kind == MODEL_REQUEST_ERROR:
-                return self.report_outcome(response, native_result)
+        if graded_error is not None and not graded_rejection:
             return response
         return self.report_outcome(response, native_result)
 
