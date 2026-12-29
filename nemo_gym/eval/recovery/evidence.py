@@ -38,6 +38,7 @@ from nemo_gym.core.failure_kinds import (
     QUOTA_RESET_REGEX,
 )
 from nemo_gym.data.task_materialization import TASK_ID_FIELDS
+from nemo_gym.data.tasks.harbor.materialize import AGENT_TIMEOUT_METADATA_KEY
 from nemo_gym.eval.recovery.markers import (
     ACCOUNTING_UNKNOWN_PREFIX,
     CANCELLED_FOLLOWUP_MARKER,
@@ -112,6 +113,7 @@ COLLECT_SCRIPT = (
     + f"WALL_TIME_STOP_REASON = {WALL_TIME_STOP_REASON!r}\n"
     + f"ROLLOUT_STOP_MARKER = {ROLLOUT_STOP_MARKER!r}\n"
     + f"AGENT_TIMEOUT = {AGENT_TIMEOUT!r}\n"
+    + f"AGENT_TIMEOUT_METADATA_KEY = {AGENT_TIMEOUT_METADATA_KEY!r}\n"
     + f"UNOBSERVED_CLAIM_REASON = {UNOBSERVED_CLAIM_REASON!r}\n"
     + f"EPISODE_DEADLINE_REASON = {EPISODE_DEADLINE_REASON!r}\n"
     + f"UNREADABLE_CLAIM_REASON = {UNREADABLE_CLAIM_REASON!r}\n"
@@ -864,6 +866,18 @@ def rows(name, skip=0):
                         # The agent's own deadline ended the run, not an operator's stop: that fact alone, never the
                         # rest of the metadata (is_graded_agent_deadline reads it).
                         selected[key].setdefault("metadata", {})["stop_reason"] = WALL_TIME_STOP_REASON
+                    deadline = selected[key].get("metadata") or {}
+                    if (deadline.get("stop_reason") == WALL_TIME_STOP_REASON
+                            or deadline.get("ng_agent_outcome") == json.dumps({"failure_kind": AGENT_TIMEOUT})):
+                        # Beside the deadline, the agent's own time limit its harness echoed (agent_time_limit_s
+                        # reads it as the window): a positive, finite number of seconds, and nothing else.
+                        limit = metadata.get(AGENT_TIMEOUT_METADATA_KEY)
+                        try:
+                            limit = float(limit) if type(limit) in (str, int, float) else None
+                        except ValueError:
+                            limit = None
+                        if limit is not None and math.isfinite(limit) and limit > 0:
+                            deadline[AGENT_TIMEOUT_METADATA_KEY] = limit
                     if answer.get("error") is not None:
                         selected[key]["error"] = {}  # Presence only; diagnostic messages stay on the run host.
                     if isinstance(output, list):

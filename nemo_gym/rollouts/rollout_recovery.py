@@ -68,6 +68,7 @@ from nemo_gym.core.failure_kinds import (
     is_server_status,
 )
 from nemo_gym.core.outcome_policy import OutcomeAction
+from nemo_gym.data.tasks.harbor.materialize import AGENT_TIMEOUT_METADATA_KEY
 from nemo_gym.data.tasks.harbor.materialize import ENVIRONMENT_SERVER_IMPL as HARBOR_ENVIRONMENT_SERVER
 from nemo_gym.utils.path_utils import (
     attempt_extension_path_for,
@@ -352,11 +353,15 @@ def _number(value: Any) -> float | None:
 
 
 def _material_model_call_faults(
-    row: Mapping[str, Any], *, classification: FailureClassificationConfig | None = None
+    row: Mapping[str, Any],
+    *,
+    classification: FailureClassificationConfig | None = None,
+    window_s: float | None = None,
 ) -> bool:
     """Whether server-faulted model calls own the window: the agent's last call faulted, or faulted calls took at
-    least ``AGENT_TIMEOUT_FAULT_SHARE`` of it. The window is the attempt's recorded elapsed time, else the span of its
-    captured calls; an early fault that a retry recovered within a long window is the model's time, not ours."""
+    least ``AGENT_TIMEOUT_FAULT_SHARE`` of it. The window is ``window_s`` when given (the agent's own time limit),
+    else the attempt's recorded elapsed time, else the span of its captured calls; an early fault that a retry
+    recovered within a long window is the model's time, not ours."""
     calls = captured_model_calls(row)
     if not calls:
         return False
@@ -374,7 +379,7 @@ def _material_model_call_faults(
     )
     if not faulted:
         return False
-    elapsed = _number(row.get("_ng_elapsed_s")) or observed_elapsed(dict(row))
+    elapsed = window_s or _number(row.get("_ng_elapsed_s")) or observed_elapsed(dict(row))
     if elapsed:
         window_ms = elapsed * 1000
     else:
@@ -435,6 +440,20 @@ def _reports_agent_deadline(metadata: Mapping[str, Any]) -> bool:
     return outcome in _AGENT_TIMEOUT_OUTCOMES
 
 
+def agent_time_limit_s(metadata: Mapping[str, Any]) -> float | None:
+    """The agent's own time limit as its harness echoed it in the response metadata (``agent_timeout_sec``, the
+    effective budget the run was held to): a positive, finite number of seconds, as a number or its string form;
+    ``None`` when the harness echoed none or something else."""
+    raw = metadata.get(AGENT_TIMEOUT_METADATA_KEY)
+    if type(raw) not in (str, int, float):
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
 def is_graded_agent_deadline(row: Mapping[str, Any]) -> bool:
     """Whether a graded Harbor result is what an agent left when its own deadline cut it.
 
@@ -474,15 +493,21 @@ def is_infrastructure_agent_timeout(
     (``_sandbox_or_tool_fault``), or its captured model calls show a server fault (``is_server_fault_call``) that owns
     the window (``_material_model_call_faults``). A clean agent timeout stays the model's result under the benchmark's
     time limit. Read from saved rows alone, so it applies to existing runs.
+
+    A graded Harbor deadline's window is the agent's own time limit (``agent_time_limit_s``) when its harness echoed
+    one: the episode's elapsed time also holds the sandbox's start and the verifier's run, which would otherwise
+    decide whether the same faults count. A row without it falls back to the elapsed time.
     """
     applied = applied_failure_class(row)
     if applied is not None:
         if row.get("failure_outcome_action") in (OutcomeAction.COUNT_AS_ZERO, OutcomeAction.FAIL):
             return False
         return _row_failure_kind(row) == AGENT_TIMEOUT and applied == FailureClass.EVALUATION
-    return (_row_failure_kind(row) == AGENT_TIMEOUT or is_graded_agent_deadline(row)) and (
+    graded_deadline = is_graded_agent_deadline(row)
+    window_s = agent_time_limit_s(row["response"]["metadata"]) if graded_deadline else None
+    return (_row_failure_kind(row) == AGENT_TIMEOUT or graded_deadline) and (
         _sandbox_or_tool_fault(row, classification=classification)
-        or _material_model_call_faults(row, classification=classification)
+        or _material_model_call_faults(row, classification=classification, window_s=window_s)
     )
 
 

@@ -735,6 +735,7 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         from, instead of a raised route failure (an agent session sets it; the legacy ``/run`` path has no policy).
         """
         start_time = perf_counter()
+        timeout_s = self._agent_timeout_sec(body)
         instruction = _instruction(body.input)
         run_body = await request.json()
         rollout_id = self.rollout_id_from_run(run_body)
@@ -823,7 +824,7 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
             # agent's doing: the route fails with the typed event and its owning boundary applies its policy.
             infrastructure_failure: NgFailureEvent | None = None
             try:
-                async with asyncio.timeout(self._agent_timeout_sec(body)):
+                async with asyncio.timeout(timeout_s):
                     await agent.run(instruction, environment, context)
                 terminus2_completed = True
                 error = None
@@ -909,12 +910,14 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
                 **({"terminus2_error_type": error_type} if error_type else {}),
                 **({"terminus2_error": error[-500:]} if error else {}),
                 # The agent's own deadline ended the run: named where the other harnesses name it (``report_outcome``)
-                # so a reader of the results, such as recovery's deadline check, finds it.
+                # so a reader of the results, such as recovery's deadline check, finds it, with the budget the run was
+                # held to, as they echo it (recovery reads the deadline's faults against it).
                 **(
                     {
                         AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=AGENT_TIMEOUT).model_dump_json(
                             exclude_none=True
-                        )
+                        ),
+                        AGENT_TIMEOUT_METADATA_KEY: str(timeout_s),
                     }
                     if outcome == "timeout"
                     else {}

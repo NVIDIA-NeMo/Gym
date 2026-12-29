@@ -542,3 +542,63 @@ async def test_the_store_keeps_a_multi_step_harbor_episode_graded_when_its_last_
     assert projected["turn_reward_strategy"] == strategy
     assert store.pending() == [] and len(store.selected("success")) == 1
     assert decision.counts == {IdentityState.SCORED: 1} and decision.action == RecoveryAction.NOOP
+
+
+def _collect(tmp_path, rows: list[dict]) -> CollectedEvidence:
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "rollouts_materialized_inputs.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in inventory(len(rows)))
+    )
+    (artifacts / "rollouts.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    raw = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", COLLECT_SCRIPT, str(tmp_path)], capture_output=True, text=True, check=True
+    )
+    return CollectedEvidence.model_validate_json(raw.stdout)
+
+
+@pytest.mark.parametrize(
+    ("limit", "counted"),
+    [
+        # The agent's own 600 s: the same faults count however long the verifier ran after the deadline.
+        ("600.0", [True, True, True]),
+        (600, [True, True, True]),
+        # A row whose harness echoed no time limit, or no usable one, reads the episode's elapsed time as before.
+        (None, [True, True, False]),
+        ("nan", [True, True, False]),
+        ("0", [True, True, False]),
+        (True, [True, True, False]),
+        ("ten minutes", [True, True, False]),
+    ],
+)
+def test_a_harbor_deadline_reads_its_faults_against_the_agents_own_time_limit(tmp_path, limit, counted) -> None:
+    # The same 200 s faulted call and clean last call each time; only the verification after the deadline grows.
+    metadata = {} if limit is None else {"agent_timeout_sec": limit}
+    rows = [
+        harbor_deadline(task, RETRIED_503, **metadata) | {"_ng_elapsed_s": elapsed}
+        for task, elapsed in enumerate((600.0, 800.0, 900.0))
+    ]
+    assert [is_infrastructure_agent_timeout(row) for row in rows] == counted
+    collected = _collect(tmp_path, rows)
+    assert [is_infrastructure_agent_timeout(row) for row in collected.results] == counted
+    # Only a usable time limit leaves the host, as a number.
+    assert {json.dumps(row["response"]["metadata"]) for row in collected.results} == {
+        json.dumps({"stop_reason": "wall_time", **({"agent_timeout_sec": 600.0} if all(counted) else {})})
+    }
+    d = decide_from_collected(collected, max_infra_retries=3, max_walltime_s=None, live_job=False)
+    assert trial_faults(d, collected)[AGENT_TIMEOUT_INFRASTRUCTURE] == sum(counted)
+
+
+def test_the_collector_keeps_the_time_limit_beside_a_deadline_reported_as_agent_outcome(tmp_path) -> None:
+    row = harbor_deadline(0, RETRIED_503) | {"_ng_elapsed_s": 900.0}
+    row["response"]["metadata"] = {"ng_agent_outcome": '{"failure_kind":"agent_timeout"}', "agent_timeout_sec": "600"}
+    # Without a deadline in the response, the time limit is not exported.
+    plain = json.loads(json.dumps(row)) | {"_ng_task_index": 1}
+    plain["response"]["metadata"] = {"agent_timeout_sec": "600"}
+    deadline, other = _collect(tmp_path, [row, plain]).results
+    assert deadline["response"]["metadata"] == {
+        "ng_agent_outcome": '{"failure_kind": "agent_timeout"}',
+        "agent_timeout_sec": 600.0,
+    }
+    assert "metadata" not in other["response"]
+    assert is_infrastructure_agent_timeout(deadline)
