@@ -128,11 +128,16 @@ def test_missing_curl_without_bootstrap_support_explains_remedy(
 
 
 def add_downloader(root: Path, name: str, version: str = "") -> None:
-    """Add a wget or python3 that logs its arguments, writes no file and exits 21; wget answers --version."""
+    """Add a wget or python3 that logs its arguments, writes no file and exits 21.
+
+    wget answers --version; python3 answers the installer's check that it can fetch https with TEST_PYTHON_HTTPS
+    (0, the default, when it can).
+    """
     downloader = root / "bin" / name
     downloader.write_text(
         "#!/bin/bash\n"
         f'if [ "$1" = --version ]; then echo "{version}"; exit 0; fi\n'
+        'if [ "$2" = "import ssl, urllib.request" ]; then exit "${TEST_PYTHON_HTTPS:-0}"; fi\n'
         f'echo "$*" >> "$TEST_ROOT/{name}.log"\n'
         "exit 21\n"
     )
@@ -160,12 +165,23 @@ def test_python_downloads_opencode_in_an_image_without_curl_and_wget(sandbox: tu
     result = run_installer(root, env | {"TEST_UID": "65534"})
     assert result.returncode == 21, result.stderr
     assert not (root / "wget.log").exists()
+    # The download is tried three times, each with the release's URL and the archive's path.
     arguments = (root / "python3.log").read_text()
-    assert "https://github.com/anomalyco/opencode/releases/download/v1.17.11/opencode-linux-" in arguments
-    assert arguments.rstrip().endswith(f"{root}/runtime/opencode.tar.gz")
+    assert arguments.count("https://github.com/anomalyco/opencode/releases/download/v1.17.11/opencode-linux-") == 3
+    assert arguments.count(f" {root}/runtime/opencode.tar.gz\n") == 3
     assert "preinstall them in the task image" not in result.stderr
     assert not (root / "packages.log").exists()
     assert not (root / "download.log").exists()
+
+
+def test_python_without_https_still_installs_curl(sandbox: tuple[Path, dict[str, str]]) -> None:
+    """A Python 3 that cannot fetch https, for example one built without the ssl module, is not a downloader."""
+    root, env = sandbox
+    add_downloader(root, "python3")
+    result = run_installer(root, env | {"TEST_PYTHON_HTTPS": "1"})
+    assert result.returncode == 19, result.stderr
+    assert not (root / "python3.log").exists()
+    assert (root / "packages.log").read_text().splitlines() == ["update", "install -y --no-install-recommends curl"]
 
 
 def test_busybox_wget_alone_still_installs_curl(sandbox: tuple[Path, dict[str, str]]) -> None:

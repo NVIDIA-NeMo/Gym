@@ -124,24 +124,35 @@ has_gnu_wget() {
   esac
   return 1
 }
+# A Python 3 built without the ssl module cannot fetch an https URL.
+has_python_https() {
+  python3 -c 'import ssl, urllib.request' >/dev/null 2>&1
+}
 # Fetch a URL into a file with curl, or else GNU wget, or else Python 3, whose urllib checks the server's
-# certificate against the system's certificates.
+# certificate against the system's certificates. Each of them tries three times.
 download() {
   if command -v curl >/dev/null 2>&1; then
     curl -fSL --retry 3 "$1" -o "$2"
   elif has_gnu_wget; then
     wget -nv -t 3 -O "$2" "$1"
   else
-    python3 -c 'import shutil, sys, urllib.request
+    local status attempt
+    for attempt in 1 2 3; do
+      status=0
+      python3 -c 'import shutil, sys, urllib.request
 with urllib.request.urlopen(sys.argv[1], timeout=120) as response, open(sys.argv[2], "wb") as file:
-    shutil.copyfileobj(response, file)' "$1" "$2"
+    shutil.copyfileobj(response, file)' "$1" "$2" || status=$?
+      if [ "$status" -eq 0 ]; then return 0; fi
+      if [ "$attempt" -lt 3 ]; then sleep 1; fi
+    done
+    return "$status"
   fi
 }
 missing=()
 if [ "$cached" = false ]; then
-  # An image with GNU wget or Python 3 needs no curl package: an image that runs as another user than root cannot
-  # install one.
-  if ! command -v curl >/dev/null 2>&1 && ! has_gnu_wget && ! command -v python3 >/dev/null 2>&1; then
+  # An image with GNU wget or a Python 3 that can fetch https needs no curl package: an image that runs as another
+  # user than root cannot install one.
+  if ! command -v curl >/dev/null 2>&1 && ! has_gnu_wget && ! has_python_https; then
     missing+=(curl)
   fi
   for tool in tar gzip; do
