@@ -52,6 +52,17 @@ def write_atomic(path: Path, payload: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+def _collection_message(message: dict) -> dict:
+    """Omit unabridged command output only when it exceeds the observation the agent saw."""
+    extra = message.get("extra")
+    if not isinstance(extra, dict):
+        return message
+    raw_output = extra.get("raw_output")
+    if isinstance(raw_output, str) and len(raw_output) > len(message.get("output") or ""):
+        return {**message, "extra": {key: value for key, value in extra.items() if key != "raw_output"}}
+    return message
+
+
 def start_mcp(cli: Path, *, required: list[str], log: Path) -> tuple[Any, dict, list]:
     """Start the MCP CLI's server, wait until every server connected or failed, and return its listing.
 
@@ -213,6 +224,8 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
             output["extra"] = {**output.get("extra", {}), **timing(started_at, started)}
             return output
 
+    collection_path = payload.get("collection_path")
+
     class Agent(DefaultAgent):
         """``DefaultAgent`` whose step-by-step save cannot leave a half-written trajectory behind a forced stop."""
 
@@ -234,6 +247,11 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
             data = self.serialize(*extra_dicts)
             if path:
                 path.parent.mkdir(parents=True, exist_ok=True)
+                if collection_path:
+                    messages = [_collection_message(m) for m in data["messages"]]
+                    # Save before the full write so a hard stop during that write preserves the newest step.
+                    if any(m is not original for m, original in zip(messages, data["messages"], strict=True)):
+                        write_atomic(Path(collection_path), {**data, "messages": messages})
                 write_atomic(path, data)
             return data
 

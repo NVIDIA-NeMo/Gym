@@ -227,13 +227,17 @@ async def test_staging_without_mcp_servers_writes_no_server_file(state, monkeypa
     assert list(uploads) == [f"{state.session.session_dir}/input.json"]
 
 
-async def test_collect_copies_what_the_run_left_and_tolerates_what_it_did_not(state, monkeypatch) -> None:
+@pytest.mark.parametrize("compact", [False, True])
+async def test_collect_copies_what_the_run_left_and_tolerates_what_it_did_not(state, monkeypatch, compact) -> None:
     state.mcp_servers = [{"name": "s"}]
     directory = state.session.session_dir
     files = {
         f"{directory}/trajectory.json": json.dumps({"info": {"exit_status": "Submitted"}, "messages": []}),
         f"{directory}/mcp_calls.jsonl": json.dumps({"server": "s", "tool": "t", "output": "{}"}) + "\n\n",
     }
+
+    if compact:
+        files[f"{directory}/observations.json"] = files[f"{directory}/trajectory.json"]
 
     async def exec_(command, **kwargs):
         if command.startswith("test -f "):
@@ -244,6 +248,8 @@ async def test_collect_copies_what_the_run_left_and_tolerates_what_it_did_not(st
         return result()
 
     async def read_text(sandbox, *, path):
+        if compact:
+            assert path != f"{directory}/trajectory.json"
         return files[path]
 
     state.session.sandbox.exec = AsyncMock(side_effect=exec_)

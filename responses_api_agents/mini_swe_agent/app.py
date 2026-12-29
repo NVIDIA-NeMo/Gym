@@ -601,6 +601,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 },
             },
             "trajectory_path": f"{directory}/trajectory.json",
+            "collection_path": f"{directory}/observations.json",
             "mcp": (
                 {"servers": [server["name"] for server in state.mcp_servers], "required": state.required_mcp_servers}
                 if state.mcp_servers
