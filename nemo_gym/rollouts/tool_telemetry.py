@@ -49,7 +49,8 @@ def record_tool_telemetry(result: Mapping[str, Any], dispatch_span_context: Opti
         tools = _tool_calls(result)
         for tool in tools:
             record_tool_call(
-                tool.tool_name,
+                # An MCP tool counts under its own name, whatever the harness named it for its model.
+                tool.mcp_tool or tool.tool_name,
                 status=tool.status,
                 durations={timing.boundary: timing.duration_ms for timing in tool.timings},
             )

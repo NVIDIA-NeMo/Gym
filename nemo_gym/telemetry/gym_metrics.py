@@ -688,6 +688,9 @@ HEALTH_CHECKS_ATTRIBUTE = "nemo.gym.health.checks"
 TOOL_CALLS_INSTRUMENT = "gym.tool.calls_total"
 TOOL_DURATION_INSTRUMENT = "gym.tool.duration_ms"
 TOOL_NAME_ATTRIBUTE = "nemo.gym.tool.name"
+# On a span of an MCP tool: the name the model emitted for it, and the session's name of its MCP server.
+TOOL_EMITTED_NAME_ATTRIBUTE = "nemo.gym.tool.emitted_name"
+TOOL_MCP_SERVER_ATTRIBUTE = "nemo.gym.tool.mcp_server"
 TOOL_STATUS_ATTRIBUTE = "nemo.gym.tool.status"
 TOOL_TIMING_BOUNDARY_ATTRIBUTE = "nemo.gym.tool.timing_boundary"
 TOOL_TIMING_SOURCE_ATTRIBUTE = "nemo.gym.tool.timing_source"
@@ -740,7 +743,11 @@ def record_tool_call(name: Optional[str], *, status: str, durations: Mapping[str
 
 
 def tool_span_attributes(tool: Any, timing: Any) -> dict[str, Any]:
-    """Attributes of a `gym.tool` span. The full tool name goes here; spans have no cardinality limit."""
+    """Attributes of a `gym.tool` span. The full tool name goes here; spans have no cardinality limit.
+
+    An MCP tool is named by its own name, as in the metrics, with the name the model emitted and its server beside it.
+    """
+    mcp_tool = getattr(tool, "mcp_tool", None)
     attributes = {
         TOOL_STATUS_ATTRIBUTE: tool.status,
         TOOL_TIMING_BOUNDARY_ATTRIBUTE: timing.boundary,
@@ -750,7 +757,9 @@ def tool_span_attributes(tool: Any, timing: Any) -> dict[str, Any]:
         TOOL_CALL_ID_ATTRIBUTE: tool.tool_call_id,
     }
     optional = {
-        TOOL_NAME_ATTRIBUTE: tool.tool_name,
+        TOOL_NAME_ATTRIBUTE: mcp_tool or tool.tool_name,
+        TOOL_EMITTED_NAME_ATTRIBUTE: tool.tool_name if mcp_tool else None,
+        TOOL_MCP_SERVER_ATTRIBUTE: getattr(tool, "mcp_server", None) if mcp_tool else None,
         TOOL_SPAN_ID_ATTRIBUTE: tool.span_id,
         TOOL_MODEL_CALL_ID_ATTRIBUTE: tool.model_call_id,
         TOOL_AGENT_INSTANCE_ATTRIBUTE: tool.agent_instance,

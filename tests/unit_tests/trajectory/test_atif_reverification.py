@@ -1627,3 +1627,19 @@ def test_materialized_task_must_supply_responses_create_params() -> None:
 
     with pytest.raises(AtifProjectionError, match="responses_create_params"):
         build_atif_verify_payload({"task_index": 1}, trajectory)
+
+
+def test_a_tool_call_without_gyms_mcp_fields_keeps_its_function_name() -> None:
+    data = _trajectory_data()
+    data["steps"][1]["tool_calls"][0]["extra"] = {"nemo_gym": {"mcp_server": "docs"}}
+    response = atif_trajectory_to_response(AtifTrajectoryV1_7.model_validate(data))
+    assert [item.name for item in response.output if item.type == "function_call"] == ["lookup", "calculate"]
+    assert response.metadata is None
+
+
+def test_one_emitted_name_cannot_stand_for_two_mcp_tools() -> None:
+    data = _trajectory_data()
+    for call, server in zip(data["steps"][1]["tool_calls"], ("docs", "math")):
+        call["extra"] = {"nemo_gym": {"mcp_server": server, "emitted_name": "tools__run"}}
+    with pytest.raises(AtifProjectionError, match="second MCP server or tool"):
+        atif_trajectory_to_response(AtifTrajectoryV1_7.model_validate(data))

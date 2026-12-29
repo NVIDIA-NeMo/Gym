@@ -25,6 +25,8 @@ _TOOL_V2_FIELDS = {
     "model_call_ref",
     "source_message_id",
     "source_model_ref",
+    "mcp_server",
+    "mcp_tool",
 }
 _TOOL_FLAT_FIELDS = {"started_at", "completed_at", "duration_ms", "timing_source"}
 
@@ -38,6 +40,7 @@ _V2_ONLY_GAPS = frozenset(
         "tool_clock_domain_unavailable",
         "tool_duration_source_unavailable",
         "tool_model_call_unavailable",
+        "mcp_tool_name_unresolved",
     }
 )
 
