@@ -60,8 +60,11 @@ async def test_a_missing_rg_is_uploaded_from_the_agent_server_and_staged_as_a_pi
     assert response.status == "completed"
     assert asked == ["x86_64"]
     directory = sandbox.directory
-    upload = f"{directory}/ripgrep-upload/rg"
+    # A file of the session directory itself: a session user that is not root can remove it at close, but could not
+    # empty a folder the upload had made.
+    upload = f"{directory}/ripgrep-upload"
     assert sandbox.files[upload] == RG.decode()
+    assert not any(path.startswith(f"{upload}/") for path in sandbox.files)
     probe, install = index(events, RG_PROBE), index(events, "install_opencode_runtime.sh")
     assert probe < install
     # The upload replaces the installer's package install, and is checked and staged where OpenCode looks.
@@ -84,7 +87,7 @@ async def test_a_working_rg_on_the_task_path_skips_the_upload(setup, monkeypatch
     response, _ = await episode(agent, sandbox)
     assert response.status == "completed"
     assert asked == []
-    assert not any(path.endswith("/ripgrep-upload/rg") for path in sandbox.files)
+    assert not any(path.endswith("/ripgrep-upload") for path in sandbox.files)
     # The probe looks on the same PATH as the task, prefix first.
     assert events[index(events, RG_PROBE)].startswith('PATH=/opt/tools/bin:"$PATH"\n')
     assert not any("NG_OPENCODE_SKIP_RIPGREP" in event for event in events)

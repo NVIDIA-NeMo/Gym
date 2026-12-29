@@ -2433,7 +2433,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 f"{error}; preinstall rg in the task image or pin one with sandbox_ripgrep_path and "
                 "sandbox_ripgrep_sha256"
             ) from error
-        upload = f"{directory}/ripgrep-upload/rg"
+        # The upload is a file of the session directory itself, not of a folder of its own: an upload does not write
+        # as the session's user, and that user could not empty a folder another user owns when the session's files are
+        # removed at close.
+        upload = f"{directory}/ripgrep-upload"
         await sandbox.upload(local, upload)
         return _PinnedFile(digest=digest, sandbox_path=upload)
 
