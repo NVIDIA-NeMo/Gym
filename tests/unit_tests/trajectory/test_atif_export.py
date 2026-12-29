@@ -236,6 +236,87 @@ def _export_config(source: Path, output: Path) -> ExportAtifConfig:
     )
 
 
+def test_diagnostic_export_preserves_timeout_and_independent_retry(tmp_path: Path) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    row = _canonical_rollout()
+    record = row["ng_trajectory"]
+    first = record["invocations"][0]
+    record["invocations"].append(dict(first, invocation_id="retry"))
+    first.update(status="failed", conversation=[], error_type="TimeoutError")
+    record["model_calls"][0]["response_metadata"]["model_operations"] = [{"http_attempts": 2}]
+    _write_jsonl(source, [row])
+    result = export_rollouts_to_atif(
+        ExportAtifConfig(
+            rollouts_jsonl_fpath=source, output_dirpath=tmp_path / "out", session_id="s", profile="diagnostic"
+        )
+    )
+    exported = AtifTrajectoryV1_7.model_validate_json((result.output_dirpath / "3-7.json").read_text())
+    evidence = exported.extra["nemo_gym"]
+    assert evidence["invocation"]["error_type"] == "TimeoutError"
+    assert exported.steps[0].extra["nemo_gym"]["placeholder"]
+    assert exported.subagent_trajectories is None
+    assert evidence["additional_invocations"][0]["steps"][-1]["message"] == "Both records contain the same value."
+    assert "model_call_retried" in evidence["conversion"]["reasons"]
+
+
+def test_diagnostic_export_keeps_failed_tools_subagents_and_other_rows(tmp_path: Path) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    output = tmp_path / "atif"
+    row = _canonical_rollout(agent_name="worker")
+    trajectory = row["ng_trajectory"]
+    trajectory.update(
+        schema_version="2.0", gaps=[{"code": "missing_output"}], failure_events={"err": {"stage": "tool"}}
+    )
+    trajectory["invocations"][0]["status"] = "failed"
+    trajectory["invocations"].append(
+        {
+            "invocation_id": "child",
+            "parent_invocation_id": "root",
+            "spawned_by_tool_call_id": "call-read",
+            "status": "incomplete",
+            "conversation": [{"role": "user", "content": "Look up the record."}],
+        }
+    )
+    tool = trajectory["tool_calls"][0]
+    tool.update(
+        status="failed",
+        span_id="attempt",
+        agent_instance="worker",
+        model_call_id="model-call-1",
+        failure_id="err",
+        timings=[{"boundary": "executor", "duration_ms": 100}],
+    )
+    _write_jsonl(source, [row, {"broken": True}, _canonical_rollout(task_index=4, agent_name="worker")])
+    (tmp_path / "rollouts_resolved_config.yaml").write_text(
+        "worker:\n  responses_api_agents:\n    opencode_agent:\n      opencode_version: '1.2.3'\n"
+    )
+    result = export_rollouts_to_atif(
+        ExportAtifConfig(
+            rollouts_jsonl_fpath=source,
+            output_dirpath=output,
+            session_id="eval",
+            profile="diagnostic",
+        )
+    )
+    assert result.trajectory_count == 2
+    manifest = [json.loads(line) for line in result.manifest_fpath.read_text().splitlines()]
+    assert [entry["conversion"]["status"] for entry in manifest] == ["partial", "failed", "complete"]
+    exported = AtifTrajectoryV1_7.model_validate_json((output / "3-7.json").read_text())
+    assert exported.agent.version == "1.2.3"
+    evidence = exported.extra["nemo_gym"]
+    assert evidence["gaps"] == trajectory["gaps"]
+    assert evidence["failure_events"] == trajectory["failure_events"]
+    assert evidence["tool_calls"][0]["timings"] == tool["timings"]
+    assert evidence["tool_calls"][0]["failure_id"] == "err"
+    assert evidence["model_calls"][0]["response_metadata"]["latency_ttft_ms"] == 12.0
+    assert "request" not in evidence["model_calls"][0]
+    child = AtifTrajectoryV1_7.model_validate(exported.subagent_trajectories[0])
+    observation = next(
+        r for s in exported.steps if s.observation for r in s.observation.results if r.source_call_id == "call-read"
+    )
+    assert observation.subagent_trajectory_ref == [{"trajectory_id": child.trajectory_id}]
+
+
 def test_gym_rollout_to_atif_preserves_provenance_turns_metrics_and_tool_identity() -> None:
     rollout = _canonical_rollout()
     original = copy.deepcopy(rollout)

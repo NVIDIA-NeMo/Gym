@@ -197,9 +197,9 @@ class TestValidation:
         with pytest.raises(ValidationError, match=r"invalid settings \(parallel"):
             _submit(job_exports={"evalrdl": {"parallel": 0}})
 
-    def test_atif_needs_an_agent_version(self) -> None:
-        with pytest.raises(ValidationError, match=r"export 'atif': invalid settings \(agent_version"):
-            _submit(job_exports={"atif": {}})
+    def test_atif_resolves_the_deployed_version_at_export_time(self) -> None:
+        config = _submit(job_exports={"atif": {"profile": "diagnostic"}})
+        assert effective_exports(config, "gpqa")["atif"]["profile"] == "diagnostic"
 
     def test_mlflow_needs_a_tracking_uri_and_experiment(self) -> None:
         with pytest.raises(ValidationError, match=r"export 'mlflow': the settings are incomplete"):
