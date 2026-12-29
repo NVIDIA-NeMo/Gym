@@ -19,7 +19,7 @@ import pytest
 from pytest import approx, fixture
 
 from nemo_gym.client import ServerClient
-from nemo_gym.config import ModelServerRef
+from nemo_gym.config import AggregateMetricsRequest, ModelServerRef
 from nemo_gym.core import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -217,6 +217,37 @@ class TestOmniscienceServer:
             tool_choice="none",
             tools=[],
         ).model_dump()
+
+    @pytest.mark.parametrize(
+        ("second_task_indices", "masked_index", "expected"),
+        [
+            pytest.param((0, 1, 2), 1, [0, 100, 0], id="masked"),
+            pytest.param((0, 2), None, [0, 100, 0], id="missing"),
+            pytest.param((2, 1, 0), None, [0, 0, 0], id="reordered"),
+        ],
+    )
+    async def test_omni_index_groups_rollouts_by_repeat(
+        self,
+        config: OmniscienceConfig,
+        second_task_indices: tuple[int, ...],
+        masked_index: int | None,
+        expected: list[int],
+    ) -> None:
+        server = OmniscienceServer(config=config, server_client=MagicMock(spec=ServerClient))
+        verdicts = (("correct", "correct", "incorrect"), ("incorrect", "incorrect", "correct"))
+        rows = [
+            {
+                "_ng_task_index": task,
+                "_ng_rollout_index": repeat,
+                "verdict": verdicts[task][repeat],
+                "reward": float(verdicts[task][repeat] == "correct"),
+                "mask_sample": task == 1 and repeat == masked_index,
+            }
+            for task, indices in enumerate(((1, 0, 2), second_task_indices))
+            for repeat in indices
+        ]
+        result = await server.aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))
+        assert result.agent_metrics["per_sample_aggregate"]["judge_omni_index"] == expected
 
     async def test_verify_correct(self, config: OmniscienceConfig) -> None:
         server_mock = MagicMock(spec=ServerClient)
@@ -844,6 +875,4 @@ def test_compute_metrics_index_and_hallucination_rate() -> None:
     for name in ("judge_omni_index", "judge_correct", "judge_omni_hallucination"):
         assert f"pass@1[avg-of-4]/{name}" in key_metrics
 
-    uneven = server.compute_metrics([tasks[0][:2], tasks[1]])
-    assert uneven["per_sample_aggregate"]["judge_omni_index"] == [0, -100, 100, 0]
     assert server.compute_metrics([]) == {}
