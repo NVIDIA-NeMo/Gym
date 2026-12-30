@@ -16,13 +16,18 @@ _DRIVER = """
 import json
 import sys
 from assertion_harness import check
+from assertion_harness.grading import grade_assertion_run, parse_assertion_run
+from task_data import AssertionTests
 
-# This test isolates compilation and execution; Linux memory enforcement has separate provider tests.
-check.limit_address_space = lambda _: {}
 request = json.loads(sys.argv[1])
-results, metadata = [], []
-check._run_assertions(request['generation'], request['tests'], 5, 256, results, metadata)
-print(json.dumps({'optimization': sys.flags.optimize, 'result': results[0], 'metadata': metadata[0]}))
+checks = AssertionTests(type='assertions', tests=request['tests']).checks
+steps = [[split.step, split.source] for split in checks]
+# This test isolates compilation and execution in one process; the provider tests cover the child process and memory.
+# A copy, as the child process has: the runner checks the report against steps the candidate cannot reach.
+report = check.run_steps(request['generation'], json.loads(json.dumps(steps)), time_limit_s=5, memory_limit_mb=None)
+report = check._checked(json.dumps(report).encode(), steps)
+results, metadata = grade_assertion_run(checks, parse_assertion_run(json.dumps(report), checks=checks))
+print(json.dumps({'optimization': sys.flags.optimize, 'result': results, 'metadata': metadata}))
 """
 
 
@@ -35,12 +40,16 @@ print(json.dumps({'optimization': sys.flags.optimize, 'result': results[0], 'met
     "generation, tests, expected",
     [
         ("answer = 0", ["assert answer == 42"], [-2]),
-        ("import sys\nsys._getframe(1).f_locals['tests'][:] = ['pass']", ["assert False"], [-2]),
-        ("import sys\nsys._getframe(1).f_locals['tests'].clear()", ["assert False"], [-2]),
+        (
+            "answer = 0\nimport sys\nsys._getframe(1).f_locals['steps'][:] = [['none', '']]",
+            ["assert answer == 42"],
+            [-2],
+        ),
+        ("answer = 0\nimport sys\nsys._getframe(1).f_locals['steps'].clear()", ["assert answer == 42"], [-2]),
         ("def broken(:", ["assert True"], [-1]),
         (
             "seen = []\ndef record():\n    seen.append(42)\n    return True",
-            ["assert record()", "if seen != [42]:\n    raise RuntimeError('assertion did not execute')"],
+            ["assert record()", "assert seen == [42]"],
             [True, True],
         ),
     ],
