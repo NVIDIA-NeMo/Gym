@@ -98,6 +98,10 @@ class ArenaResourcesServerConfig(BaseResourcesServerConfig):
     # Judge calls per game while its reply holds no verdict (empty, filtered, cut or without a label). A judge
     # sometimes returns an empty reply that the same prompt answers when asked again.
     judge_max_attempts_per_game: int = Field(default=3, ge=1)
+    # With reference-length style control, an answer over the length limit that also has more tokens than this
+    # scores zero without a judge call: style control rejects it whatever the verdict, and the judge may not be
+    # able to read it. Null sends every answer to the judge.
+    judge_max_answer_tokens: int | None = Field(default=None, ge=1)
     tokenizer_model: str
     bootstrap_rounds: int = Field(ge=1)
     bootstrap_seed: int
@@ -151,6 +155,8 @@ class ArenaVerifyResponse(BaseVerifyResponse):
     # Retained in the rollout output; only policy_answer is sent to the judge.
     policy_reasoning: str | None = None
     games: list[ArenaGame] | None = None
+    # Set when the answer scored zero without a judge call because of judge_max_answer_tokens.
+    answer_too_long_for_judge: bool = False
     self_comparison: bool = False
     prompt_slices: dict[str, list[str]] = Field(default_factory=dict)
     is_lmarena_v2_prompt: bool = False
@@ -233,6 +239,16 @@ class ArenaResourcesServer(SimpleResourcesServer):
                 policy_answer=None,
                 policy_reasoning=policy_reasoning,
                 games=None,
+            )
+
+        if await self._is_too_long_for_judge(policy_answer, body.style_reference_token_count):
+            return ArenaVerifyResponse(
+                **body.model_dump(),
+                reward=0.0,
+                policy_answer=policy_answer,
+                policy_reasoning=policy_reasoning,
+                games=None,
+                answer_too_long_for_judge=True,
             )
 
         # Resolve judge prompt template and system message (may vary by category).
@@ -326,6 +342,17 @@ class ArenaResourcesServer(SimpleResourcesServer):
         if not response.output:
             return "judge output empty"
         return "no verdict label in the judge output"
+
+    async def _is_too_long_for_judge(self, answer: str, reference_tokens: int | None) -> bool:
+        limit = self.config.judge_max_answer_tokens
+        if limit is None or self.config.style_control_method != "reference_length" or not reference_tokens:
+            return False
+        # A character is at most four tokens, so ordinary answers are never tokenized here.
+        if 4 * len(answer) <= limit:
+            return False
+        # Tokenizing a very long answer takes seconds, so it must not block the event loop.
+        answer_tokens = await asyncio.to_thread(self._metrics.count_tokens, answer)
+        return answer_tokens > limit and self._metrics.is_over_reference_length(answer_tokens, reference_tokens)
 
     def _is_self_comparison(self, body: ArenaVerifyRequest) -> bool:
         if not body.baseline_model:

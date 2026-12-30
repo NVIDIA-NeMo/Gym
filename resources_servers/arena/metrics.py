@@ -28,6 +28,7 @@ from resources_servers.arena.arena import (
     _compute_raw_style_feature,
     _weighted_scores_as_a,
     _weighted_scores_as_b,
+    count_text_tokens,
 )
 from resources_servers.arena.taxonomy import MIN_SLICE_PROMPTS, PROMPT_CATEGORY_ORDER
 
@@ -81,7 +82,7 @@ class ArenaMetrics:
         total_rollouts = failed_rollouts = self_comparison_rollouts = 0
         missing_judgment_rollouts = parse_failure_rollouts = 0
         reasoning_only_response_rollouts = max_token_reached_rollouts = context_window_exceeded_rollouts = 0
-        any_both_bad_rollouts = any_tie_rollouts = 0
+        answer_too_long_rollouts = any_both_bad_rollouts = any_tie_rollouts = 0
         verbosity_accepted_rollouts = verbosity_eligible_rollouts = 0
 
         # Each rollout contributes its two swapped-order judge scores.
@@ -118,9 +119,9 @@ class ArenaMetrics:
                 response = rollout.get("policy_answer")
                 reasoning = rollout.get("policy_reasoning")
                 if "policy_answer" in rollout:
-                    response_tokens.append(len(encoding.encode(response, disallowed_special=())) if response else 0)
+                    response_tokens.append(count_text_tokens(response, encoding) if response else 0)
                 if "policy_reasoning" in rollout:
-                    reasoning_tokens.append(len(encoding.encode(reasoning, disallowed_special=())) if reasoning else 0)
+                    reasoning_tokens.append(count_text_tokens(reasoning, encoding) if reasoning else 0)
 
                 if self.config.generation_only:
                     continue
@@ -133,9 +134,12 @@ class ArenaMetrics:
                 reasoning_only = bool(reasoning) and not response
                 reasoning_only_response_rollouts += int(reasoning_only)
                 incomplete_reason = ((rollout.get("response") or {}).get("incomplete_details") or {}).get("reason")
+                answer_too_long = bool(rollout.get("answer_too_long_for_judge"))
+                answer_too_long_rollouts += int(answer_too_long)
                 # LMArena v3/v4 and Vision Arena score generation-limit and reasoning-only outputs zero.
-                if rollout.get("category") in {"lmarena_v3", "lmarena_v4", "vision_arena_v1"} and (
-                    incomplete_reason == "max_output_tokens" or (incomplete_reason is None and reasoning_only)
+                if answer_too_long or (
+                    rollout.get("category") in {"lmarena_v3", "lmarena_v4", "vision_arena_v1"}
+                    and (incomplete_reason == "max_output_tokens" or (incomplete_reason is None and reasoning_only))
                 ):
                     if incomplete_reason == "max_output_tokens":
                         response_record = rollout.get("response") or {}
@@ -150,8 +154,8 @@ class ArenaMetrics:
                     if not category:
                         raise ValueError("category is required for scoring")
 
-                    # These unjudged rollouts (generation limit or reasoning only) score zero
-                    # and do not count as rollout failures.
+                    # These unjudged rollouts (generation limit, reasoning only or too long for the judge)
+                    # score zero and do not count as rollout failures.
                     scores = np.zeros(2)
                     scores_by_category[category].append(scores)
                     if rollout.get("is_lmarena_v2_prompt"):
@@ -268,6 +272,7 @@ class ArenaMetrics:
         if any(r.get("category") in {"lmarena_v3", "lmarena_v4", "vision_arena_v1"} for task in tasks for r in task):
             metrics["max_token_reached_rate"] = max_token_reached_rollouts / total_rollouts
             metrics["context_window_exceeded_rate"] = context_window_exceeded_rollouts / total_rollouts
+            metrics["answer_too_long_for_judge_rate"] = answer_too_long_rollouts / total_rollouts
         metrics.update(
             {
                 "rollout_failure_rate": failure_rate,
@@ -357,6 +362,7 @@ class ArenaMetrics:
             "mean/reward",
             "max_token_reached_rate",
             "context_window_exceeded_rate",
+            "answer_too_long_for_judge_rate",
             "rollout_failure_rate",
             "reasoning_only_response_rate",
             "missing_judgment_rate",
@@ -394,6 +400,15 @@ class ArenaMetrics:
         if self._bradley_terry_constants is None or category not in self._bradley_terry_constants:
             raise ValueError(f"No Bradley-Terry settings configured for category {category!r}")
         return self._bradley_terry_constants[category]
+
+    def count_tokens(self, text: str) -> int:
+        return count_text_tokens(text, tiktoken.encoding_for_model(self.config.tokenizer_model))
+
+    def is_over_reference_length(self, policy_tokens: int, reference_tokens: int) -> bool:
+        """Whether style control rejects the answer for being too long, not too short."""
+        return policy_tokens > reference_tokens and not self._is_comparable_to_reference_length(
+            policy_tokens, reference_tokens
+        )
 
     def _is_comparable_to_reference_length(self, policy_tokens: int, reference_tokens: int) -> bool:
         short_reference_max = self.config.style_short_reference_max_tokens

@@ -97,6 +97,7 @@ Each JSONL row contains:
 | `verbosity_acceptance_rate` | Fraction of valid lmarena_v3 responses accepted by reference-length style control. |
 | `max_token_reached_rate` | Fraction of lmarena_v3 responses that generated to the policy output limit. They receive score 0 and do not count as rollout failures. |
 | `context_window_exceeded_rate` | Fraction of lmarena_v3 policy requests where prompt tokens plus requested output exceeded the model context window. They receive score 0 and do not count as rollout failures. |
+| `answer_too_long_for_judge_rate` | Fraction of responses scored zero without a judge call because of `judge_max_answer_tokens` (see below). They do not count as rollout failures. |
 | `rollout_failure_rate` | Fraction of main-output rows excluded because judgments were missing or unparseable, including judge games with no verdict. Scoring fails when it exceeds `max_rollout_failure_rate` (1% for LMArena, 5% for Vision Arena). Judge call outages are not counted here: they go to the failures sidecar, not the main metrics. |
 | `response_tokens/*`, `reasoning_tokens/*` | Response and reasoning length statistics. |
 | `arena/*`, `taxonomy-language/*`, `taxonomy-task-type/*` | Prompt count and ON/OFF scores for slices with at least 50 prompts. |
@@ -106,6 +107,8 @@ Each benchmark config also sets `health_check_max_not_final_failure_fraction` an
 A judge game without a verdict (output cut at its token cap, blocked by the provider's content filter, empty or without a label) is asked again, up to `judge_max_attempts_per_game` calls per game (default 3). If it still has no verdict, the row stays in the main output with reward 0, `failure_kind: judge_no_verdict`, a `failure_reason` naming the game and both games. The win rates leave it out and count it in `rollout_failure_rate`, so `max_rollout_failure_rate` bounds how many such rows a run accepts; `mean/reward` counts it as zero.
 
 `lmarena_v3` keeps the judge score when `0.5 < response length / reference length < 1.75`; otherwise it assigns zero. The reference length is the median length from reference models. For short references (at most 100 tokens), responses from 0 to 175 tokens are accepted.
+
+A response over that length limit that also has more than `judge_max_answer_tokens` tokens (200,000 for `lmarena_v3`, unset elsewhere) is not sent to the judge, which may not be able to read it. It scores zero in `win_rate`, as any response over the limit does, and also in `win_rate_no_SC` and `mean/reward`. The row is marked `answer_too_long_for_judge`.
 
 `lmarena_v2` instead uses fixed Bradley-Terry style coefficients and excludes `[[BB]]` from its `win_rate*` metrics.
 

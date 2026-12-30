@@ -205,6 +205,7 @@ def main() -> None:
         "any_tie_rate",
     ]
     if args.benchmark in {"lmarena_v3", "lmarena_v4", "vision_arena_v1"}:
+        diagnostic_names.insert(0, "answer_too_long_for_judge_rate")
         diagnostic_names.insert(0, "context_window_exceeded_rate")
         diagnostic_names.insert(0, "max_token_reached_rate")
     for name in diagnostic_names:

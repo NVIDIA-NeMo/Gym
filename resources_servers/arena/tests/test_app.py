@@ -700,6 +700,89 @@ class TestArenaResourcesServer:
         assert result.games is None
         server.server_client.post.assert_not_called()
 
+    def _reference_length_server(self, config: ArenaResourcesServerConfig, **overrides) -> ArenaResourcesServer:
+        config = config.model_copy(
+            update={
+                "style_control_method": "reference_length",
+                "style_length_ratio_range": (0.5, 1.75),
+                "style_short_reference_max_tokens": 100,
+                "style_short_response_max_tokens": 175,
+                "judge_max_answer_tokens": 1000,
+                **overrides,
+            }
+        )
+        return ArenaResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+
+    @mark.parametrize("reference_tokens", [10, 500])
+    async def test_an_answer_too_long_for_the_judge_scores_zero_and_is_not_a_failure(
+        self, config: ArenaResourcesServerConfig, reference_tokens
+    ):
+        server = self._reference_length_server(config)
+        request = self._make_verify_request("word " * 2000)
+        request.category = "lmarena_v3"
+        request.style_reference_token_count = reference_tokens
+
+        result = await server.verify(request)
+
+        server.server_client.post.assert_not_called()
+        assert result.reward == approx(0.0)
+        assert result.games is None
+        row = result.model_dump(mode="json")
+        assert is_failed_rollout(row) is False
+
+        win = self._rollout("[[A>B]]", "[[B>A]]", reward=1.0, category="lmarena_v3")
+        win["style_reference_token_count"] = 10
+        metrics = server.compute_metrics([[win], [row]])
+        assert metrics["answer_too_long_for_judge_rate"] == approx(0.5)
+        assert metrics["rollout_failure_rate"] == approx(0.0)
+        assert metrics["missing_judgment_rate"] == approx(0.0)
+        assert metrics["verbosity_acceptance_rate"] == approx(0.5)
+        assert metrics["win_rate"] == approx(0.5, abs=0.05)
+        assert metrics["win_rate_no_SC"] == approx(0.5, abs=0.05)
+
+    async def test_an_answer_of_spaces_tiktoken_cannot_encode_is_scored_and_aggregated(
+        self, config: ArenaResourcesServerConfig
+    ):
+        answer = "a" + " " * 1_000_000 + "b"
+        with raises(ValueError):
+            _TEST_ENCODING.encode(answer, disallowed_special=())
+        server = self._reference_length_server(config)
+        request = self._make_verify_request(answer)
+        request.category = "lmarena_v3"
+        request.style_reference_token_count = 10
+
+        row = (await server.verify(request)).model_dump(mode="json")
+
+        server.server_client.post.assert_not_called()
+        assert row["reward"] == approx(0.0)
+        assert server.compute_metrics([[row]])["answer_too_long_for_judge_rate"] == approx(1.0)
+
+    @mark.parametrize(
+        "words, reference_tokens, overrides",
+        [
+            (900, 10, {}),  # Over the length limit, but short enough for the judge.
+            (2000, 1900, {}),  # Long, but within the length limit.
+            (2000, 5000, {}),  # Long, and rejected for being too short.
+            (2000, 10, {"judge_max_answer_tokens": None}),
+            (2000, None, {}),
+            (2000, 10, {"style_control_method": "none"}),
+        ],
+    )
+    async def test_other_long_answers_are_still_judged(
+        self, config: ArenaResourcesServerConfig, words, reference_tokens, overrides
+    ):
+        server = self._reference_length_server(config, **overrides)
+        self._setup_judge_responses(server, ["[[A>B]]", "[[B>A]]"])
+        request = self._make_verify_request("word " * words)
+        request.category = "lmarena_v3"
+        request.style_reference_token_count = reference_tokens
+
+        result = await server.verify(request)
+
+        assert result.reward == approx(1.0)
+        assert len(result.games) == 2
+        assert result.answer_too_long_for_judge is False
+
     async def test_verify_v2_truncation_is_not_zeroed_by_style_setting(self, server: ArenaResourcesServer):
         server.config.style_control_method = "none"
         request = self._make_verify_request("Truncated answer")
@@ -1035,6 +1118,7 @@ class TestArenaResourcesServer:
                 "policy_answer",
                 "policy_reasoning",
                 "games",
+                "answer_too_long_for_judge",
                 "self_comparison",
                 "prompt_slices",
                 "is_lmarena_v2_prompt",

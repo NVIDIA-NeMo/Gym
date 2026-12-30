@@ -26,6 +26,7 @@ lmarena_v3:
       style_length_ratio_range: [0.5, 1.75]
       style_short_reference_max_tokens: 100
       style_short_response_max_tokens: 175
+      judge_max_answer_tokens: 200000
       judge_timeout_secs: 1800
       tokenizer_model: gpt-4o
       bootstrap_rounds: 100
