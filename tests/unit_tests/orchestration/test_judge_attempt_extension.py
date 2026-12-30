@@ -30,6 +30,7 @@ from nemo_gym.eval.rollout_reverification import bind_judge_failures, due_judge_
 from nemo_gym.orchestration.submit import inspect_recovery, recover
 from nemo_gym.rollouts.rollout_collection import RolloutAggregationHelper
 from nemo_gym.rollouts.rollout_records import logical_rollout_id
+from nemo_gym.rollouts.rollout_recovery import RunManifest
 from nemo_gym.rollouts.rollout_store import RolloutStore
 from tests.helpers.recovery_store_runs import collect_isolated, provider_failures_jsonl, save_store_run
 from tests.unit_tests.eval.recovery.test_eval_recovery_gate import judge_failed, scored
@@ -75,6 +76,18 @@ def _spent_run(tmp_path, last=None, **options):
     job_dir = _model_served_run(tmp_path, outcomes=[failed, *graded, last or scored(5, 0.5)], **options)
     _spend_judge_attempts(job_dir / "artifacts" / "rollouts.jsonl")
     return job_dir
+
+
+def _inputs(job_dir):
+    """What a later start of ``_model_served_run``'s run prepares."""
+    rows = [json.loads(line) for line in (job_dir / "source.jsonl").read_text().splitlines()]
+
+    def prepare():
+        inputs = json.loads(json.dumps(rows))
+        manifest = RunManifest.create(job_dir / "source.jsonl", inputs, {}, {"agent": {"responses_api_agents": {}}})
+        return inputs, manifest.model_copy(update={"max_rollout_attempts": 3})
+
+    return prepare
 
 
 def _extend(job_dir, n=1, reason="the grader is fixed", **options):
@@ -196,6 +209,61 @@ def test_a_cpu_only_run_takes_the_extension(tmp_path, judge_slurm_bin):
     assert [entry["by"] for entry in _journal(job_dir)] == [1]
     assert len(due_judge_failures(job_dir / "artifacts" / "rollouts.jsonl")) == 1
     assert (job_dir / ".gym_job_chain").read_text() == "100\n4242\n"
+
+
+def test_a_cpu_only_run_grades_the_opened_answer_beside_one_that_stays_spent(
+    tmp_path,
+    judge_slurm_bin,
+    monkeypatch,
+    verifier,  # noqa: F811
+):
+    failures = [json.loads(line) for line in provider_failures_jsonl(5, 4, 5).splitlines()]
+    job_dir = _spent_run(tmp_path, last=failures[0], cpu_only=True)
+    output = job_dir / "artifacts" / "rollouts.jsonl"
+    # Two more policy attempts were allowed earlier, and the judge failed on the last of task 5's five attempts.
+    (output.parent / "rollouts_attempt_extension").write_text("2\n")
+    with RolloutStore.start_or_resume(output, _inputs(job_dir), resume=True) as store:
+        for outcome in [*failures[1:], judge_failed(5) | {"_ng_failure_id": "judge-5"}]:
+            (row,) = store.pending()
+            store.record_dispatch(row)
+            store.record_outcome(row | {k: v for k, v in outcome.items() if not k.startswith(("_ng_task", "_ng_att"))})
+
+    out = recover(*_handle(job_dir), extend_judge_attempts=1, extend_judge_reason="the grader is fixed")
+
+    assert out.ok and out.dispatched == "reverify", out.decision.reason
+    assert out.decision.counts == {"scored": 4, "judge_recoverable": 1, "exhausted": 1}
+
+    async def run_from_config(self, config):
+        pass
+
+    monkeypatch.setattr(RolloutAggregationHelper, "run_from_config", run_from_config)
+    monkeypatch.setenv("SLURM_JOB_ID", "4242")
+    config = _queued_reverify_config(_queued_script(job_dir))
+    eval_cli._reverify_with_receipt({"config_paths": ["fixture.yaml"], "health_check_workers": 1}, config)
+
+    assert verifier["posted"] == [("rs", "/verify")]
+    settled = [json.loads(line) for line in output.read_text().splitlines()]
+    assert sorted(row["_ng_task_index"] for row in settled) == [0, 1, 2, 3, 4]
+
+
+def test_a_fresh_run_at_the_same_path_does_not_inherit_the_extension(tmp_path, judge_slurm_bin):
+    job_dir = _spent_run(tmp_path)
+    output = job_dir / "artifacts" / "rollouts.jsonl"
+    assert _extend(job_dir, n=10).dispatched == "reverify"
+    with RolloutStore.start_or_resume(output, _inputs(job_dir), resume=True) as resumed:
+        assert resumed.judge_attempt_cap == 13
+
+    with RolloutStore.start_or_resume(output, _inputs(job_dir), resume=False) as fresh:
+        assert fresh.started_fresh and fresh.judge_attempt_cap == 3
+        row = fresh.pending()[0]
+        fresh.record_dispatch(row)
+        failed = judge_failed(0) | {"_ng_failure_id": "judge-0"}
+        fresh.record_outcome(row | {k: v for k, v in failed.items() if not k.startswith("_ng_task")})
+    _spend_judge_attempts(output)
+
+    assert _journal(job_dir) == []
+    assert RolloutStore.read(output, import_legacy=False).judge_attempt_cap == 3
+    assert due_judge_failures(output) == []
 
 
 def test_a_cpu_only_run_whose_job_is_refused_keeps_no_extension(tmp_path, judge_slurm_bin):

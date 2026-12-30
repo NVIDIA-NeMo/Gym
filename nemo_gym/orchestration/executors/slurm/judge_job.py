@@ -317,6 +317,8 @@ class JudgeJobs:
                     shlex.quote(str(output)),
                     "--settle-receipt",
                     shlex.quote(str(receipt)),
+                    # A judge failure whose saved attempts are spent keeps its masked row; the rest are judged.
+                    "+skip_spent_judge_failures=True",
                     *flatten_run_args(run),
                 ]
             )

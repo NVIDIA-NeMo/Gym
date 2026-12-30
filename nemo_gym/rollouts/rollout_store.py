@@ -80,6 +80,7 @@ from nemo_gym.utils.path_utils import (
     aggregation_sources_path_for,
     attempt_extension_path_for,
     failures_path_for,
+    judge_extension_journal_path_for,
     rerun_masked_journal_path_for,
     resolved_config_path_for,
     resubmit_offset_path_for,
@@ -321,8 +322,9 @@ class RolloutStore:
             output,
             failures_path_for(output),
             resubmit_offset_path_for(output),
-            # An attempt extension an explicit recovery recorded for the run this one replaces.
+            # The attempt extensions explicit recoveries recorded for the run this one replaces.
             attempt_extension_path_for(output),
+            judge_extension_journal_path_for(output),
             # Its approvals to run masked results again name attempts this run numbers from 0 again.
             rerun_masked_journal_path_for(output),
             journal_path_for(output),
