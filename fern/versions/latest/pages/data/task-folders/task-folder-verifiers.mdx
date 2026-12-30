@@ -54,7 +54,10 @@ Two tasks of one dataset may write different keys. Gym pads no missing key and r
 | An empty or malformed file, a value that is not a finite number, or components with no finite sum | 0 | `harbor:invalid_reward` |
 | `test.sh` runs past `timeout_sec` (times the dataset's `timeout_multiplier`) without writing a reward | 0 | `harbor:verifier_timeout` |
 
-These rows count in the score, and a valid reward written before a timeout still stands. The first two rows have
+These rows count in the score, and a valid reward written before a timeout still stands. A single-turn task's
+`harbor:verifier_timeout` row also records `failure_outcome_action: count_as_zero` with the shared classification of a
+verification-stage failure (`failure_outcome_attribution: evaluation`), so `gym eval inspect` counts it toward the
+evaluation-side failure rate rather than as a failure of unknown cause. The first two rows have
 one exception: a separately run `test.sh` that exits 75 without a valid reward is masked, see below. Other
 failures, such as a lost sandbox or a reward that could not be copied out, set `mask_sample`: the rollout stays in
 `rollouts.jsonl` but is left out of the score.

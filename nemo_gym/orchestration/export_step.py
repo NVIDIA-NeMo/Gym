@@ -22,6 +22,7 @@ finished, retrying one that was interrupted) lives here.
 
 import json
 import os
+import signal
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -147,11 +148,16 @@ def main() -> None:
 
     if len(sys.argv) < 2:
         raise SystemExit("usage: python3 -m nemo_gym.orchestration.export_step <exporter> [+key=value ...]")
+    # Slurm ends a job with this signal at its time limit. As an exit, it lets an exporter remove its working directory,
+    # which can be in the benchmark's directory, and leaves the result at `running`, so a resumed job exports again.
+    previous = signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     try:
         run()
     except ConfigError as error:
         print(f"Error: {error}", file=sys.stderr)
         raise SystemExit(1) from None
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":  # pragma: no cover

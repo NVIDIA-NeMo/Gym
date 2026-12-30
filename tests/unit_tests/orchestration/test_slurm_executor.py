@@ -586,6 +586,55 @@ def test_a_benchmark_that_failed_to_enqueue_still_records_its_planned_log_source
     assert [s.name for s in by_name["bench_b"].log_sources] == ["driver", "policy"]
 
 
+def _directories(benchmark):
+    names = ("bench_dir", "artifacts_dir", "otel_dir", "model_calls_dir", "exports_dir")
+    return {name: getattr(benchmark, name) for name in names}
+
+
+def test_the_manifest_names_the_directories_each_benchmark_writes(tmp_path, monkeypatch):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    config = _config_with_a_service(tmp_path, ["bench_a"])
+    config.job.export = {"evalrdl": {}}
+    config.otel.enabled, config.otel.remote_export, config.otel.gym_telemetry = True, False, False
+
+    record = SlurmExecutor().run(config)
+
+    manifest = SubmissionRecord.load(json.loads((Path(record.run_dir) / MANIFEST_NAME).read_text()))
+    bench_dir = f"{record.run_dir}/bench_a"
+    assert _directories(manifest.benchmarks[0]) == {
+        "bench_dir": bench_dir,
+        "artifacts_dir": f"{bench_dir}/artifacts",
+        "otel_dir": f"{bench_dir}/otel",
+        "model_calls_dir": f"{bench_dir}/model-calls",
+        "exports_dir": f"{bench_dir}/exports",
+    }
+    assert manifest.benchmarks[0].job_dir == bench_dir
+
+
+@pytest.mark.parametrize(
+    ("run", "expected"),
+    [({"observability_enabled": False}, None), ({"model_call_capture_dir": "/captures"}, "/captures")],
+)
+def test_the_record_follows_the_jobs_own_settings_and_names_no_unused_directory(tmp_path, monkeypatch, run, expected):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    config = _config_with_a_service(tmp_path, ["bench_a"])
+    config.driver.benchmarks["bench_a"].run = run
+    config.otel.enabled = False
+
+    record = SlurmExecutor().run(config)
+    directories = json.loads(record.dumps())["benchmarks"][0]
+
+    assert directories["bench_dir"] == directories["job_dir"] == f"{record.run_dir}/bench_a"
+    assert directories["artifacts_dir"] == f"{record.run_dir}/bench_a/artifacts"
+    assert directories["model_calls_dir"] == expected
+    assert directories["otel_dir"] is None
+    assert directories["exports_dir"] is None
+
+
 def test_the_planned_log_sources_reach_the_manifest_and_the_local_index(tmp_path, monkeypatch):
     conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
     _install(monkeypatch, conn)

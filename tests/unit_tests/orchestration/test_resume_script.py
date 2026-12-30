@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 
 from nemo_gym.orchestration.api import ResumeConfig
+from nemo_gym.orchestration.executors.slurm import resume_script
 from nemo_gym.orchestration.executors.slurm.resume_script import (
     ACCOUNTING_UNKNOWN_PREFIX,
     CHAIN_END_JOURNAL_NAME,
@@ -2104,6 +2105,28 @@ def test_a_server_start_failure_with_saved_rollouts_keeps_the_saved_evidence_pat
     assert "restarting the run fresh" not in result.stdout
     assert not (tmp_path / f"{FRESH_RESTART_MARKER_NAME}.200").exists()
     assert result.returncode == 1 and "no eligible retries" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="the progress reporter reads /proc")
+@pytest.mark.parametrize("verdict", ["segment", "stop"])
+def test_a_slow_saved_evidence_read_logs_its_progress_and_keeps_its_decision(tmp_path, monkeypatch, verdict):
+    monkeypatch.setattr(resume_script, "ADMISSION_PROGRESS_INTERVAL_S", 1)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "rollouts_manifest.json").write_text("{}")
+    slow_reader = f"{shlex.quote(sys.executable)} -c 'import time; time.sleep(2.5)'; echo __GYM_CONTINUATION:{verdict}"
+
+    result = _run_prologue(tmp_path, ResumeConfig(max_retries=2), "FAILED", admission_command=slow_reader)
+
+    progress = re.search(r"^Still reading saved recovery evidence: (\d+)s elapsed\.$", result.stdout, re.M)
+    finished = re.search(r"^Continuation check finished in (\d+)s\.$", result.stdout, re.M)
+    assert progress and int(progress[1]) >= 1, result.stdout
+    assert finished and int(finished[1]) >= 2, result.stdout
+    if verdict == "segment":
+        assert result.returncode == 0 and "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "no eligible retries" in result.stdout and "REACHED_WORK" not in result.stdout, result.stdout
 
 
 # ---------------------------------------------------------------------------

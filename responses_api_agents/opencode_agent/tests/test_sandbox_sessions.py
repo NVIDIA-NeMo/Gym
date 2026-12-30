@@ -898,6 +898,81 @@ def test_http_splits_the_reasoning_block_a_gym_reply_starts_with(setup, tmp_path
     assert persisted[4]["content"][0]["text"] == "Answer: /app"
 
 
+@pytest.mark.parametrize(("suffix", "answer"), [("\t\n<think>literal</think> ", "<think>literal</think> "), ("", "")])
+def test_split_reply_attributes_the_session_response(setup, suffix, answer):
+    from nemo_gym.models.token_capture import TokenEntry, resolve_terminal
+
+    agent, sandbox = setup
+    agent.server_client.global_config_dict.token_id_capture = {"enabled": True, "all_agents": True}
+    original = "<think>line one\nline two</think>" + suffix
+    export = json.loads(sandbox.events)
+    export["messages"].append(
+        {
+            "info": {**export["messages"][-1]["info"], "finish": "stop"},
+            "parts": [{"type": "step-start"}, {"type": "text", "text": original}, {"type": "step-finish"}],
+        }
+    )
+    sandbox.events = json.dumps(export)
+    with TestClient(agent.setup_webserver()) as client:
+        client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).raise_for_status()
+        result = client.post(
+            "/ng-rollout/opencode-smoke-a2/training-token-capture/v1/responses", json={"input": "task"}
+        )
+        result.raise_for_status()
+        response = result.json()
+    assert response["output"][-2]["summary"][0]["text"] == "line one\nline two"
+    assert response["output"][-1]["content"][0]["text"] == answer
+    entries = [
+        TokenEntry(
+            capture_key="r",
+            model_call_id=call,
+            prompt_token_ids=[i],
+            generation_token_ids=[i + 1],
+            generation_log_probs=[-0.1],
+            output_items=[{"role": "assistant", "content": text}],
+        )
+        for i, (call, text) in enumerate([("bare", answer), ("scored", original)])
+    ]
+    assert resolve_terminal(entries, response).model_call_id == "scored"
+
+
+@pytest.mark.parametrize("later_step", [False, True], ids=["typed-reasoning", "reasoning-only-step"])
+def test_session_delivers_answer_before_trailing_reasoning(setup, later_step):
+    from responses_api_agents.opencode_agent.tests.test_app import MASK_SAMPLE_KEY, _assemble, _token_entry
+
+    agent, sandbox = setup
+    agent.server_client.global_config_dict.token_id_capture = {"enabled": True, "all_agents": True}
+    original = "<think>r</think>\n\n4"
+    export = json.loads(sandbox.events)
+    parts = [{"type": "step-start"}, {"type": "text", "text": original}]
+    if later_step:
+        parts.extend(
+            [{"type": "step-finish"}, {"type": "step-start"}, {"type": "text", "text": "<think>later</think>"}]
+        )
+    else:
+        parts.append({"type": "reasoning", "text": "later"})
+    export["messages"][-1]["parts"] = [*parts, {"type": "step-finish"}]
+    sandbox.events = json.dumps(export)
+    with TestClient(agent.setup_webserver()) as client:
+        client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).raise_for_status()
+        result = client.post(
+            "/ng-rollout/opencode-smoke-a2/training-token-capture/v1/responses", json={"input": "task"}
+        )
+        result.raise_for_status()
+    response = result.json()
+    assert [item["type"] for item in response["output"]] == ["reasoning", "message", "reasoning"]
+    assert response["output"][1]["content"][0]["text"] == "4"
+    entries = [
+        _token_entry("bare", [1], [2], {"role": "assistant", "content": "4"}),
+        _token_entry("scored", [3], [4], {"role": "assistant", "content": original}),
+    ]
+    built = _assemble("r", entries, "prefix_merging", "m", verified_response=response)
+    attribution = built["metrics"]["terminal_attribution"]
+    assert attribution["call_id"] == "scored", attribution
+    assert attribution["chain"] == "delivered" and not built[MASK_SAMPLE_KEY]
+    assert [item["generation_token_ids"] for item in built["rebuilt_response"]["output"]] == [[4]]
+
+
 async def test_http_keeps_an_empty_answer_when_the_final_gym_reply_is_only_reasoning(setup, tmp_path):
     # Without the empty final message, the judge's backward search would grade the earlier answer "4".
     from responses_api_agents.opencode_agent.tests.test_app import judge_final_answer
@@ -1160,6 +1235,28 @@ async def test_a_rollout_stop_that_cuts_a_step_short_leaves_its_usage_unknown(se
     assert [gap.detail for gap in closed.agent_observations.gaps if gap.code == "model_call_usage_unavailable"] == [
         "msg_stopped: step stopped before OpenCode stored its usage"
     ]
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [RolloutStopRequest(reason="task_ended", completed=True), RolloutStopRequest(reason="budget")],
+    ids=["task-ended", "budget"],
+)
+async def test_a_rollout_stop_excuses_the_step_it_cut(setup, tmp_path, stop):
+    agent, sandbox = setup
+    sandbox.blocked = True
+    save_an_open_step(sandbox)
+    capture_observations(sandbox, tmp_path)
+    expire_on_marker(sandbox)
+    request, session_id, task = await activate(agent, sandbox)
+
+    assert (await agent.stop_rollout(seed().episode_id.capture_key, stop)).stopped is True
+    await asyncio.wait_for(task, 10)
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+
+    # The stop ended OpenCode inside the open step, as its time limit would, so that step is not missing evidence.
+    assert [turn.source_message_id for turn in closed.trajectory.turns] == ["message-1"]
+    assert "turns_unavailable" not in {gap.code for gap in closed.trajectory.gaps}
 
 
 def list_store(sandbox, *names):
@@ -2157,6 +2254,40 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
         assert retry.json() == closed.json()
         assert client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"}).status_code == 409
     sandbox.disconnect.assert_awaited_once()
+
+
+def save_an_open_step(sandbox):
+    """Make the saved session end in a step OpenCode started and never finished, after its answered step."""
+    export = json.loads(sandbox.events)
+    answered = export["messages"][-1]
+    answered["parts"] = [{"type": "step-start"}, *answered["parts"], {"type": "step-finish"}]
+    export["messages"].append(
+        {"info": {"role": "assistant", "time": {"created": 101}}, "parts": [{"type": "step-start"}]}
+    )
+    sandbox.events = json.dumps(export)
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [{"timed_out": True}, {"timed_out": True, "pause_expired": True}, {}],
+    ids=["time-limit", "expired-pause", "own-exit"],
+)
+def test_a_close_excuses_the_open_step_of_a_run_its_time_limit_ended(setup, tmp_path, receipt):
+    agent, sandbox = setup
+    save_an_open_step(sandbox)
+    timed_out = bool(receipt)
+    if timed_out:
+        sandbox.result.update(receipt, return_code=-9)
+    capture_observations(sandbox, tmp_path)
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+    assert closed.status_code == 200
+    trajectory = closed.json()["trajectory"]
+    assert [turn["source_message_id"] for turn in trajectory["turns"]] == ["message-1"]
+    # Only a run ended at its time limit, or as at it, explains a last step without its end.
+    assert ("turns_unavailable" in {gap["code"] for gap in trajectory["gaps"]}) is not timed_out
 
 
 def test_an_expired_checkpoint_pause_is_incomplete_without_an_agent_timeout(setup, tmp_path):

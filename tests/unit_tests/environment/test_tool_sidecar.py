@@ -27,7 +27,6 @@ from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
 from pydantic import ValidationError
 
-from nemo_gym.agents.utils import sandbox_python
 from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config.config_types import BaseServerConfig
 from nemo_gym.core.episode_types import EpisodeId, TaskId
@@ -35,6 +34,7 @@ from nemo_gym.core.run_token import RUN_TOKEN_ENV, RUN_TOKEN_HEADER
 from nemo_gym.environment import tool_sidecar, tool_sidecar_host
 from nemo_gym.environment.tool_sidecar import ToolSidecarResources, _SidecarShell
 from nemo_gym.environment.tool_sidecar_host import build_app
+from nemo_gym.sandbox import python_runtime
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.providers.base import SandboxExecResult
 from nemo_gym.server_runtime.attempt_sandbox import (
@@ -502,8 +502,8 @@ def test_prepare_distinguishes_an_unavailable_pin_from_an_offline_cache_miss(
     monkeypatch.setattr(LedgerResourcesServer, "tool_host_runtime", ToolSidecarResources.tool_host_runtime)
     monkeypatch.setattr(tool_sidecar, "TOOL_HOST_REQUIREMENTS", ())
     monkeypatch.setattr(LedgerResourcesServer, "tool_sidecar_requirements", ("sidecar-test-package==999",))
-    monkeypatch.setattr(sandbox_python, "_cache_dir", lambda: tmp_path)
-    monkeypatch.setattr(sandbox_python, "_python_archive", AsyncMock(return_value=tmp_path / "python.tar.gz"))
+    monkeypatch.setattr(python_runtime, "_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(python_runtime, "_python_archive", AsyncMock(return_value=tmp_path / "python.tar.gz"))
     monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv"))
     monkeypatch.setenv("UV_OFFLINE", str(offline).lower())
     monkeypatch.setenv("UV_NO_INDEX", str(not offline).lower())

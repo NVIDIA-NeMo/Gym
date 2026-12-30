@@ -65,7 +65,7 @@ exclude-dependencies = [
 ]
 
 [tool.uv.sources]
-gymnasium = { git = "https://github.com/aroshanghias-nvd/VisGym.git", rev = "33f996cda320db5f127b1e2a858c5653bebc90fc" }
+gymnasium = { git = "https://github.com/aroshanghias-nvd/VisGym.git", rev = "ec7d7461fac435f24fec3f094974ffa1b3466ba7" }
 nemo-gym = { path = "../..", editable = true }
 
 [tool.uv.sources.nemo-lens]

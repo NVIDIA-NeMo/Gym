@@ -82,8 +82,12 @@
 
 # suggest: /nemo_gym/rollouts/ @nvidia-nemo/gym_reviewers_rollouts
 # suggest: /nemo_gym/rollouts/harness_capabilities/ @nvidia-nemo/gym_reviewers_agents
+# suggest: /nemo_gym/rollouts/health/ @nvidia-nemo/gym_reviewers_rollouts @giuliolovisotto
+# suggest: /nemo_gym/rollouts/rollout_health.py @nvidia-nemo/gym_reviewers_rollouts @giuliolovisotto
 # suggest: /nemo_gym/trajectory/ @nvidia-nemo/gym_reviewers_rollouts
 # suggest: /tests/unit_tests/rollouts/ @nvidia-nemo/gym_reviewers_rollouts
+# suggest: /tests/unit_tests/rollouts/test_rollout_health.py @nvidia-nemo/gym_reviewers_rollouts @giuliolovisotto
+# suggest: /tests/unit_tests/rollouts/test_health_timeouts.py @nvidia-nemo/gym_reviewers_rollouts @giuliolovisotto
 # suggest: /tests/unit_tests/trajectory/ @nvidia-nemo/gym_reviewers_rollouts
 
 # suggest: /nemo_gym/sandbox/ @nvidia-nemo/gym_reviewers_sandbox

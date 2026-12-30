@@ -38,8 +38,9 @@ gdpval_codex_agent:
       # 32,768 tokens for its reply: 196,608 + 32,768 + 32,768 = 262,144 fits a full reply with a short tool
       # result. At 229,376 the compaction call would usually overflow the window.
       model_auto_compact_token_limit: 196608
-      # The Codex process, inside the environment server's default_episode_timeout_seconds.
-      timeout: 10800
+      # GDPVal's time limit per task, the same in every preset: the Codex process, inside the environment server's
+      # default_episode_timeout_seconds (18,000), which also covers the install and judging.
+      timeout: 12600
       session_close_timeout_seconds: 90
       # A Codex MCP call that times out keeps running on the server and holds back the next call to it, so keep
       # this well above a slow web call: httpx gives each step of a search or fetch up to 180 s.

@@ -48,7 +48,13 @@ from environment_servers.harbor.session import (
     resolve_env_templates,
 )
 from nemo_gym import __version__
-from nemo_gym.core import BaseEpisodeRequest, NeMoGymResponse, failure_kinds
+from nemo_gym.core import (
+    BaseEpisodeRequest,
+    FailureBoundary,
+    NeMoGymResponse,
+    failure_kinds,
+    observe_scored_despite_failure,
+)
 from nemo_gym.data.tasks.harbor import (
     HarborArtifact,
     HarborTask,
@@ -1248,14 +1254,14 @@ class HarborVerificationMixin:
         )
         if rewards is None and timed_out:
             # A reward written before the kill still counts; only a run that left none is the timeout.
-            return (
-                self._measured(
-                    0.0,
-                    VERIFIER_TIMEOUT_KIND,
-                    f"test.sh exceeded [verifier].timeout_sec={settings.timeout_sec}; tail: {_stdout_tail(logs_dir)}",
-                )
-                | extras
+            reason = f"test.sh exceeded [verifier].timeout_sec={settings.timeout_sec}; tail: {_stdout_tail(logs_dir)}"
+            observe_scored_despite_failure(
+                boundary=FailureBoundary.ENVIRONMENT,
+                failure_kind=VERIFIER_TIMEOUT_KIND,
+                failure_reason=reason,
+                stage="verification",
             )
+            return self._measured(0.0, VERIFIER_TIMEOUT_KIND, reason) | extras
         unreachable_host = None
         if rewards is None or select_reward(rewards) == 0.0:
             stdout = logs_dir / Path(VERIFIER_STDOUT).name

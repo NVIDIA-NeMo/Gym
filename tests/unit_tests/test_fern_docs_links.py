@@ -224,12 +224,15 @@ class TestFernDocsLinks(unittest.TestCase):
 
         workflows = (
             ".github/workflows/fern-docs-ci.yml",
-            ".github/workflows/fern-docs-preview.yml",
             ".github/workflows/publish-fern-docs.yml",
         )
         for workflow in workflows:
             with self.subTest(workflow=workflow):
                 self.assertIn("node-version: '22'", read(workflow))
+
+        preview = read(".github/workflows/fern-docs-preview.yml")
+        self.assertNotIn("fern-api", preview)
+        self.assertNotIn("FERN_TOKEN", preview)
 
     def test_prerequisites_disclose_default_quickstart_credentials(self):
         prerequisites = read("fern/versions/latest/pages/get-started/prerequisites.mdx")

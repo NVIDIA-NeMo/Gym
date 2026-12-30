@@ -75,11 +75,17 @@ from environment_servers.harbor.sandboxes import (
     SEED_CREATE_GRACE_S,
     HarborSandboxMixin,
 )
-from environment_servers.harbor.session import HarborSession, HarborSessionMixin, resolve_env_templates
+from environment_servers.harbor.session import (
+    HarborSession,
+    HarborSessionMixin,
+    has_env_templates,
+    resolve_env_templates,
+)
 from environment_servers.harbor.steps import HarborStepsMixin, StepPrepareError
 from environment_servers.harbor.users import HarborUsersMixin
 from environment_servers.harbor.verifier import (
     COLLECT_HOOK_GRACE_S,
+    VERIFIER_TIMEOUT_KIND,
     HarborVerificationMixin,
     _verifier_gets_overlay,
     _verifier_image,
@@ -126,6 +132,7 @@ from nemo_gym.core import (
     NeMoGymResponse,
     NgFailureEvent,
     TaskId,
+    classify_failure,
     failure_kinds,
     model_sampling_path_segment,
     sdk_error_details,
@@ -148,6 +155,7 @@ from nemo_gym.data.tasks.harbor import (
     TaskDataError,
     TaskDataSchema,
     check_row_matches_folder,
+    compose_environment_from_host,
     load_task,
     load_task_data_schema,
     wrap_first_instruction,
@@ -179,6 +187,9 @@ from nemo_gym.trajectory import (
     AtifExportError,
     SandboxObservation,
     TrajectoryRecord,
+    VerifierGradingRecord,
+    VerifierInvocation,
+    grading_result_binding,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
@@ -989,8 +1000,55 @@ class HarborEnvironmentServer(
             ng_agent_observations=agent_observations,
             ng_trajectory=agent_trajectory,
         )
+        # In a thread: a shared verifier's Compose check reads the task's Compose files. A check that fails leaves the
+        # grade unrecorded rather than failing the graded episode.
+        try:
+            result.ng_verifier_invocations = await asyncio.to_thread(self._verifier_invocations, session, result)
+        except Exception as error:
+            LOGGER.warning("Could not record verification for %s (%s)", session.task.task_id, type(error).__name__)
         self._trace_score(session.task.task_id, episode_key, result)
         return HarborEpisodeResponse(episode_id=request.episode_id, task_id=request.task.task_id, result=result)
+
+    def _verifier_invocations(self, session: HarborSession, result: HarborEpisodeResult) -> list[VerifierInvocation]:
+        """The single-turn episode's verification as the shared verify path records a resources server's: one
+        completed verifier invocation whose grading record names this server, carries the score and binds the
+        graded response and score (``grading_result_binding``).
+
+        It is recorded only when ``test.sh`` ran and wrote a valid reward: none for a masked sample or one scored 0
+        with a ``failure_kind`` (no or an invalid reward file, a verifier timeout). A grading record says the
+        verifier asked no model, which this server cannot observe for a ``test.sh`` handed a host or secret value
+        (a judge's API key goes in through a ``${NAME}`` template), so such a task records none either, as a
+        resources server that may call an uninstrumented model does not. Every table that can reach ``test.sh``
+        counts: ``[verifier].env`` and the sandbox's own table, ``[environment.env]`` for a shared verifier (it runs in
+        the agent's sandbox) or a separate one without a ``[verifier.environment]`` (it inherits it), else
+        ``[verifier.environment].env`` (:meth:`_create_verifier_sandbox`), the sandbox provider's own configuration
+        when it may add environment (:meth:`_provider_environment_unknown`; for a shared verifier, that of every
+        Compose service it can reach too, a GPU sidecar's block included), and, for a shared verifier, any Compose
+        service's ``environment`` that reads a host value, ``main``'s it inherits and a sidecar's it can call
+        (:func:`compose_environment_from_host`).
+        """
+        task = session.task
+        sandbox_env = task.config.environment.env
+        if result.verifier_mode == "separate" and task.config.verifier.environment is not None:
+            sandbox_env = task.config.verifier.environment.env
+        env_tables = [task.config.verifier.env, sandbox_env]
+        if (
+            result.mask_sample
+            or result.failure_kind is not None
+            or not result.verifier_rewards
+            or result.verifier_return_code is None
+            or any(has_env_templates(env) for env in env_tables)
+            or self._provider_environment_unknown(task, session.compose if result.verifier_mode == "shared" else None)
+            or (result.verifier_mode == "shared" and compose_environment_from_host(task, self.config.compose_overlay))
+        ):
+            return []
+        binding = grading_result_binding(result)
+        if binding is None:
+            return []
+        record = VerifierGradingRecord(
+            verifier=self.config.name, score=result.reward, verdict="scored", result_binding_sha256=binding
+        )
+        return [VerifierInvocation(invocation_id=f"verify-{uuid4().hex}", status="completed", grading_record=record)]
 
     @staticmethod
     def _trace_score(task_id: str, episode_key: str, result: HarborEpisodeResult) -> None:
@@ -1093,7 +1151,7 @@ class HarborEnvironmentServer(
             LOGGER.error(f"{task.task_id}: could not export the agent transcript to ATIF: {error}")
             return self._masked(TRAJECTORY_EXPORT_KIND, f"Could not export the agent transcript to ATIF: {error}")
         if turn is None:
-            return await self._run_verifier(session, trajectory, response=agent_response)
+            return counted_verifier_deadline(await self._run_verifier(session, trajectory, response=agent_response))
         step = turn[0]
         # Harbor's per-step order: the collection pass (hooks, /logs/artifacts, the task's and the step's artifacts)
         # after the agent and before the verifier, into the turn's own logs folder. Nothing is stopped, except on the
@@ -2234,6 +2292,22 @@ def candidate_oom_outcome(response: NeMoGymResponse) -> dict[str, Any] | None:
         "failure_reason": "The sandbox provider killed the task's sandbox at its memory limit during the agent's turn",
         "failure_outcome_action": OutcomeAction.COUNT_AS_ZERO,
         "failure_outcome_attribution": FailureClass.MODEL,
+    }
+
+
+def counted_verifier_deadline(outcome: dict[str, Any]) -> dict[str, Any]:
+    """``outcome`` with the decision a single-turn episode's verifier deadline carries, else ``outcome`` unchanged.
+
+    ``test.sh`` that ran past ``[verifier].timeout_sec`` without writing a reward is a measured 0 with the kind
+    ``harbor:verifier_timeout``, as Harbor scores it. The row records that ``count_as_zero`` decision with the shared
+    classification of a verification-stage failure (``classify_failure``), so ``gym eval inspect`` counts it in the
+    evaluation-side failure rate instead of as a failure of unknown cause. A multi-step roll-up keeps its fields.
+    """
+    if outcome.get("failure_kind") != VERIFIER_TIMEOUT_KIND or outcome.get("mask_sample") or outcome.get("reward"):
+        return outcome
+    return outcome | {
+        "failure_outcome_action": OutcomeAction.COUNT_AS_ZERO,
+        "failure_outcome_attribution": classify_failure(failure_kind=VERIFIER_TIMEOUT_KIND, stage="verification"),
     }
 
 

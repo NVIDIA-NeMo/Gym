@@ -51,6 +51,7 @@ from nemo_gym.data.tasks.harbor import (
     HarborTask,
     HarborTaskError,
     ImageConfigError,
+    OverlayRun,
     check_task_compose_fields,
     check_task_compose_services,
     check_task_sidecar_extra_hosts,
@@ -170,6 +171,12 @@ def _pull_retry_delay(attempt: int) -> float:
     return base * random.uniform(0.5, 1.5)
 
 
+# Providers whose sandboxes get only the environment the task sets (``SandboxSpec.env``), never the server's own.
+# Docker, OpenShell, OpenSandbox and ECS Fargate do too unless their configuration adds some
+# (``_block_may_add_environment``).
+_TASK_ENV_ONLY_PROVIDERS = frozenset({"daytona", "e2b"})
+
+
 def _provider_name(provider_config: Any) -> str | None:
     """The registry name of a resolved single-key provider config; ``None`` for a provider instance (tests)."""
     return next(iter(provider_config)) if isinstance(provider_config, Mapping) else None
@@ -254,7 +261,8 @@ class HarborSandboxMixin:
             # So is the user of every overlay RUN line (`USER root:1234` then `RUN ...`): the line would run with
             # the group lost or be refused by `su` half-way through the overlay, so the task is refused whole.
             for step in task.overlay:
-                self._refuse_unsupported_group(task, step.user, global_config_dict)
+                if isinstance(step, OverlayRun):
+                    self._refuse_unsupported_group(task, step.user, global_config_dict)
         in_task_image = runs_task_image and not task.overlay
         user = _creation_user(task, default) if in_task_image else None
         provider_options = self._provider_options_within(resources, task, role)
@@ -365,6 +373,44 @@ class HarborSandboxMixin:
             global_config_dict = get_global_config_dict()
         provider_config = resolve_provider_config(self._provider_ref(task), global_config_dict)
         return _provider_name(provider_config) or getattr(provider_config, "name", None)
+
+    def _provider_environment_unknown(self, task: HarborTask, compose: AsyncSandboxCompose | None = None) -> bool:
+        """Whether a provider that runs sandboxes the verifier can reach may give them environment the task does not
+        set, such as a judge's key. Both sandbox roles, the agent's and a separate verifier's, start through
+        :meth:`_provider_ref`. A shared verifier can also reach every service of the episode's Compose group
+        (``compose``), so the block each service started on counts too, routed as at startup
+        (:meth:`_sidecar_provider_ref` over the group's document): a GPU sidecar's block, say."""
+        refs = {self._provider_ref(task)}
+        if compose is not None:
+            services = compose.document["services"]
+            refs |= {self._sidecar_provider_ref(task, service) for name, service in services.items() if name != "main"}
+        global_config_dict = get_global_config_dict()
+        return any(self._block_may_add_environment(resolve_provider_config(ref, global_config_dict)) for ref in refs)
+
+    def _block_may_add_environment(self, provider_config: Any) -> bool:
+        """Whether one resolved provider block may start a sandbox with environment the task does not set. The
+        providers in ``_TASK_ENV_ONLY_PROVIDERS`` start a sandbox with the task's own environment alone. Four more do
+        unless their configuration adds some: Docker's ``create.extra_run_args`` and ``run_args`` (``--env``,
+        ``--env-file``), OpenShell's credential ``providers``, OpenSandbox's ``setup.env`` and ``setup.commands``, and
+        ECS Fargate's ``extra_env``, ``outside_endpoints`` (each a URL in a variable) and base ``task_definition``
+        (its container's environment, which Gym cannot read). Any other provider may add some (Apptainer, Enroot,
+        bwrap and the local provider start from the server's own)."""
+        name = _provider_name(provider_config)
+        if name is None or name in _TASK_ENV_ONLY_PROVIDERS:
+            return False
+        block = (provider_config[name] or {}) if name in ("docker", "opensandbox", "ecs_fargate") else {}
+        options = self.config.sandbox_provider_options
+        if name == "docker":
+            create = block.get("create") or {}
+            return bool(create.get("extra_run_args") or options.get("run_args"))
+        if name == "openshell":
+            return bool(options.get("providers"))
+        if name == "opensandbox":
+            setup = block.get("setup") or {}
+            return bool(setup.get("env") or setup.get("commands"))
+        if name == "ecs_fargate":
+            return bool(block.get("extra_env") or block.get("task_definition") or options.get("outside_endpoints"))
+        return True
 
     async def _create_sandbox(self, task: HarborTask, workdir: str | None, *, episode_key: str) -> AsyncSandbox:
         """Start the agent's sandbox, with the in-server image pull retries."""

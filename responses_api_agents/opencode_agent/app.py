@@ -71,6 +71,7 @@ from nemo_gym.agents import (
     check_restored,
     check_sandbox_access_env,
     exec_idempotent,
+    harness_kill_evidence,
     is_harness_termination_failure,
     observe_sandbox_oom,
     resolve_agent_timeout,
@@ -140,6 +141,7 @@ from responses_api_agents.opencode_agent.continuation import (
     classify_opencode_run,
     opencode_error_event_error,
 )
+from responses_api_agents.opencode_agent.observability import split_reply_metadata
 from responses_api_agents.opencode_agent.opencode2 import LABEL_FILE as OPENCODE2_LABEL_FILE
 from responses_api_agents.opencode_agent.opencode2 import PLUGIN_DIRECTORY as OPENCODE2_PLUGIN_DIRECTORY
 from responses_api_agents.opencode_agent.opencode2 import PLUGIN_SOURCE as OPENCODE2_PLUGIN_SOURCE
@@ -665,6 +667,10 @@ async def _slot(semaphore: asyncio.Semaphore, *, deadline: float | None) -> Asyn
 
 class _ActivationDeadlineExpired(Exception):
     """The immutable activation window elapsed before process launch."""
+
+
+# An event loop with millisecond timers can raise a deadline's timeout about a millisecond before the deadline.
+_DEADLINE_SEEN_EARLY_SECONDS = 0.01
 
 
 def _dump_with_serialized_member(value: dict[str, Any], member: str, serialized: str) -> str:
@@ -1321,6 +1327,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         collect_observations: bool = True,
         trajectory: Optional[TrajectoryRecord] = None,
         timeout: float | None = None,
+        terminal_metadata: dict[str, str] | None = None,
     ) -> tuple[list[Any], dict[str, int], str, AgentObservationBundle, Optional[_LocalRunFailure]]:
         """Run one headless OpenCode session and read its persisted artifact.
 
@@ -1401,7 +1408,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             output_items, usage = (
                 ([], {"input_tokens": 0, "output_tokens": 0, "cached_tokens": None})
                 if timed_out
-                else parse_opencode_session(db_path, gym_reasoning=self.config.model_server is not None)
+                else parse_opencode_session(
+                    db_path, gym_reasoning=self.config.model_server is not None, terminal_metadata=terminal_metadata
+                )
             )
             observations = AgentObservationBundle(schema_version="2.0", source="opencode")
             if collect_observations:
@@ -1415,6 +1424,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                         clock_domain=f"opencode-wall:{uuid4().hex}",
                         agent_instance=f"opencode-agent:{uuid4().hex}",
                         observation_schema_version="2.0",
+                        ended_at_time_limit=timed_out,
                     )
                 except Exception:
                     LOG.exception("failed to read OpenCode session artifact")
@@ -1506,6 +1516,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         )
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
 
+        terminal_metadata = {}
         output_items, usage, model_name, observations, failure = await self._run_opencode(
             user_message,
             system_prompt,
@@ -1513,6 +1524,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             collect_observations=collect_observations,
             trajectory=trajectory,
             timeout=timeout,
+            terminal_metadata=terminal_metadata if self._token_id_capture_enabled() else None,
         )
         if collect_observations:
             observations.gaps.append(ObservationGap(code="no_sandbox_runtime"))
@@ -1579,6 +1591,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 total_tokens=input_tokens + output_tokens,
             ),
             metadata={AGENT_TIMEOUT_METADATA_KEY: str(timeout)},
+            **terminal_metadata,
             **run_outcome,
         )
         if failure is not None and failure.status == "failed":
@@ -2851,10 +2864,15 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         return texts[-1], system, media
 
     def _session_output(
-        self, export: dict[str, Any], observations: AgentObservationBundle
+        self,
+        export: dict[str, Any],
+        observations: AgentObservationBundle,
+        *,
+        terminal_metadata: dict[str, str] | None = None,
     ) -> list[NeMoGymResponseOutputItem]:
         output = []
         gym_reasoning = self.config.model_server is not None
+        answer_source = None
         for message in export.get("messages", []):
             if message.get("info", {}).get("role") != "assistant":
                 continue
@@ -2885,11 +2903,22 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                             if isinstance(item, NeMoGymFunctionCallOutput):
                                 item.output = state.get("output") or state.get("error") or ""
                     output.extend(items)
+                    if items and isinstance(items[-1], NeMoGymResponseOutputMessage):
+                        answer_source = (
+                            parts,
+                            index,
+                            items[-1].content[0].text,
+                            message["info"].get("untranslatedContent", False),
+                        )
+                    elif part.get("type") == "tool":
+                        answer_source = None
                 except Exception:
                     # A malformed or newer artifact must not discard already captured turns.
                     observations.gaps.append(
                         ObservationGap(code="agent_artifact_record_unparseable", detail=str(part.get("type")))
                     )
+        if gym_reasoning and terminal_metadata is not None and answer_source is not None:
+            terminal_metadata.update(split_reply_metadata(*answer_source))
         return output
 
     @staticmethod
@@ -3047,12 +3076,17 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 task_id=state.request.task_id.task_id,
                 rollout_id=state.request.episode_id.capture_key,
             )
-            return self._make_session_response(
+            response = self._make_session_response(
                 state,
                 body,
                 timeout=timeout,
                 outcome=OpenCodeRunOutcome(status="incomplete", error_type="timeout"),
             )
+            # Only the activation's own deadline is the agent's time limit: a step that timed out before it keeps
+            # its cause and states no limit.
+            if monotonic() >= deadline - _DEADLINE_SEEN_EARLY_SECONDS:
+                response = self.report_outcome(response, {"timed_out": True})
+            return response
         except BaseException as error:
             failure = error
             raise
@@ -3853,9 +3887,14 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 output_captured = False
         output = []
         usage = None
+        terminal_metadata = {}
         if export.get("messages"):
             try:
-                output = self._session_output(export, observations)
+                output = self._session_output(
+                    export,
+                    observations,
+                    terminal_metadata=terminal_metadata if self._token_id_capture_enabled() else None,
+                )
                 usage = self._session_usage(export)
                 # The response usage is unknown because OpenCode never stored the usage of these steps.
                 for message_id, info in self._usage_infos(export):
@@ -3920,6 +3959,26 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             error, mcp_failed = mcp_unconfirmed, True
         if context_limit:
             outcome = OpenCodeRunOutcome(status="incomplete")
+        # Nobody stopped the harness, yet a harness process died (a tool command's signal, the OOM killer or a crash).
+        # Blame the agent only on positive evidence: stop signals that its tools sent the supervisor.
+        if failure is None and error:
+            harness_kill = harness_kill_evidence(
+                harness="OpenCode",
+                cleanup=result,
+                cleanup_receipt_missing=state.session.cleanup_receipt_missing,
+                launch_return_code=state.session.launch_return_code,
+            )
+            if harness_kill:
+                label = "agent_killed_harness" if (result or {}).get("foreign_signals") else "harness_killed"
+                error = f"{label}: {harness_kill}; {error}"
+                observations.gaps.append(ObservationGap(code=label, detail=harness_kill))
+        if foreign_signals := (result or {}).get("foreign_signals"):
+            observations.gaps.append(
+                ObservationGap(
+                    code="harness_signals_ignored",
+                    detail=f"stop signals from inside the sandbox, ignored: supervisor {foreign_signals}",
+                )
+            )
         graded_error = None
         # A failure OpenCode reported from the model endpoint is classified below, not graded here.
         if (
@@ -4042,6 +4101,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             error_message=reported_message,
             graded_error=graded_error,
         )
+        if terminal_metadata:
+            response = response.model_copy(update=terminal_metadata)
         step_limit = opencode2_reached_step_limit if self._opencode2 else reached_step_limit
         if step_limit(export, _build_step_limit(self.config.opencode_config)):
             # The environment decides whether an answer given at or after the step limit is scored.

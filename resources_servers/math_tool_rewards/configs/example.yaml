@@ -23,3 +23,23 @@ policy_model:
   responses_api_models:
     vllm_model:
       entrypoint: app.py
+
+# The published example rows are tool-free. The training adapter also accepts evidence from sandboxed harnesses.
+math_tool_rewards_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server: {type: resources_servers, name: math_tool_rewards}
+      model_server: {type: responses_api_models, name: policy_model}
+
+math_tool_rewards_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      entrypoint: app.py
+      resources_server: {type: resources_servers, name: math_tool_rewards}
+      agent_server: {type: responses_api_agents, name: math_tool_rewards_simple_agent}
+      forward_agent_evidence: true
+      verifier_sandbox:
+        provider: sandbox
+        ttl_s: 25200
+        resources: {memory_mib: 6144}

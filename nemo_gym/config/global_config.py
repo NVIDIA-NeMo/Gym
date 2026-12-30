@@ -296,6 +296,7 @@ AGENT_SESSION_AGENT_TYPES = frozenset(
         "prefix_pass_k_agent",
         "prime_agent",
         "qwen_code_agent",
+        "react_toolbelt_agent",
         "simple_agent",
         "simple_strands_agent",
         "stirrup_agent",
@@ -330,6 +331,7 @@ ROLLOUT_STOP_AGENT_TYPES = frozenset(
         "pi_agent",
         "prime_agent",
         "qwen_code_agent",
+        "react_toolbelt_agent",
         "stirrup_agent",
         "terminus_2_agent",
     }
@@ -743,6 +745,16 @@ _HYDRA_NO_SAVED_CONFIG_OVERRIDES = ("hydra.output_subdir=null", "hydra.mode=RUN"
 
 
 class GlobalConfigDictParser(BaseModel):
+    @staticmethod
+    def server_config_yaml(config: DictConfig) -> str:
+        """Serialize the config for servers that start in a different working directory from the collector."""
+        output = config.get("output_jsonl_fpath")
+        if isinstance(output, str) and output and not Path(output).is_absolute():
+            # Keep the caller's path in CLI diagnostics and preserve symlinks for the collector's companion checks.
+            config = deepcopy(config)
+            config["output_jsonl_fpath"] = str(Path(output).absolute())
+        return OmegaConf.to_yaml(config)
+
     def parse_global_config_dict_from_cli(self) -> DictConfig:
         # We need to monkeypatch hydra here so that it doesn't use Hydra help so that we can use our own help down the line
         hydra_main_module = import_module("hydra.main")
@@ -1301,6 +1313,7 @@ Duplicate config paths:
         Those agents either do not implement agent sessions or are in HOST_RUN_SWAP_AGENT_TYPES, whose swap template
         runs on the host through /run, so single_agent_turn_legacy would fail every episode.
         The relay calls the agent's own /run, as the environment did before it moved to agent sessions.
+        It cannot lend an attempt or verifier sandbox, so a server that configures one is refused here.
         """
         for instance_name, instance in global_config_dict.items():
             if not isinstance(instance, DictConfig):
@@ -1318,6 +1331,12 @@ Duplicate config paths:
                 raise ConfigError(
                     f"Environment server '{instance_name}' configures an attempt sandbox, but the legacy_agent relay "
                     f"for '{agent_name}' cannot lend it. Choose a session agent that accepts the sandbox."
+                )
+            if server.get("verifier_sandbox") is not None:
+                raise ConfigError(
+                    f"Environment server '{instance_name}' configures a verifier_sandbox, but the legacy_agent relay "
+                    f"for '{agent_name}' cannot lend it to /verify, so every rollout would fail there. Choose a "
+                    f"session agent this environment supports."
                 )
             logger.info(
                 f"Environment server '{instance_name}' runs '{agent_name}' through a legacy_agent relay: "

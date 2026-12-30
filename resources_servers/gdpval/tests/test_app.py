@@ -74,6 +74,13 @@ def _server(reward_mode: str = "rubric", **extra) -> GDPValResourcesServer:
     return GDPValResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
 
 
+def test_deliverables_follow_the_run_output(tmp_path, monkeypatch) -> None:
+    output = tmp_path / "artifacts" / "rollouts.jsonl"
+    monkeypatch.setattr(GDPValResourcesServer, "_global_config", lambda self: {"output_jsonl_fpath": str(output)})
+    server = _server(persist_deliverables_dir=None)
+    assert server.config.persist_deliverables_dir == str(output.parent / "gdpval" / output.name / "deliverables_cache")
+
+
 # A submission with no files: /verify needs a deliverables directory, and the empty one leaves the transcript to judge.
 _NO_FILES = tempfile.TemporaryDirectory()
 
@@ -1785,7 +1792,8 @@ class TestMultiReference:
         assert resp.judge_response["reference_count"] == 2
 
     @pytest.mark.asyncio
-    async def test_reference_ids_filter_judges_subset(self, tmp_path) -> None:
+    @pytest.mark.parametrize("requested", [None, ["gpt5", "nonexistent"]])
+    async def test_reference_ids_filter_judges_subset(self, tmp_path, requested) -> None:
         """``reference_ids`` on the verify request restricts judging to the named
         references; unknown ids are ignored."""
         eval_dir = tmp_path / "eval" / "task_task-1" / "repeat_0"
@@ -1813,8 +1821,8 @@ class TestMultiReference:
         def fake_run_trials(**_kwargs):
             return {"winner": "[[B]]", "win_count_a": 1, "win_count_b": 3, "tie_count": 0, "task_count": 4}
 
-        # Only judge against gpt5 (and an unknown id, which is ignored).
-        body = _verify_request(deliverables_dir=str(eval_dir), reference_ids=["gpt5", "nonexistent"])
+        server.config.default_reference_ids = ["kimi"]
+        body = _verify_request(deliverables_dir=str(eval_dir), reference_ids=requested)
 
         with (
             patch("resources_servers.gdpval.comparison.run_trials", side_effect=fake_run_trials),
@@ -1824,7 +1832,7 @@ class TestMultiReference:
         ):
             resp = await server.verify(_NO_SESSION, body)
 
-        assert set(resp.per_reference) == {"gpt5"}
+        assert set(resp.per_reference) == ({"kimi"} if requested is None else {"gpt5"})
         assert resp.total_wins == 3
         assert resp.total_losses == 1
         assert resp.judge_response["reference_count"] == 1

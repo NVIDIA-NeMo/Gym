@@ -66,14 +66,15 @@ from nemo_gym.metrics import (
     highest_k_metrics,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import call_judge
 from resources_servers.math_with_judge.app import (
+    InconclusiveCheck,
     JudgeEvaluation,
     LibraryJudgeMathResourcesServer,
     LibraryJudgeMathResourcesServerConfig,
     LibraryJudgeMathRunRequest,
     LibraryJudgeMathVerifyRequest,
     LibraryJudgeMathVerifyResponse,
+    checks_in_lent_sandbox,
 )
 
 
@@ -183,6 +184,7 @@ class UGPhysicsJudgeResourcesServer(LibraryJudgeMathResourcesServer):
         # Mirrors LibraryJudgeMathResourcesServer.verify but routes the
         # extra `solution` / `subject` fields through to `_verify_answer`
         # and the judge prompt.
+        self.refuse_without_verifier_sandbox(body.ng_sandbox_access)
         assistant_responses: List[str] = []
         for output_item in body.response.output:
             if output_item.type != "message":
@@ -193,12 +195,17 @@ class UGPhysicsJudgeResourcesServer(LibraryJudgeMathResourcesServer):
                 assistant_responses.append(content_item.text)
         combined_response = "".join(assistant_responses)
 
-        reward, extracted_answer, library_reward, judge_evaluations, verdict = await self._verify_answer(
-            question=body.question,
-            expected_answer=body.expected_answer,
-            generated_answer=combined_response,
-            solution=body.solution,
-        )
+        try:
+            # The Math-Verify check runs in the sandbox lent to /verify, as math_with_judge's does.
+            with checks_in_lent_sandbox(body.ng_sandbox_access):
+                reward, extracted_answer, library_reward, judge_evaluations, verdict = await self._verify_answer(
+                    question=body.question,
+                    expected_answer=body.expected_answer,
+                    generated_answer=combined_response,
+                    solution=body.solution,
+                )
+        except InconclusiveCheck as error:
+            return UGPhysicsJudgeVerifyResponse(**body.model_dump(), **error.masked_grade())
         return UGPhysicsJudgeVerifyResponse(
             **body.model_dump(),
             reward=reward,
@@ -309,8 +316,7 @@ class UGPhysicsJudgeResourcesServer(LibraryJudgeMathResourcesServer):
                 temperature=responses_create_params.temperature or 0.0,
                 top_p=responses_create_params.top_p or 1.0,
             )
-            chat_response = await call_judge(
-                self.server_client,
+            chat_response = await self._call_judge(
                 server_name=self.config.judge_model_server.name,
                 url_path="/v1/chat/completions",
                 json=chat_params,
@@ -349,8 +355,7 @@ class UGPhysicsJudgeResourcesServer(LibraryJudgeMathResourcesServer):
                 return False, judge_evaluation, self.JUDGE_FALSE_LABEL
             return False, judge_evaluation, None
 
-        judge_response = await call_judge(
-            self.server_client,
+        judge_response = await self._call_judge(
             server_name=self.config.judge_model_server.name,
             url_path="/v1/responses",
             json=responses_create_params,

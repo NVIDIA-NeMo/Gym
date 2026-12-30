@@ -357,9 +357,11 @@ class OSWorldAgentConfig(BaseResponsesAPIAgentConfig):
     # the group dispatched together (``_ng_group_rollout_indices``) starts its own
     # guest from that snapshot, so all of them start from the same desktop state. Needs
     # a sandbox provider whose snapshots keep running processes (the e2b provider on
-    # AgentENV) and ``num_workers=1``. Rows without group identity, and rows re-sent
-    # after their group closed, get an ordinary fresh guest.
+    # AgentENV) and ``num_workers=1``.
     fork_rollout_groups: bool = False
+    # When forking, fail /run if the row cannot claim the shared snapshot. By default
+    # missing group identity, duplicate claims and closed groups get a fresh guest.
+    fork_require_snapshot: bool = False
     # Seconds after a group's snapshot is ready that its unclaimed rollouts are given
     # up on; the snapshot is deleted once the rollouts that started from it finish.
     fork_claim_timeout_s: float = Field(default=7200.0, gt=0)
@@ -1464,7 +1466,7 @@ class OSWorldAgent(SimpleResponsesAPIAgent):
         runner_kwargs: dict[str, Any],
         ray_task_options: dict[str, Any],
     ) -> str | None:
-        """Return the snapshot of this rollout's group, or None for a fresh guest."""
+        """Return the group snapshot, or None for a closed group or duplicate claim."""
         provider_config = runner_kwargs["sandbox_provider_config"]
         prepare_kwargs = {
             "sandbox_provider_config": provider_config,
@@ -1782,25 +1784,38 @@ class OSWorldAgent(SimpleResponsesAPIAgent):
             if self.fork_groups is not None:
                 try:
                     group_claim = fork_claim_from_request(extra, str(task_config.get("id") or ""))
+                    snapshot_id = (
+                        await self._claim_group_snapshot(group_claim, task_config, runner_kwargs, ray_task_options)
+                        if group_claim is not None
+                        else None
+                    )
+                    if snapshot_id is None and self.config.fork_require_snapshot:
+                        if group_claim is None:
+                            raise ValueError("Missing _ng_group_id or _ng_group_rollout_indices")
+                        raise RuntimeError(
+                            f"Fork group {group_claim.key} closed or rollout {group_claim.rollout_index} already claimed"
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    error = f"OSWorldForkError: {type(exc).__name__}: {exc}"
+                    if self.config.fork_require_snapshot:
+                        # A masked response still counts as a completed rollout in NeMo RL.
+                        # Fail /run so it retries the whole group under a fresh attempt.
+                        raise NgFailureEvent(
+                            boundary="agent",
+                            failure_kind=INFRASTRUCTURE_ERROR,
+                            failure_reason=error[:2000],
+                            operation="osworld.sandbox_fork_failure",
+                            stage="agent",
+                        ) from exc
+                    LOG.exception("OSWorld fork group preparation failed")
+                    return _empty_response(body, error=error, termination_reason="sandbox_fork_failure")
+                if snapshot_id is None:
                     if group_claim is None and not self._warned_missing_fork_group:
                         self._warned_missing_fork_group = True
                         LOG.warning(
                             "OSWorld fork_rollout_groups is enabled, but request has no _ng_group_id / "
                             "_ng_group_rollout_indices; falling back to a fresh guest (logged once)"
                         )
-                    snapshot_id = (
-                        await self._claim_group_snapshot(group_claim, task_config, runner_kwargs, ray_task_options)
-                        if group_claim is not None
-                        else None
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    LOG.exception("OSWorld fork group preparation failed")
-                    return _empty_response(
-                        body,
-                        error=f"OSWorldForkError: {type(exc).__name__}: {exc}",
-                        termination_reason="sandbox_fork_failure",
-                    )
-                if snapshot_id is None:
                     group_claim = None
                 else:
                     runner_kwargs["sandbox_snapshot_id"] = snapshot_id

@@ -56,6 +56,7 @@ from nemo_gym.agents import (
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
+    AGENT_TIMEOUT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     NeMoGymEasyInputMessage,
@@ -599,7 +600,9 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         )
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
-        """Read the error kind the sandbox runner recorded for a run that ended early."""
+        """Report the confirmed deadline or the error that ended the run."""
+        if native_result.get("stop_reason") == "wall_time":
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
         kind = native_result.get("error_kind")
         status = native_result.get("error_status")
         if kind == "model_request_error" and isinstance(status, int) and 400 <= status <= 599:
@@ -842,8 +845,10 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
                 },
             }
         )
-        response = self.report_outcome(response, output)
-        return self.report_rollout_stop(response, state.session)
+        # An explicit rollout stop uses the same wall_time path but carries no failure kind.
+        if state.session.expired and response.status == "incomplete":
+            return self.report_rollout_stop(response, state.session)
+        return self.report_outcome(response, output)
 
     async def responses(
         self,

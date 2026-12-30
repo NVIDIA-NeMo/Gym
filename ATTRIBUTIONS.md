@@ -141,11 +141,12 @@ these static schemas do not establish authenticated runtime access.
 ## VisGym external source dependency
 
 `resources_servers/visgym/` installs the
-[VisGym packaging fork](https://github.com/aroshanghias-nvd/VisGym/commit/33f996cda320db5f127b1e2a858c5653bebc90fc)
-at `33f996cda320db5f127b1e2a858c5653bebc90fc`, based on upstream revision
+[VisGym fork](https://github.com/aroshanghias-nvd/VisGym/commit/ec7d7461fac435f24fec3f094974ffa1b3466ba7)
+at `ec7d7461fac435f24fec3f094974ffa1b3466ba7`, based on upstream revision
 `927271d107ad0196ad6aa597095ca57d01c6ddbb`. No provider source or wheel is vendored
-in Gym. The fork removes only three duplicate optional-dependency aliases;
-provider Python code and assets are unchanged.
+in Gym. The fork removes three duplicate optional-dependency aliases and fixes
+the cube reference solver’s action serialization and rotation order. Provider
+assets and scoring are unchanged.
 
 The upstream Apache-2.0 LICENSE and NOTICE (Copyright 2026, The VisGym Authors)
 remain unchanged in the external repository. Upstream package metadata still

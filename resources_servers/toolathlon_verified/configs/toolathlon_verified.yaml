@@ -20,6 +20,9 @@ toolathlon_verified_resources_server:
       # The Toolathlon task image: an OCI reference, or a .sqsh file for the enroot provider.
       task_image: ${oc.select:toolathlon_task_image,''}
       sandbox_provider: ${oc.select:toolathlon_sandbox_provider,sandbox}
+      # provider_options, metadata, env and resources of every task container. resources (cpu, memory_mib,
+      # disk_gib) is unset by default, so the sandbox provider's own default applies; a provider whose
+      # default is below a few GB of memory needs it set.
       sandbox_config: ${oc.select:toolathlon_sandbox_config,{}}
       # One task container holds several GB of memory and disk while its rollout runs.
       max_active_sandboxes: 8

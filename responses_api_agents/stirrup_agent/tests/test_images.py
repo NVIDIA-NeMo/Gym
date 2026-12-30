@@ -9,6 +9,7 @@ order the model got it.
 
 import asyncio
 import base64
+import errno
 import io
 import json
 import os
@@ -16,6 +17,7 @@ import struct
 import threading
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import stirrup.core.agent as stirrup_agent
@@ -84,7 +86,15 @@ def _kept_images(items: list[dict]) -> list[str]:
     return urls
 
 
-def _payload(model_url: str, workdir: Path, content, *, view_image: bool = True, code_exec: bool = True) -> dict:
+def _payload(
+    model_url: str,
+    workdir: Path,
+    content,
+    *,
+    view_image: bool = True,
+    code_exec: bool = True,
+    view_image_roots: tuple[str, ...] = (),
+) -> dict:
     return {
         "input": [{"role": "user", "content": content}],
         "instructions": None,
@@ -92,6 +102,7 @@ def _payload(model_url: str, workdir: Path, content, *, view_image: bool = True,
         "finish_tool_names": None,
         "code_exec": code_exec,
         "view_image": view_image,
+        "view_image_roots": list(view_image_roots),
         "tool_access": None,
         "workdir": str(workdir),
         "max_turns": 10,
@@ -101,13 +112,26 @@ def _payload(model_url: str, workdir: Path, content, *, view_image: bool = True,
 
 
 def _run(
-    tmp_path: Path, content, answers: list, *, view_image: bool = True, code_exec: bool = True
+    tmp_path: Path,
+    content,
+    answers: list,
+    *,
+    view_image: bool = True,
+    code_exec: bool = True,
+    view_image_roots: tuple[str, ...] = (),
 ) -> tuple[dict, _ModelServer]:
     workdir = tmp_path / "root"
     workdir.mkdir(exist_ok=True)
     model = _ModelServer(answers)
     try:
-        payload = _payload(model.base_url, workdir, content, view_image=view_image, code_exec=code_exec)
+        payload = _payload(
+            model.base_url,
+            workdir,
+            content,
+            view_image=view_image,
+            code_exec=code_exec,
+            view_image_roots=view_image_roots,
+        )
         output = asyncio.run(run(payload, tmp_path, Observer()))
     finally:
         model.close()
@@ -115,6 +139,26 @@ def _run(
 
 
 FINISH = _call("finish", json.dumps({"reason": "done", "paths": []}))
+
+
+def _view(path: str) -> dict:
+    return _call("view_image", json.dumps({"path": path}))
+
+
+def _description(model: _ModelServer) -> str:
+    """The view_image tool's description, as the first model request carries it."""
+    tools = {tool["function"]["name"]: tool["function"] for tool in model.requests[0]["tools"]}
+    return tools["view_image"]["description"]
+
+
+def _place(tmp_path: Path, where: str, name: str) -> tuple[Path, str, tuple[str, ...]]:
+    """Where a test's file goes, in the working directory or in a directory ``view_image_roots`` adds: the file's
+    location, the path the model names it by, and the ``view_image_roots`` the run needs."""
+    if where == "working-directory":
+        (tmp_path / "root").mkdir(exist_ok=True)
+        return tmp_path / "root" / name, name, ()
+    (tmp_path / "tmp").mkdir(exist_ok=True)
+    return tmp_path / "tmp" / name, str(tmp_path / "tmp" / name), (str(tmp_path / "tmp"),)
 
 
 def _two_calls(*paths: str) -> dict:
@@ -310,12 +354,210 @@ def test_a_path_outside_the_working_directory_is_refused_whether_or_not_the_file
     assert f"Image `{path}` is outside the workspace." in _failed_view(output)
 
 
-def test_a_fifo_is_refused_at_once_and_never_read(tmp_path):
+def test_an_image_outside_the_working_directory_is_shown_only_from_a_directory_view_image_roots_adds(tmp_path):
+    """By default an absolute path outside the working directory, such as a page a task rendered to /tmp, is refused.
+    With its directory in ``view_image_roots`` the same call shows the file, and the tool's description names the
+    directory."""
+    renders = tmp_path / "tmp"
+    renders.mkdir()
+    page = _png((90, 30, 160))
+    (renders / "page-1.png").write_bytes(page)
+    path = str(renders / "page-1.png")
+
+    default, default_model = _run(tmp_path, "Read the page.", [_view(path), FINISH])
+    added, added_model = _run(tmp_path, "Read the page.", [_view(path), FINISH], view_image_roots=(str(renders),))
+
+    assert _description(default_model) == "View an image file (PNG, JPEG, GIF, WebP, BMP or TIFF) in the workspace."
+    assert all(_sent_images(request) == [] for request in default_model.requests)
+    assert f"Image `{path}` is outside the workspace." in _failed_view(default)
+    assert _description(added_model) == (
+        f"View an image file (PNG, JPEG, GIF, WebP, BMP or TIFF) in the workspace or {renders}."
+    )
+    [(_, _, url)] = _sent_images(added_model.requests[1])
+    assert _pixels(_decoded(url)) == _pixels(page)
+    assert _kept_images(added["output_items"]) == [url]
+
+
+@pytest.mark.parametrize("how", ["absolute", "parent"])
+def test_the_root_directory_lets_the_model_view_an_image_anywhere(tmp_path, how):
+    """``/`` in ``view_image_roots`` allows any path, as the view_image of Stirrup's E2B backend reads. A relative path
+    is still taken from the working directory."""
+    (tmp_path / "elsewhere").mkdir()
+    chart = _png((10, 200, 10))
+    (tmp_path / "elsewhere" / "chart.png").write_bytes(chart)
+    path = {"absolute": str(tmp_path / "elsewhere" / "chart.png"), "parent": "../elsewhere/chart.png"}[how]
+
+    output, model = _run(tmp_path, "Check it.", [_view(path), FINISH], view_image_roots=("/",))
+
+    assert _description(model) == (
+        "View an image file (PNG, JPEG, GIF, WebP, BMP or TIFF) by its path, relative to the workspace or absolute."
+    )
+    [(_, _, url)] = _sent_images(model.requests[1])
+    assert _pixels(_decoded(url)) == _pixels(chart)
+    assert _kept_images(output["output_items"]) == [url]
+
+
+@pytest.mark.parametrize("where", ["symlink-out", "sibling-name", "missing"])
+def test_a_path_outside_every_added_directory_is_refused_whether_or_not_the_file_exists(tmp_path, where):
+    """With ``view_image_roots`` set, a path still has to resolve inside the working directory or one of the added
+    directories: a symbolic link out of one is refused, ``tmp2`` is not inside ``tmp`` (paths compare component by
+    component, not as strings), and a file outside gets the same answer whether it exists or not."""
+    renders, pages, private, sibling = (tmp_path / name for name in ("tmp", "srv", "private", "tmp2"))
+    for directory in (renders, pages, private, sibling):
+        directory.mkdir()
+    (private / "chart.png").write_bytes(_png((10, 200, 10)))
+    (sibling / "chart.png").write_bytes(_png((10, 200, 10)))
+    (renders / "link.png").symlink_to(private / "chart.png")
+    path = {
+        "symlink-out": str(renders / "link.png"),
+        "sibling-name": str(sibling / "chart.png"),
+        "missing": str(private / "nothing.png"),
+    }[where]
+
+    output, model = _run(tmp_path, "Check it.", [_view(path), FINISH], view_image_roots=(str(renders), str(pages)))
+
+    assert _description(model) == (
+        f"View an image file (PNG, JPEG, GIF, WebP, BMP or TIFF) in the workspace, {renders} or {pages}."
+    )
+    assert all(_sent_images(request) == [] for request in model.requests)
+    assert f"Image `{path}` is outside the workspace, {renders} and {pages}." in _failed_view(output)
+
+
+@pytest.mark.parametrize("where", ["working-directory", "added-directory"])
+def test_a_directory_swapped_for_a_link_out_just_before_the_open_is_refused(tmp_path, monkeypatch, where):
+    """The path is checked before the open, and the file the open reached after it. Here a directory of the path turns
+    into a symbolic link to a directory outside as the second view of the file opens it: the first view shows the
+    file, the second gets the answer for a path outside, and the outside file's pixels never reach the model."""
+    chart, path, roots = _place(tmp_path, where, "pages/chart.png")
+    pages = chart.parent
+    pages.mkdir()
+    inside, outside = _png((30, 120, 200)), _png((200, 30, 30))
+    chart.write_bytes(inside)
+    (tmp_path / "private" / "pages").mkdir(parents=True)
+    (tmp_path / "private" / "pages" / "chart.png").write_bytes(outside)
+    target = str(chart.resolve())
+    opens = []
+    real_open = os.open
+
+    def racing_open(file, flags, *args, **kwargs):
+        if os.fspath(file) == target:
+            opens.append(file)
+            if len(opens) == 2:
+                # After the runner's check of the path, before its open: what a concurrent writer can do.
+                pages.rename(pages.with_name("pages.moved"))
+                pages.symlink_to(tmp_path / "private" / "pages", target_is_directory=True)
+        return real_open(file, flags, *args, **kwargs)
+
+    monkeypatch.setattr(sandbox_runner.os, "open", racing_open)
+
+    output, model = _run(tmp_path, "Check it twice.", [_view(path), _view(path), FINISH], view_image_roots=roots)
+
+    assert len(opens) == 2
+    sent = {_pixels(_decoded(url)) for request in model.requests for _, _, url in _sent_images(request)}
+    assert sent == {_pixels(inside)}
+    calls = [(call["tool_name"], call["status"]) for call in output["observations"]["tool_calls"]]
+    assert calls == [("view_image", "completed"), ("view_image", "failed"), ("finish", "completed")]
+    answers = [item["output"] for item in output["output_items"] if item["type"] == "function_call_output"]
+    assert f"Image `{path}` is outside the workspace" in answers[1]
+
+
+def _without_proc(monkeypatch) -> None:
+    """Make /proc/self/fd missing, as it is on macOS."""
+    readlink = os.readlink
+
+    def without_proc(path, *args, **kwargs):
+        if os.fspath(path).startswith("/proc/"):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+        return readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(sandbox_runner.os, "readlink", without_proc)
+
+
+class _FcntlWithGetPath:
+    """``fcntl`` as macOS has it, for F_GETPATH only: it answers ``answer``, then NULs, in the caller's buffer."""
+
+    F_GETPATH = 50
+
+    def __init__(self, answer: str) -> None:
+        self.answer = answer
+        self.calls: list[tuple[int, bytes]] = []
+
+    def fcntl(self, fd: int, cmd: int, arg: bytes) -> bytes:
+        self.calls.append((cmd, arg))
+        path = os.fsencode(self.answer)
+        return path + bytes(len(arg) - len(path))
+
+
+@pytest.mark.parametrize("answer", ["inside", "outside"])
+def test_without_proc_the_opened_file_is_checked_through_fcntl_f_getpath(tmp_path, monkeypatch, answer):
+    """macOS has no /proc, so there the runner asks fcntl's F_GETPATH which file the open reached. A stand-in plays
+    F_GETPATH here, so this runs on Linux too: the call shows the file or refuses it by the path the stand-in gives."""
+    (tmp_path / "root").mkdir()
+    receipt = _png((30, 120, 200))
+    (tmp_path / "root" / "receipt.png").write_bytes(receipt)
+    where = {"inside": tmp_path / "root" / "receipt.png", "outside": tmp_path / "private" / "receipt.png"}[answer]
+    stand_in = _FcntlWithGetPath(str(where.resolve()))
+    _without_proc(monkeypatch)
+    monkeypatch.setattr(sandbox_runner, "fcntl", stand_in)
+
+    output, model = _run(tmp_path, "Check it.", [_view("receipt.png"), FINISH])
+
+    assert stand_in.calls == [(stand_in.F_GETPATH, bytes(1024))]
+    if answer == "inside":
+        [(_, _, url)] = _sent_images(model.requests[1])
+        assert _pixels(_decoded(url)) == _pixels(receipt)
+    else:
+        assert all(_sent_images(request) == [] for request in model.requests)
+        assert "Image `receipt.png` is outside the workspace." in _failed_view(output)
+
+
+def test_a_view_ends_the_run_where_the_opened_file_cannot_be_checked(tmp_path, monkeypatch):
+    """Without /proc and without fcntl's F_GETPATH, the runner cannot tell which file an open reached. The run fails,
+    rather than read the file unchecked or answer the model that it is missing."""
+    (tmp_path / "root").mkdir()
+    (tmp_path / "root" / "receipt.png").write_bytes(_png((30, 120, 200)))
+    _without_proc(monkeypatch)
+    monkeypatch.setattr(sandbox_runner, "fcntl", SimpleNamespace())
+
+    with pytest.raises(RuntimeError, match="view_image cannot check the file it opened"):
+        _run(tmp_path, "Check it.", [_view("receipt.png"), FINISH])
+
+
+def test_a_run_without_a_working_directory_finishes_when_view_image_is_off(tmp_path):
+    """A session can have no working directory. A run without view_image that does not use the shell needs none, and
+    finishes as it always did."""
+    model = _ModelServer([FINISH])
+    try:
+        payload = {**_payload(model.base_url, tmp_path / "root", "Hello.", view_image=False), "workdir": None}
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    assert output["observations"]["status"] == "completed"
+    assert output["stop_reason"] is None
+
+
+@pytest.mark.parametrize("workdir", [None, ""], ids=["none", "empty"])
+def test_view_image_without_a_working_directory_stops_the_run_before_it_starts(tmp_path, workdir):
+    """view_image reads files from the working directory, so a run with the tool and without one stops before the
+    first model call, with a message that says why, rather than at the tool's first call."""
+    model = _ModelServer([FINISH])
+    try:
+        payload = {**_payload(model.base_url, tmp_path / "root", "Hello."), "workdir": workdir}
+        with pytest.raises(ValueError, match="view_image needs the session's working directory"):
+            asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    assert model.requests == []
+
+
+@pytest.mark.parametrize("where", ["working-directory", "added-directory"])
+def test_a_fifo_is_refused_at_once_and_never_read(tmp_path, where):
     """A FIFO named like an image would hold a read until something writes to it, and the run with it. The call
-    refuses it from its type, without reading."""
-    root = tmp_path / "root"
-    root.mkdir()
-    os.mkfifo(root / "pipe.png")
+    refuses it from its type, without reading, in a directory ``view_image_roots`` adds as in the working directory."""
+    fifo, path, roots = _place(tmp_path, where, "pipe.png")
+    os.mkfifo(fifo)
     # A writer that frees a reader blocked on the FIFO, so this test ends even where the call does read it: opening the
     # write end without blocking succeeds only once a reader has it open.
     stop = threading.Event()
@@ -323,7 +565,7 @@ def test_a_fifo_is_refused_at_once_and_never_read(tmp_path):
     def writer() -> None:
         while not stop.wait(0.2):
             try:
-                fd = os.open(root / "pipe.png", os.O_WRONLY | os.O_NONBLOCK)
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
             except OSError:
                 continue
             try:
@@ -336,27 +578,28 @@ def test_a_fifo_is_refused_at_once_and_never_read(tmp_path):
     thread = threading.Thread(target=writer, daemon=True)
     thread.start()
     try:
-        output, model = _run(tmp_path, "Check it.", [_call("view_image", json.dumps({"path": "pipe.png"})), FINISH])
+        output, model = _run(tmp_path, "Check it.", [_view(path), FINISH], view_image_roots=roots)
     finally:
         stop.set()
         thread.join()
 
     assert all(_sent_images(request) == [] for request in model.requests)
-    assert "`pipe.png` is a special file, not an image file." in _failed_view(output)
+    assert f"`{path}` is a special file, not an image file." in _failed_view(output)
 
 
-def test_a_file_over_the_size_limit_is_refused_before_it_is_read(tmp_path, monkeypatch):
+@pytest.mark.parametrize("where", ["working-directory", "added-directory"])
+def test_a_file_over_the_size_limit_is_refused_before_it_is_read(tmp_path, monkeypatch, where):
     monkeypatch.setattr(sandbox_runner, "_MAX_IMAGE_BYTES", 4096)
-    (tmp_path / "root").mkdir()
+    scan, path, roots = _place(tmp_path, where, "scan.png")
     noise = io.BytesIO()
     Image.frombytes("RGB", (64, 64), os.urandom(64 * 64 * 3)).save(noise, format="PNG")
     assert len(noise.getvalue()) > 4096
-    (tmp_path / "root" / "scan.png").write_bytes(noise.getvalue())
+    scan.write_bytes(noise.getvalue())
 
-    output, model = _run(tmp_path, "Read it.", [_call("view_image", json.dumps({"path": "scan.png"})), FINISH])
+    output, model = _run(tmp_path, "Read it.", [_view(path), FINISH], view_image_roots=roots)
 
     assert all(_sent_images(request) == [] for request in model.requests)
-    assert "Image `scan.png` is too large to view" in _failed_view(output)
+    assert f"Image `{path}` is too large to view" in _failed_view(output)
 
 
 def test_an_image_that_does_not_fit_in_memory_is_a_failed_call(tmp_path, monkeypatch):

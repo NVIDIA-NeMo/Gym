@@ -23,6 +23,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   lint-check:
@@ -37,8 +38,16 @@ jobs:
         with:
           submodules: 'recursive'
           persist-credentials: false
+          # Full history: the health version comparison reads the parent of the tested merge.
           fetch-depth: 0
           filter: blob:none
+
+      - name: Check rollout health version
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/check_health_version.py
 
       - name: Check lint
         run: ./scripts/ci/lint.sh
