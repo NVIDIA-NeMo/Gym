@@ -597,6 +597,15 @@ class ServerStartFailedError(RuntimeError):
         self.errno = errno
 
 
+class ServerExitedError(RuntimeError):
+    """A Gym server process exited after every server was ready."""
+
+    def __init__(self, message: str, *, server_name: str, returncode: int) -> None:
+        super().__init__(message)
+        self.server_name = server_name
+        self.returncode = returncode
+
+
 class HeadServerUnresponsiveError(ServerStartFailedError):
     """The head server's thread is running but it never answered within `head_server_spinup_timeout_seconds`.
 
@@ -1240,7 +1249,7 @@ Process `{process_name}` stderr:
                         server_name=process_name,
                         errno=_bind_errno(proc_err if isinstance(proc_err, str) else None),
                     )
-                raise RuntimeError(print_str)
+                raise ServerExitedError(print_str, server_name=process_name, returncode=process.returncode)
 
     def wait_for_dry_run_spinup(self) -> None:
         """Wait for every dry-run process to finish, and fail if any of them did.

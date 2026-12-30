@@ -230,7 +230,9 @@ def test_cli_saves_versions_from_the_deployment(tmp_path: Path, monkeypatch, ser
         monkeypatch.setattr(cli.GlobalConfigDictParser, "filter_for_server_instance_configs", lambda *args: [])
         monkeypatch.setattr(cli, "_validate_split_datasets_declared", lambda *args: None)
         # The real supervisor updates the global config in place before serving its YAML and starting its workers.
-        supervisor = SimpleNamespace(start=lambda _: config.merge_with(deployed), shutdown=lambda: None)
+        supervisor = SimpleNamespace(
+            start=lambda _: config.merge_with(deployed), poll=lambda: None, shutdown=lambda: None
+        )
         monkeypatch.setattr(cli, "ServerSupervisor", lambda: supervisor)
     with pytest.raises(Collected):
         (cli.e2e_rollout_collection if serve else cli.collect_rollouts)()

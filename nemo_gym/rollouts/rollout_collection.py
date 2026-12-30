@@ -116,6 +116,7 @@ from nemo_gym.core.failure_kinds import (
     AGENT_ROUTE_FAILED,
     CANCELLED,
     COLLECTION_DISPATCH_FAILED,
+    CREDENTIALS_REJECTED_EXIT_CODE,
     ENVIRONMENT_PROTOCOL_VIOLATION,
     ENVIRONMENT_SERVER_FAILED,
     JUDGE_FAILED,
@@ -2102,6 +2103,27 @@ def _sandbox_creates_unrecorded_stop() -> IncompleteEvaluationError:
     )
 
 
+def _server_exit_stop(error: RuntimeError, *, made_progress: bool) -> IncompleteEvaluationError:
+    """The end of a run one of whose servers exited: every later rollout would only fail to reach it.
+
+    A server that exited with ``CREDENTIALS_REJECTED_EXIT_CODE`` would exit again at once, so that run is not retried.
+    """
+    if getattr(error, "returncode", None) == CREDENTIALS_REJECTED_EXIT_CODE:
+        stop = IncompleteEvaluationError(
+            f"EVAL STOPPED: a provider refused the account of a Gym server ({PROVIDER_CREDENTIALS_REJECTED}): its key "
+            "is rejected, or it has no credits left. Fix the account, then continue with gym eval resubmit --recover, "
+            f"which runs the interrupted rollouts again. {error}",
+            retryable=False,
+            failure_kind=PROVIDER_CREDENTIALS_REJECTED,
+        )
+    else:
+        stop = IncompleteEvaluationError(
+            f"EVAL STOPPED: a Gym server exited during the run. {error}", made_progress=made_progress
+        )
+    stop.server_exited = True
+    return stop
+
+
 def _holds_outcome(future: Future) -> bool:
     """Whether a rollout drained at a stop has an outcome to record. One that raised is logged and left out, so the run
     still ends with its typed stop."""
@@ -3572,6 +3594,8 @@ def _missing_rollout_rows_counted_as_zero(
 
 
 _READ_JSONL_YIELD_INTERVAL_S = 0.01
+# How often a collecting run checks that its Gym servers are still running.
+_SERVER_CHECK_INTERVAL_S = 1.0
 
 
 async def _read_jsonl(path: Path) -> List[Dict]:
@@ -4169,6 +4193,8 @@ class RolloutCollectionHelper(BaseModel):
     _landed_keys: set = PrivateAttr(default_factory=set)
     # The CLI supplies its signal state; library callers need no CLI import or signal handler.
     _termination_requested: Callable[[], bool] | None = PrivateAttr(default=None)
+    # Raises RuntimeError once a Gym server this run started has exited. A caller that starts no servers leaves it None.
+    _check_servers: Callable[[], None] | None = PrivateAttr(default=None)
     _on_deployment_config: Callable[[DictConfig], None] | None = PrivateAttr(default=None)
     _collection_started: bool = PrivateAttr(default=False)
     _store: RolloutStore | None = PrivateAttr(default=None)
@@ -4740,6 +4766,15 @@ executions → not run again (left to recovery)
                     else:
                         await asyncio.to_thread(report)
 
+    async def _wait_for_server_exit(self) -> RuntimeError:
+        """The error that names the exited Gym server, once one has exited."""
+        while True:
+            try:
+                self._check_servers()
+            except RuntimeError as error:
+                return error
+            await asyncio.sleep(_SERVER_CHECK_INTERVAL_S)
+
     async def _run_locked_from_config(self, config: RolloutCollectionConfig) -> Tuple[List[Dict]]:
         output_fpath = Path(config.output_jsonl_fpath)
         failures_fpath = failures_path_for(output_fpath)
@@ -5204,8 +5239,33 @@ executions → not run again (left to recovery)
             elif hasattr(dispatches, "close"):
                 output_files.callback(dispatches.close)
             pending_results = iter(dispatches)
-            unrecorded_stop: IncompleteEvaluationError | None = None
+            early_stop: IncompleteEvaluationError | None = None
+            server_exit = None
+            if self._check_servers is not None:
+                server_exit = asyncio.create_task(self._wait_for_server_exit())
+                output_files.callback(server_exit.cancel)
             while (future := next(pending_results, None)) is not None:
+                if server_exit is not None and early_stop is None:
+                    future = asyncio.ensure_future(future)
+                    try:
+                        await asyncio.wait({future, server_exit}, return_when=asyncio.FIRST_COMPLETED)
+                    except asyncio.CancelledError:
+                        future.cancel()
+                        raise
+                    if server_exit.done():
+                        # Stop admission and cancel the rollouts in flight. They keep no outcome, so a resume runs them
+                        # again as rollouts their allocation interrupted. Outcomes already completed are kept.
+                        early_stop = _server_exit_stop(
+                            server_exit.result(), made_progress=store.progress_outcomes_recorded > 0
+                        )
+                        if hasattr(dispatches, "aclose_and_drain"):
+                            drained = await dispatches.aclose_and_drain()
+                        else:
+                            drained = ()
+                            future.cancel()
+                        await asyncio.wait({future})
+                        pending_results = (task for task in (future, *drained) if _holds_outcome(task))
+                        continue
                 completed = await future
                 row, result, rollout_latency_ms = completed.row, completed.result, completed.rollout_latency_ms
                 if _materialized_taskset(row) is not None and _is_episode_response(result):
@@ -5340,7 +5400,7 @@ executions → not run again (left to recovery)
                         f"of {len(input_rows)} dispatched rollouts have no result; saved evidence governs resume admission.",
                         flush=True,
                     )
-                    if unrecorded_stop is not None:
+                    if early_stop is not None:
                         continue
                     if _sandbox_creates_unrecorded(result, completed.reply_failure_id):
                         raise _sandbox_creates_unrecorded_stop() from completed.run_error
@@ -5425,14 +5485,14 @@ executions → not run again (left to recovery)
                 server_violations[dispatch_name] += failure_class == ENVIRONMENT_PROTOCOL_VIOLATION
                 stop_after = min(config.environment_protocol_violation_stop_after, server_requests[dispatch_name])
                 if (
-                    unrecorded_stop is None
+                    early_stop is None
                     and stop_after
                     and server_answers[dispatch_name] >= stop_after
                     and server_violations[dispatch_name] == server_answers[dispatch_name]
                 ):
                     raise _protocol_violation_stop(dispatch_name, server_answers[dispatch_name])
-                if unrecorded_stop is None and _sandbox_creates_unrecorded(result, completed.reply_failure_id):
-                    unrecorded_stop = _sandbox_creates_unrecorded_stop()
+                if early_stop is None and _sandbox_creates_unrecorded(result, completed.reply_failure_id):
+                    early_stop = _sandbox_creates_unrecorded_stop()
                     # Stop admission and keep the outcomes already completed, through the same bookkeeping as the rest.
                     drained = await dispatches.aclose_and_drain() if hasattr(dispatches, "aclose_and_drain") else ()
                     pending_results = (task for task in drained if _holds_outcome(task))
@@ -5527,8 +5587,8 @@ executions → not run again (left to recovery)
                 if health_metrics_enabled or health_span_context is not None:
                     await asyncio.to_thread(record_tool_telemetry, result, health_span_context)
 
-            if unrecorded_stop is not None:
-                raise unrecorded_stop
+            if early_stop is not None:
+                raise early_stop
 
             # Completion files are written before the run-wide aggregate, which they must not race.
             if agent_complete_tasks:

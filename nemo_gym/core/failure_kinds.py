@@ -219,6 +219,9 @@ PROVIDER_QUOTA_EXHAUSTED = "provider_quota_exhausted"
 PROVIDER_OOM_KILLED = "provider_oom_killed"
 # The provider answered HTTP 401 or 403: the credentials were refused (a sandbox provider's, or the grading API's).
 PROVIDER_CREDENTIALS_REJECTED = "provider_credentials_rejected"
+# The exit code of a Gym server that stops itself because a provider refused its account, so that the run ends with
+# ``PROVIDER_CREDENTIALS_REJECTED``. It is ``EX_NOPERM`` of sysexits.h, beside the driver's own 75 and 76.
+CREDENTIALS_REJECTED_EXIT_CODE = 77
 # The provider refused the request itself, for example a sandbox spec its policy does not admit, so the same request
 # fails again.
 PROVIDER_REQUEST_REJECTED = "provider_request_rejected"

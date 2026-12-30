@@ -18,6 +18,7 @@
 import asyncio
 import json
 import multiprocessing
+import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -2585,6 +2586,129 @@ async def test_a_resume_after_the_credentials_are_fixed_retries_the_rejected_rol
     runner_config.resume_from_cache = True
     await RolloutCollectionHelper().run_from_config(runner_config)
     assert RolloutStore.read(Path(runner_config.output_jsonl_fpath)).coverage()["complete"]
+
+
+@pytest.mark.parametrize(
+    ("returncode", "failure_kind", "exit_code"),
+    [
+        pytest.param(77, "provider_credentials_rejected", 76, id="a-refused-account-is-not-retried"),
+        pytest.param(1, None, 75, id="any-other-exit-is-retried"),
+    ],
+)
+@pytest.mark.parametrize("bounded", [True, False], ids=["bounded-dispatch", "eager-dispatch"])
+async def test_a_server_that_exits_during_the_run_stops_it(
+    tmp_path, monkeypatch, returncode, failure_kind, exit_code, bounded
+):
+    """The first rollout finishes, then a server process exits while two rollouts wait for it."""
+    from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+    from nemo_gym.rollouts.rollout_store import RolloutStore
+    from nemo_gym.server_runtime.supervisor.server_supervisor import ServerSupervisor
+
+    monkeypatch.setattr(collection, "_SERVER_CHECK_INTERVAL_S", 0.01)
+    source = tmp_path / "tasks.jsonl"
+    source.write_text(
+        "".join(
+            json.dumps({"responses_create_params": {"input": "q"}, "x": i, "agent_ref": {"name": "my_agent"}}) + "\n"
+            for i in range(6)
+        )
+    )
+    server = subprocess.Popen(
+        ["bash", "-c", f"read; exit {returncode}"], stdin=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    supervisor = ServerSupervisor()
+    supervisor._processes = {"search": server}
+    supervisor._head_server_thread, supervisor._h2_ping_sidecar = MagicMock(), None
+    calls = []
+
+    async def post(**kwargs):
+        calls.append(kwargs["json"]["x"])
+        if len(calls) > 1 and server.poll() is None:
+            if len(calls) == 3:
+                server.stdin.close()
+            await asyncio.sleep(5)  # only a run that does not stop waits this long
+        return FakeResponse(200, {"reward": 1.0, "response": {}})
+
+    install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    config = RolloutCollectionConfig(
+        input_jsonl_fpath=str(source),
+        output_jsonl_fpath=str(tmp_path / "out.jsonl"),
+        route_failures_to_sidecar=True,
+        require_complete=True,
+        num_samples_in_parallel=2,
+        max_resident_rollout_tasks=2 if bounded else None,
+        disable_aggregation=True,
+        disable_health_check=True,
+        dispatch_reservation_interval_s=0.0,
+    )
+    helper = RolloutCollectionHelper()
+    helper._check_servers = supervisor.poll
+    with pytest.raises(IncompleteEvaluationError, match="Process `search` finished unexpectedly") as raised:
+        await helper.run_from_config(config)
+
+    assert (raised.value.failure_kind, raised.value.exit_code) == (failure_kind, exit_code)
+    # No rollout starts after the exit, the finished one is kept, and the two in flight have no outcome.
+    assert len(calls) == 3
+    store = RolloutStore.read(Path(config.output_jsonl_fpath))
+    assert len(list(store.iter_selected("success"))) == 1
+    assert store.failures() == []
+    # The interruption spends none of their attempts.
+    assert store._state.allocation_end_charges() == []
+
+    # Once the server works again, a resume runs the other five and completes.
+    calls.clear()
+    config.resume_from_cache = True
+    await RolloutCollectionHelper().run_from_config(config)
+    assert len(calls) == 5
+    assert RolloutStore.read(Path(config.output_jsonl_fpath)).coverage()["complete"]
+
+
+def test_the_run_command_leaves_the_refused_account_to_the_job_chain(tmp_path, monkeypatch):
+    """`gym eval run` watches its own servers, exits 76 and leaves the kind that stops the next job of a chain."""
+    from nemo_gym.cli import eval as eval_cli
+    from nemo_gym.eval.recovery.markers import DRIVER_FAILURE_ENV
+    from nemo_gym.server_runtime.supervisor.server_supervisor import ServerExitedError
+    from nemo_gym.telemetry import setup as telemetry
+
+    output, marker = tmp_path / "out.jsonl", tmp_path / ".gym_driver_failure.100"
+    prepared = tmp_path / "out" / "preprocessed_datasets" / "train.jsonl"
+    prepared.parent.mkdir(parents=True)
+    prepared.write_text(
+        json.dumps({"responses_create_params": {"input": "q"}, "agent_ref": {"name": "my_agent"}}) + "\n"
+    )
+    config = OmegaConf.create(
+        {
+            "output_jsonl_fpath": str(output),
+            "split": "train",
+            "reuse_existing_data_preparation": True,
+            "require_complete": True,
+            "disable_aggregation": True,
+            "disable_health_check": True,
+        }
+    )
+    supervisor = MagicMock()
+
+    async def post(**kwargs):
+        supervisor.poll.side_effect = ServerExitedError("`search` exited", server_name="search", returncode=77)
+        await asyncio.sleep(5)  # only a run that does not stop waits this long
+        return FakeResponse(200, {"reward": 1.0, "response": {}})
+
+    install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    monkeypatch.setenv(DRIVER_FAILURE_ENV, str(marker))
+    monkeypatch.setattr(collection, "_SERVER_CHECK_INTERVAL_S", 0.01)
+    monkeypatch.setattr(collection, "get_global_config_dict", lambda: config)
+    monkeypatch.setattr(eval_cli, "get_global_config_dict", lambda: config)
+    monkeypatch.setattr(eval_cli, "ServerSupervisor", lambda: supervisor)
+    monkeypatch.setattr(eval_cli, "_interrupt_on_sigterm", lambda: None)
+    monkeypatch.setattr(eval_cli, "_validate_split_datasets_declared", lambda *args: None)
+    monkeypatch.setattr(eval_cli.GlobalConfigDictParser, "filter_for_server_instance_configs", lambda *args: [])
+    for name in ("configure_telemetry_env", "init_telemetry", "shutdown_telemetry"):
+        monkeypatch.setattr(telemetry, name, lambda *args, **kwargs: None)
+
+    with pytest.raises(SystemExit) as stopped:
+        eval_cli.e2e_rollout_collection()
+    assert stopped.value.code == 76
+    assert marker.read_text() == "provider_credentials_rejected\n"
+    supervisor.shutdown.assert_called_once()
 
 
 def _seed_failure(sandbox_kind: str | None) -> NgFailureEvent:

@@ -716,6 +716,23 @@ def test_a_strict_rejection_is_decided_from_the_settled_run(tmp_path, monkeypatc
     assert "after the saved-answer re-verification" in str(raised.value)
 
 
+def test_a_run_stopped_by_an_exited_server_is_not_reverified(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from nemo_gym.cli import eval as eval_cli
+    from nemo_gym.rollouts.rollout_collection import _server_exit_stop
+
+    output = _run(tmp_path, [verify_transport_masked()], not_started=1)
+    order: list = []
+    monkeypatch.setattr(eval_cli, "_rejudge_saved_judge_failures", lambda *args, **kwargs: order.append("reverify"))
+    stop = _server_exit_stop(RuntimeError("Process `search` finished unexpectedly!"), made_progress=True)
+    config = SimpleNamespace(resume_from_cache=False, require_complete=True)
+    with pytest.raises(type(stop)) as raised:
+        eval_cli._collect_and_rejudge(_Collection(order, stop), config, {}, output)
+    assert raised.value is stop
+    assert order == ["collect"]  # re-verification would only wait for the exited server
+
+
 def pairwise_partial(task: int = 0) -> dict:
     """A scored pairwise-judge result as saved: one of its two games has no verdict, so its reward is partial."""
     return ungraded(task, games=[_game("A>B"), _game(None)], policy_answer="saved policy answer") | {"reward": 0.5}

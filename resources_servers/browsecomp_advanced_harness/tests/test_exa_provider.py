@@ -26,7 +26,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiohttp import ClientResponseError, RequestInfo
+from multidict import CIMultiDict, CIMultiDictProxy
 from pytest import fixture
+from yarl import URL
 
 import resources_servers.browsecomp_advanced_harness.app as app_module
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
@@ -217,7 +220,7 @@ class TestExaProvider:
 
         with pytest.raises(SystemExit):
             await client.search("q", num_results=5)
-        app_module.os._exit.assert_called_once_with(1)
+        app_module.os._exit.assert_called_once_with(77)
         fake_request.assert_awaited_once()  # no retries on auth failure
 
     async def test_tavily_403_aborts_benchmark(self, monkeypatch) -> None:
@@ -228,7 +231,7 @@ class TestExaProvider:
 
         with pytest.raises(SystemExit):
             await client.post("/search", {"query": "q"}, 30)
-        app_module.os._exit.assert_called_once_with(1)
+        app_module.os._exit.assert_called_once_with(77)
         fake_request.assert_awaited_once()
 
     _EXA_REFUSAL = {
@@ -262,6 +265,9 @@ class TestExaProvider:
             # An account-level 403 tag aborts even when its message reads like a refusal.
             ("exa", 403, {"requestId": "r", "error": "Team API access has been revoked.", "tag": "TEAM_BLOCKED"}),
             ("exa", 403, {"requestId": "r", "error": "Blocked: unsafe content policy.", "tag": "FEATURE_DISABLED"}),
+            # A 402 is about the account, whatever its tag: no credits, or a key or team over its budget.
+            ("exa", 402, {"requestId": "r", "error": "No credits remaining.", "tag": "NO_MORE_CREDITS"}),
+            ("exa", 402, {"requestId": "r", "error": "Budget exceeded.", "tag": "API_KEY_BUDGET_EXCEEDED"}),
             # Only a 403 can be a refusal; a 401 is always a bad key.
             ("exa", 401, _EXA_REFUSAL),
             ("tavily", 401, {"detail": {"error": "Sorry, we've detected unsafe content."}}),
@@ -282,7 +288,7 @@ class TestExaProvider:
             else:
                 client = TavilySearchAIOHTTPClient(headers={}, base_url="https://api.tavily.com", debug=False)
                 await client.post("/search", json.dumps({"query": "q"}), 30)
-        app_module.os._exit.assert_called_once_with(1)
+        app_module.os._exit.assert_called_once_with(77)
         fake_request.assert_awaited_once()
 
     async def test_refused_search_reaches_the_agent_as_a_failed_search(
@@ -297,6 +303,31 @@ class TestExaProvider:
 
         assert result.results_string == f"Search failed: exa refused this request: {json.dumps(self._EXA_REFUSAL)}"
         app_module.os._exit.assert_not_called()
+        fake_request.assert_awaited_once()
+
+    @pytest.mark.parametrize("function", ["search", "browse"])
+    async def test_exa_error_reply_is_a_failed_call_not_an_empty_result(
+        self, function: str, server: TavilySearchResourcesServer, monkeypatch
+    ) -> None:
+        url = URL("https://api.exa.ai")
+        response = self._http_response(400, {"requestId": "r", "error": "Invalid.", "tag": "INVALID_REQUEST_BODY"})
+        response.ok = False
+        response.request_info = RequestInfo(url, "POST", CIMultiDictProxy(CIMultiDict()), url)
+        response.raise_for_status = MagicMock(
+            side_effect=ClientResponseError(response.request_info, (), status=400, message="Bad Request")
+        )
+        fake_request = AsyncMock(return_value=response)
+        monkeypatch.setattr(app_module, "request", fake_request)
+
+        if function == "search":
+            result = await server.search(self._req(), TavilySearchRequest(queries=["q"]))
+            assert result.results_string.startswith("Search failed: 400")
+        else:
+            result = await server.browse(self._req(), BrowseRequest(urls=["https://x.com"]))
+            assert result.results_string.startswith("Failed to extract content: 400")
+
+        (call,) = server._session_id_to_metrics["test_session_id"].async_tavily_calls
+        assert (call.function, call.status, call.num_results_offered) == (function, "error", None)
         fake_request.assert_awaited_once()
 
     @pytest.mark.parametrize("workspace", ["none", "per_session"])

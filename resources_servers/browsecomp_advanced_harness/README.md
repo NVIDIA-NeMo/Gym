@@ -35,6 +35,12 @@ that, rate limits count as attempts and the call fails with the provider's last 
 tool error. `0` spends attempts from the first rate limit. `provider_request_timeout_seconds` (default 120) is the
 total time of one HTTP attempt, and a dropped connection is retried at most three times within an attempt.
 
+A rejected account stops the server instead of failing the call, because every later search would fail too: a 401, a 403
+that does not refuse one request's content, and from Exa a 402, which means no credits or a spent budget. `gym eval run`
+then stops the run with `provider_credentials_rejected`: it starts no more rollouts, keeps the finished ones, and a
+Slurm chain does not continue by itself. Fix the account, then run `gym eval resubmit --recover`. Any other Exa error,
+such as a 400, fails its call, and the agent sees a tool error. It is never shown as a search without results.
+
 ## Workspace sandbox
 
 Workspace tools require a configured sandbox provider. Add these fields under the resources server's

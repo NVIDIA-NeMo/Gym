@@ -438,6 +438,7 @@ def oracle_collection(monkeypatch, validation_cli):
         return _CompletedRollout(row=row, result=collection.payload(row), rollout_latency_ms=1.0)
 
     monkeypatch.setattr(ServerSupervisor, "start", lambda *args: None)
+    monkeypatch.setattr(ServerSupervisor, "poll", lambda *args: None)
     monkeypatch.setattr(ServerSupervisor, "shutdown", lambda *args: None)
     monkeypatch.setattr(
         RolloutCollectionHelper,
