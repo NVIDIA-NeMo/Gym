@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from responses_api_agents.codex_agent.app import _sandbox_prepare_command
+from responses_api_agents.codex_agent.tests.test_streaming_cli import pinned_cli
 
 
 INSTALLER = Path(__file__).parents[1] / "install_codex_runtime.sh"
@@ -117,7 +118,8 @@ def test_package_failure_stops_before_download(sandbox: tuple[Path, dict[str, st
     assert not (root / "runtime/ready").exists()
 
 
-def test_cached_runtime_needs_no_package_installation(sandbox: tuple[Path, dict[str, str]]) -> None:
+@pytest.fixture
+def cached_runtime(sandbox: tuple[Path, dict[str, str]]) -> tuple[Path, dict[str, str]]:
     root, env = sandbox
     (root / "runtime").mkdir()
     (root / "runtime/ready").touch()
@@ -126,10 +128,71 @@ def test_cached_runtime_needs_no_package_installation(sandbox: tuple[Path, dict[
     node.write_text('#!/bin/bash\necho "codex-cli 0.144.4"\n')
     node.chmod(0o755)
     shutil.copy(root / "curl", root / "bin/curl")
+    return root, env
+
+
+def test_cached_runtime_needs_no_package_installation(cached_runtime: tuple[Path, dict[str, str]]) -> None:
+    root, env = cached_runtime
     result = run_installer(root, env)
     assert result.returncode == 0, result.stderr
     assert not (root / "packages.log").exists()
     assert not (root / "download.log").exists()
+
+
+def make_vendor_dir(root: Path) -> Path:
+    machine = os.uname().machine
+    arch = {"x86_64": "x64", "aarch64": "arm64"}[machine]
+    package = root / f"runtime/codex/node_modules/@openai/codex-linux-{arch}"
+    vendor = package / "vendor" / f"{machine}-unknown-linux-musl"
+    (vendor / "bin").mkdir(parents=True)
+    (vendor / "codex-path").mkdir()
+    return vendor
+
+
+def test_cached_runtime_provides_shell_apply_patch(cached_runtime: tuple[Path, dict[str, str]]) -> None:
+    root, env = cached_runtime
+    vendor = make_vendor_dir(root)
+    binary = vendor / "bin/codex"
+    binary.touch(mode=0o755)
+    helper = vendor / "codex-path/apply_patch"
+
+    for _ in range(2):
+        result = run_installer(root, env)
+        assert result.returncode == 0, result.stderr
+        assert helper.readlink() == Path("../bin/codex")
+        assert helper.samefile(binary)
+
+
+def test_pinned_cli_applies_patch_in_compound_command(cached_runtime: tuple[Path, dict[str, str]]) -> None:
+    root, env = cached_runtime
+    vendor = make_vendor_dir(root)
+    (vendor / "bin/codex").symlink_to(Path(pinned_cli()).resolve())
+    install = run_installer(root, env)
+    assert install.returncode == 0, install.stderr
+
+    target = root / "value.txt"
+    target.write_text("before\n")
+    command = """pwd
+apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: value.txt
+@@
+-before
++after
+*** End Patch
+PATCH
+test "$(<value.txt)" = after
+"""
+    result = subprocess.run(
+        ["bash", "-ec", command],
+        cwd=root,
+        env=env | {"PATH": f"{vendor / 'codex-path'}:{env['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert target.read_text() == "after\n"
 
 
 def test_installer_diagnostics_preserve_command_exit_and_stderr(sandbox):

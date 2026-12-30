@@ -48,10 +48,10 @@ RUN git init /opt/mathlib && cd /opt/mathlib && \
 RUN --network=none cd /opt/mathlib && lake build Mathlib
 
 FROM base AS python-tools
-COPY requirements.in requirements.lock /opt/image-provenance/
+COPY requirements.in requirements.lock exclusions.txt /opt/image-provenance/
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv --no-config pip install --system --require-hashes --torch-backend cpu -r /opt/image-provenance/requirements.lock && \
-    uv --no-config pip check --system
+    uv --no-config pip install --system --require-hashes --excludes /opt/image-provenance/exclusions.txt --torch-backend cpu -r /opt/image-provenance/requirements.lock && \
+    python -c 'import importlib.metadata as m; import meteorjson, orjson; assert orjson.dumps is meteorjson.dumps; assert not any(d.metadata["Name"].lower() == "orjson" for d in m.distributions())'
 
 FROM base AS opencode-dependencies
 RUN curl -fL --retry 3 https://nodejs.org/dist/v22.23.2/node-v22.23.2-linux-x64.tar.xz -o /tmp/node.tar.xz && \
@@ -68,7 +68,7 @@ COPY --from=lean /opt/lean /opt/lean
 COPY --from=lean /opt/mathlib /opt/mathlib
 COPY --from=lean /opt/image-provenance/ /opt/image-provenance/
 COPY --from=python-tools /usr/local /usr/local
-COPY requirements.in requirements.lock sage-environment.yaml sage-linux-64.lock /opt/image-provenance/
+COPY requirements.in requirements.lock exclusions.txt sage-environment.yaml sage-linux-64.lock /opt/image-provenance/
 ENV PATH=/opt/lean/bin:$PATH
 # Sage's environment is separate; ordinary python/python3 keep the scientific stack.
 RUN printf '#!/bin/sh\nif [ "$1" = "-python" ]; then\n    shift\n    exec micromamba run -p /opt/sage python "$@"\nfi\nexec micromamba run -p /opt/sage sage "$@"\n' > /usr/local/bin/sage && \

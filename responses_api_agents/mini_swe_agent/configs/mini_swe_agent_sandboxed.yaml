@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# mini-SWE 2.4.6 in the task sandbox, through agent sessions. The Environment Server binds the benchmark: its
+# mini-SWE 3.1.0 in the task sandbox, through agent sessions. The Environment Server binds the benchmark: its
 # Resources Server lends the sandbox (sandbox_access), or this agent starts one from sandbox_provider. The step
 # limit and command timeout follow the Terminal Bench 4 profile (Artificial Analysis settings).
 # sessions_app.py serves agent sessions without Ray; for the SWE-Gym /run path, use mini_swe_agent.yaml.
@@ -15,6 +15,10 @@ mini_swe_agent:
         type: responses_api_models
         name: policy_model
       model: ${policy_model_name}
+      # Set the served token limit for local models outside LiteLLM's registry.
+      context_window: ${oc.select:miniswe_context_window,null}
+      # Upstream compacts at 90% of the window. Use full for a full-history control.
+      context_class: ${oc.select:miniswe_context_class,compact}
       concurrency: 32
       step_limit: 500
       step_timeout: 30

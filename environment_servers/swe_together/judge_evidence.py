@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Preserve separately captured judge exchanges using the judge's own close evidence."""
 
+import asyncio
 import json
-import shutil
 from collections import defaultdict
 from pathlib import Path
 
@@ -175,8 +175,15 @@ async def collect_judge_evidence(
         store = CaptureStore(directories[0], create=False)
         if not store.path_for(episode).is_file():
             raise FileNotFoundError("Judge capture is unavailable")
-        shutil.copyfile(store.path_for(episode), artifact_dir / "judge-model-calls.capture.jsonl")
-        entries, invalid_count = store.read_available(episode)
+        # Delta-format lines are written rebuilt, so the artifact needs no blobs or capture dir to read. Both reads
+        # wait on the capture's lock and decode lines, so they run off the event loop.
+        await asyncio.to_thread(store.copy_full, episode, artifact_dir / "judge-model-calls.capture.jsonl")
+        entries, invalid_count = await asyncio.to_thread(store.read_available, episode)
+        # Checked again under the claims file's lock: a judge call can be claimed after the drain returned.
+        try:
+            settled = await asyncio.to_thread(store.delete_claims_if_settled, episode)
+        except OSError:
+            settled = False
         exchanges = [exchange for _, exchange in entries]
         (artifact_dir / "judge-model-calls.json").write_text(json.dumps(exchanges, indent=2))
         raw_close = verification.get("judge_close")
@@ -187,7 +194,7 @@ async def collect_judge_evidence(
             result.gaps.append(
                 ObservationGap(code="judge_capture_records_unreadable", detail=f"count={invalid_count}")
             )
-        if not drained or store.is_incomplete(episode):
+        if not drained or not settled or store.is_incomplete(episode):
             result.gaps.append(ObservationGap(code="judge_capture_incomplete"))
         verification["judge_evidence_provenance"] = provenance
         (artifact_dir / "judge-evidence-provenance.json").write_text(json.dumps(provenance, indent=2))

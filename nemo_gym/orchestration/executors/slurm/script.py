@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from nemo_gym.artifacts.exporters import exporter_extras
+from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME, EXPORTS_DIRNAME, MODEL_CALLS_DIRNAME
 from nemo_gym.config.global_config import MODEL_CALL_CAPTURE_DIR_KEY_NAME, OBSERVABILITY_ENABLED_KEY_NAME
 from nemo_gym.data.gitlab_utils import gitlab_storage_extras
 from nemo_gym.eval.recovery.markers import DRIVER_FAILURE_ENV
@@ -40,11 +41,17 @@ from nemo_gym.orchestration.api import (
 from nemo_gym.orchestration.executors.otel import (
     COLLECTOR_DIR,
     COLLECTOR_FILE_SIGNALS,
-    COLLECTOR_HEALTH_PORT,
+    COLLECTOR_GRPC_PORT_ENV,
+    COLLECTOR_HEALTH_PORT,  # noqa: F401  # still importable from here, as before the per-job ports
+    COLLECTOR_HEALTH_PORT_ENV,
+    COLLECTOR_HEALTHY_BODY,
+    COLLECTOR_HTTP_PORT_ENV,
     COLLECTOR_LOCAL_DIR_ENV,
     COLLECTOR_LOCAL_DIR_PREFIX,
+    COLLECTOR_PORT_RANGE,
     COLLECTOR_SERVICE_NAME,
     FINAL_SCRAPE_GRACE_SECONDS,
+    FIXED_COLLECTOR_PORTS,
     GYM_TELEMETRY_EXTRA,
     SHUTDOWN_WAIT_SECONDS,
     collector_config_path,
@@ -57,6 +64,7 @@ from nemo_gym.orchestration.executors.otel import (
 from nemo_gym.orchestration.executors.script_templates import (
     ENSURE_RAY_INSTALLED,
     EVAL_SUCCEEDED_MARKER_ENV,
+    TELEMETRY_FLUSH_ENV,
     bash_var,
     escape_for_single_quoted_block,
     render_driver_entrypoint,
@@ -87,10 +95,10 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
 from nemo_gym.orchestration.executors.utils import flatten_export_args, flatten_run_args, render_target_args
 from nemo_gym.orchestration.exports import effective_exports, export_install_extras, export_run_settings
 from nemo_gym.orchestration.jobs import (
-    ARTIFACTS_DIRNAME,
     EVAL_SUCCEEDED_FILENAME,
     LOGS_DIRNAME,
     ROLLOUTS_FILENAME,
+    TELEMETRY_FLUSH_FILENAME,
     LogSource,
 )
 
@@ -199,6 +207,65 @@ def _resolve_env(env: dict[str, str]) -> str:
         for k, v in env.items()
     )
     return f"env {pairs} "
+
+
+# The file is read as data, never run. A line is `NAME=value`, optionally after `export`; the value loses its
+# surrounding spaces and one pair of matching quotes. The last line that sets a name wins.
+_ENV_FILE_READ_TEMPLATE = """\
+# --- Re-read forwarded variables from compute.env_file ---
+# Match names case-sensitively and trace no value, whatever shell options the job inherited; both come back below.
+_gym_env_nocase=; shopt -q nocasematch && _gym_env_nocase=1
+shopt -u nocasematch
+_gym_env_trace=; [[ $- == *x* ]] && _gym_env_trace=1
+{{ set +x; }} 2>/dev/null
+_gym_env_file={path}
+if [[ -f "$_gym_env_file" && -r "$_gym_env_file" ]]; then
+    _gym_env_read=
+    while IFS= read -r _gym_env_line || [[ -n "$_gym_env_line" ]]; do
+        _gym_env_line=${{_gym_env_line#"${{_gym_env_line%%[![:space:]]*}}"}}
+        _gym_env_line=${{_gym_env_line%"${{_gym_env_line##*[![:space:]]}}"}}
+        if [[ $_gym_env_line == export[[:space:]]* ]]; then
+            _gym_env_line=${{_gym_env_line#export}}
+            _gym_env_line=${{_gym_env_line#"${{_gym_env_line%%[![:space:]]*}}"}}
+        fi
+        [[ $_gym_env_line == *=* ]] || continue
+        _gym_env_name=${{_gym_env_line%%=*}}
+        case $_gym_env_name in
+            {names}) ;;
+            *) continue ;;
+        esac
+        _gym_env_value=${{_gym_env_line#*=}}
+        _gym_env_value=${{_gym_env_value#"${{_gym_env_value%%[![:space:]]*}}"}}
+        if [[ ${{#_gym_env_value}} -gt 1 && ( $_gym_env_value == \\"*\\" || $_gym_env_value == \\'*\\' ) ]]; then
+            _gym_env_value=${{_gym_env_value:1:${{#_gym_env_value}}-2}}
+        fi
+        export "$_gym_env_name=$_gym_env_value"
+        [[ " $_gym_env_read " == *" $_gym_env_name "* ]] || _gym_env_read+=" $_gym_env_name"
+    done < "$_gym_env_file"
+    if [[ -n "$_gym_env_read" ]]; then
+        echo "Re-read from $_gym_env_file:$_gym_env_read"
+    else
+        echo "WARNING: $_gym_env_file sets none of the forwarded variables; this job keeps the values it started with."
+    fi
+else
+    echo "WARNING: cannot read $_gym_env_file; this job keeps the forwarded values it started with."
+fi
+[[ -z "$_gym_env_nocase" ]] || shopt -s nocasematch
+[[ -z "$_gym_env_trace" ]] || set -x
+unset _gym_env_file _gym_env_line _gym_env_name _gym_env_value _gym_env_read _gym_env_nocase _gym_env_trace"""
+
+
+def _render_env_file_read(compute: SlurmComputeConfig) -> str:
+    """Re-export the forward_env variables from `compute.env_file`, or '' without one.
+
+    It runs first in every job of the run, chain segments and judge jobs included, so a value changed in the file
+    after submit reaches the next job, while one the file does not set keeps the value the job started with.
+    """
+    if compute.env_file is None:
+        return ""
+    return _ENV_FILE_READ_TEMPLATE.format(
+        path=shlex.quote(compute.env_file), names="|".join(sorted(set(compute.forward_env)))
+    )
 
 
 # Every srun step of a job writes one log per job, in the job directory. This is the one place that
@@ -552,20 +619,33 @@ def _places_services(config: SubmitConfig, is_multi_node: bool) -> bool:
     return is_multi_node or any(s.node_pool for s in config.deployed_services.values())
 
 
+def _pool_node_exports(config: SubmitConfig, compute: SlurmComputeConfig, is_multi_node: bool) -> dict[str, str]:
+    """Each node pool variable the batch script exports, with the shell expression of its hosts."""
+    if not _places_services(config, is_multi_node):
+        return {}
+    exports = {}
+    offsets = _pool_offsets(compute)
+    for name, (start, count) in offsets.items():
+        if count:
+            exports[pool_nodes_var(name)] = f'"$(IFS=,; echo "${{gym_nodes[*]:{start}:{count}}}")"'
+    for service in config.deployed_services.values():
+        if isinstance(service, VllmNodeServiceConfig) and service.server_per_node:
+            start, count = offsets[service.node_pool]
+            exports.update({service.node_host_var(i): f'"${{gym_nodes[{start + i}]}}"' for i in range(count)})
+    return exports
+
+
+def exported_pool_node_vars(config: SubmitConfig, compute: SlurmComputeConfig) -> set[str]:
+    """The node pool variables (``GYM_POOL_*``) that build_sbatch_script exports for ``config`` on ``compute``."""
+    return set(_pool_node_exports(config, compute, _node_totals(compute)[0] > 1))
+
+
 def _render_pool_nodes(config: SubmitConfig, compute: SlurmComputeConfig, is_multi_node: bool) -> str:
     """Declare the allocation's hosts, and export each node pool's, for --nodelist."""
     if not _places_services(config, is_multi_node):
         return ""
-    lines = [_NODE_ARRAY]
-    offsets = _pool_offsets(compute)
-    for name, (start, count) in offsets.items():
-        if count:
-            lines.append(f'export {pool_nodes_var(name)}="$(IFS=,; echo "${{gym_nodes[*]:{start}:{count}}}")"')
-    for service in config.deployed_services.values():
-        if isinstance(service, VllmNodeServiceConfig) and service.server_per_node:
-            start, count = offsets[service.node_pool]
-            lines.extend(f'export {service.node_host_var(i)}="${{gym_nodes[{start + i}]}}"' for i in range(count))
-    return "\n".join(lines)
+    exports = _pool_node_exports(config, compute, is_multi_node)
+    return "\n".join([_NODE_ARRAY, *(f"export {name}={value}" for name, value in exports.items())])
 
 
 def ray_head_address_var(ray_service: str) -> str:
@@ -797,6 +877,133 @@ def _collector_command(config: SubmitConfig, remote_bench_dir: Path) -> str:
     return f"sh -c {shlex.quote(script)}"
 
 
+# The per-job collector ports: three consecutive ports from a slot that starts at the job id, on the collector's node.
+# A slot is skipped when a socket on the node already uses one of its ports on any address (without /proc, only a
+# listener on 127.0.0.1 is seen), when one of the job's own services will listen on one, or when an earlier start of
+# this job's collector could not bind them ($1).
+_COLLECTOR_PORT_PROBE = """\
+slots=$(( ({high} - {low} + 1) / 3 ))
+used=
+if [ -r /proc/net/tcp ]; then
+    while read -r _ address _; do used="$used $((16#${{address##*:}}))"; done \\
+        < <(tail -q -n +2 /proc/net/tcp /proc/net/tcp6 2>/dev/null)
+fi
+for attempt in $(seq 0 {attempts}); do
+    base=$(( {low} + 3 * ((SLURM_JOB_ID + attempt) % slots) ))
+    free=1
+    for port in $base $((base + 1)) $((base + 2)); do
+        case " {reserved} $1 $used " in *" $port "*) free=0; break ;; esac
+        if [ ! -r /proc/net/tcp ] && (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then free=0; break; fi
+    done
+    if [ $free -eq 1 ]; then echo $base; exit 0; fi
+done
+exit 1"""
+_COLLECTOR_PORT_ATTEMPTS = 50
+
+_COLLECTOR_START = """\
+# Telemetry collector for this job, on ports of its own: another job on the node may hold the ports a fixed choice
+# would take. A collector config from a launcher that predates the per-job ports listens on the fixed ones.
+gym_otel_pick_ports() {{
+    if grep -qF -- {marker} {collector_config}; then
+        GYM_OTEL_PORT_BASE=$({probe} gym-otel-ports "$GYM_OTEL_TRIED") || GYM_OTEL_PORT_BASE=
+        GYM_OTEL_OWNER="{owner}"
+    else
+        GYM_OTEL_PORT_BASE={fixed} GYM_OTEL_OWNER=
+    fi
+    if [ -z "$GYM_OTEL_PORT_BASE" ]; then
+        echo "ERROR: no free telemetry collector ports in {low}-{high} on the collector's node." >&2
+        exit 1
+    fi
+    export {grpc}=$GYM_OTEL_PORT_BASE {http}=$((GYM_OTEL_PORT_BASE + 1)) {health}=$((GYM_OTEL_PORT_BASE + 2))
+    export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:${http}"
+    echo "Telemetry collector ports: OTLP gRPC ${grpc}, OTLP HTTP ${http}, health ${health}"
+}}
+# It counts as started once its health check answers with this job's id, so another job's collector on the same ports
+# never passes for it. A start that cannot bind its ports is repeated on others, before any step that sends to them.
+GYM_OTEL_TRIED=
+for _start in $(seq 1 {starts}); do
+    gym_otel_pick_ports
+{service}
+    echo "Waiting for {name} at {url}..."
+    GYM_OTEL_STATE=timeout
+    for _i in $(seq 1 {polls}); do
+        # Its own step first: another job's collector may answer on these ports while this one could not bind them.
+        if ! kill -0 ${pid} 2>/dev/null; then
+            GYM_OTEL_STATE=exited
+            break
+        fi
+        if GYM_OTEL_BODY=$(curl -sf "{url}/" 2>/dev/null) \\
+            && {{ [ -z "$GYM_OTEL_OWNER" ] || [ "$GYM_OTEL_BODY" = "$GYM_OTEL_OWNER" ]; }}; then
+            GYM_OTEL_STATE=ready
+            break
+        fi
+        sleep 1
+    done
+    if [ $GYM_OTEL_STATE != exited ] || [ -z "$GYM_OTEL_OWNER" ]; then break; fi
+    echo "  {name} exited on ports $GYM_OTEL_PORT_BASE-$((GYM_OTEL_PORT_BASE + 2)). The end of its log:"
+    tail -n 3 {log} 2>/dev/null | sed 's/^/    /'
+    GYM_OTEL_TRIED="$GYM_OTEL_TRIED $GYM_OTEL_PORT_BASE"
+done
+case $GYM_OTEL_STATE in
+ready) echo "  {name} ready." ;;
+exited) echo "  {name} died during startup."; exit 1 ;;
+*) echo "ERROR: {name} did not become healthy after {polls} seconds."; exit 1 ;;
+esac"""
+_COLLECTOR_STARTS = 5
+
+
+def _raw_flag_ports(text: str) -> set[int]:
+    """Ports that raw flags set, read as the shell passes them on: `--dashboard-port=8266`, `--dashboard-port '8266'`."""
+    try:
+        words = shlex.split(text)
+    except ValueError:  # Not one shell command line, such as an unbalanced quote: drop the quotes instead.
+        words = re.sub(r"[\"']", "", text).split()
+    ports = set()
+    for word, following in zip(words, [*words[1:], ""]):
+        flag, assigned, value = word.partition("=")
+        if flag == "--port" or (flag.startswith("--") and flag.endswith(("-port", "_port"))):
+            value = value if assigned else following
+            if value.isascii() and value.isdigit():
+                ports.add(int(value))
+    return ports
+
+
+def _collector_reserved_ports(config: SubmitConfig) -> list[int]:
+    """Ports the job's own services and scrape targets will listen on, so the collector does not take one first.
+
+    A service names a port in a typed field (`port`, `*_port`) or in a raw flag among its arguments.
+    """
+    obs = config.otel
+    ports = {obs.gpu_metrics_port, obs.node_metrics_port, 6379, 8265}  # Ray's GCS and dashboard
+
+    def collect(value: object) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if (key == "port" or key.endswith("_port")) and isinstance(item, int) and not isinstance(item, bool):
+                    ports.add(item)
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+        elif isinstance(value, str):
+            ports.update(_raw_flag_ports(value))
+
+    for service in config.deployed_services.values():
+        collect(service.model_dump())
+    return sorted(port for port in ports if port is not None)
+
+
+def _collector_port_probe(config: SubmitConfig) -> str:
+    """The bash script that prints the first port of a free slot for the job's collector (see _COLLECTOR_PORT_PROBE)."""
+    low, high = COLLECTOR_PORT_RANGE
+    return _COLLECTOR_PORT_PROBE.format(
+        low=low,
+        high=high,
+        attempts=_COLLECTOR_PORT_ATTEMPTS - 1,
+        reserved=" ".join(str(port) for port in _collector_reserved_ports(config)),
+    )
+
+
 def _render_collector_service(
     config: SubmitConfig,
     remote_bench_dir: Path,
@@ -805,8 +1012,8 @@ def _render_collector_service(
     driver_node: int | None = None,
     account: str | None = None,
 ) -> str:
-    """The collector's srun step. Started before the model services so the scrape covers their
-    startup.
+    """The collector's srun step, on ports picked for this job and waited for before the model services start, so
+    every step that sends telemetry gets the ports this job's collector holds and the scrape covers their startup.
 
     Runs on exactly one node, the batch host. That is the first node of the allocation, which is
     also where the Ray prelude puts the head of a multi-node vLLM service and where the driver runs,
@@ -815,13 +1022,17 @@ def _render_collector_service(
     node it is simply there, so no mounts or workdir are passed.
     """
     obs = config.otel
+    probe = f"bash -c {shlex.quote(_collector_port_probe(config))}"
+    if driver_node:
+        account_flag = f" --account={shlex.quote(account)}" if account else ""
+        probe = f'srun --overlap --nodelist="${{gym_nodes[{driver_node}]}}" --nodes=1 --ntasks=1{account_flag} {probe}'
     command = _collector_command(config, remote_bench_dir)
     container_kwargs = (
         {"mounts": [f"{remote_bench_dir}:{remote_bench_dir}"], "workdir": str(remote_bench_dir)}
         if obs.container is not None
         else {}
     )
-    return _render_service_command(
+    service = _render_service_command(
         COLLECTOR_SERVICE_NAME,
         obs.container,
         command,
@@ -839,24 +1050,91 @@ def _render_collector_service(
         account=account,
         **container_kwargs,
     )
-
-
-def _render_collector_health_check(config: SubmitConfig, driver_node: int | None = None) -> str:
-    # The collector runs beside the driver (see _render_collector_service).
-    return render_health_check(
-        COLLECTOR_SERVICE_NAME,
-        COLLECTOR_HEALTH_PORT,
-        "/",
-        config.otel.health_check_timeout_seconds,
-        _probe_host(driver_node or 0),
+    low, high = COLLECTOR_PORT_RANGE
+    return _COLLECTOR_START.format(
+        marker=shlex.quote(f"${{env:{COLLECTOR_HEALTH_PORT_ENV}}}"),
+        collector_config=shlex.quote(str(collector_config_path(remote_bench_dir))),
+        probe=probe,
+        owner=COLLECTOR_HEALTHY_BODY.format(job_id=_RUNTIME_JOB_ID),
+        fixed=FIXED_COLLECTOR_PORTS[0],
+        low=low,
+        high=high,
+        grpc=COLLECTOR_GRPC_PORT_ENV,
+        http=COLLECTOR_HTTP_PORT_ENV,
+        health=COLLECTOR_HEALTH_PORT_ENV,
+        starts=_COLLECTOR_STARTS,
+        service="\n".join(f"    {line}" for line in service.splitlines()),
+        name=COLLECTOR_SERVICE_NAME,
+        # The collector runs beside the driver, which the batch host reaches as _probe_host says.
+        url=f"http://{_probe_host(driver_node or 0)}:${{{COLLECTOR_HEALTH_PORT_ENV}}}",
+        pid=f"{bash_var(COLLECTOR_SERVICE_NAME)}_PID",
+        polls=obs.health_check_timeout_seconds,
+        log=log_path(COLLECTOR_SERVICE_NAME, _RUNTIME_JOB_ID),
     )
 
 
 def _render_collector_shutdown(
-    config: SubmitConfig, remote_bench_dir: Path, driver_node: int | None = None, *, before_exit: str = ""
+    config: SubmitConfig,
+    remote_bench_dir: Path,
+    driver_node: int | None = None,
+    *,
+    before_exit: str = "",
+    flush_on_request: bool = False,
 ) -> str:
-    """Run after the driver: one more scrape interval so the final counters are seen, then a
-    graceful stop, keeping the driver's exit code. `before_exit` runs last, just before the exit.
+    """Run after the driver: stop the collector, keeping the driver's exit code. `before_exit` runs last, just
+    before the exit. With `flush_on_request`, a driver that asked for the stop before its exports already has it
+    (see `_render_collector_flush_on_request`), and it is not repeated.
+    """
+    stop = _render_collector_stop(config, remote_bench_dir, driver_node)
+    if flush_on_request:
+        stop = (
+            f'if [ -e "${{{TELEMETRY_FLUSH_ENV}}}.requested" ]; then\n'
+            '    wait "$_gym_flush_pid" || true\n'
+            "else\n"
+            '    kill "$_gym_flush_pid" 2>/dev/null || true\n'
+            "    _gym_stop_collector\n"
+            "fi\n"
+        )
+    return f"DRIVER_RC=$?\n{stop}{before_exit}exit $DRIVER_RC"
+
+
+# How often the job script looks for the driver's request to stop the collector. It looks for the whole evaluation, on a
+# shared filesystem, so not more often than the other loops of the script.
+_FLUSH_REQUEST_POLL_SECONDS = 5
+
+
+def _render_collector_flush_on_request(
+    config: SubmitConfig, remote_bench_dir: Path, driver_node: int | None = None
+) -> str:
+    """Run before the driver: stop the collector as soon as the driver asks for it.
+
+    The collector's files reach the benchmark's directory only when it stops, and an export that uploads the
+    directory runs inside the driver step. The driver may be in a container without a view of the collector, so the
+    two talk through files in the benchmark's directory, one pair per Slurm job.
+    """
+    base = f"${{{TELEMETRY_FLUSH_ENV}}}"
+    path = shlex.quote(str(remote_bench_dir / TELEMETRY_FLUSH_FILENAME))
+    return (
+        f'{TELEMETRY_FLUSH_ENV}={path}".${{SLURM_JOB_ID}}"\n'
+        f'rm -f "{base}.requested" "{base}.done"\n'
+        f"_gym_stop_collector() {{\n{_render_collector_stop(config, remote_bench_dir, driver_node, mark_cut=True)}}}\n"
+        "(\n"
+        f'    until [ -e "{base}.requested" ]; do sleep {_FLUSH_REQUEST_POLL_SECONDS}; done\n'
+        "    _gym_stop_collector\n"
+        # Not empty when the collector was cut off, which may have left its files incomplete. Moved into place, so the
+        # driver never reads it half written.
+        f'    printf %s "${{_gym_collector_cut:-}}" > "{base}.stopped" && mv "{base}.stopped" "{base}.done"\n'
+        ") &\n"
+        "_gym_flush_pid=$!\n"
+    )
+
+
+def _render_collector_stop(
+    config: SubmitConfig, remote_bench_dir: Path, driver_node: int | None, *, mark_cut: bool = False
+) -> str:
+    """One more scrape interval so the final counters are seen, then a graceful stop.
+
+    With `mark_cut`, `_gym_collector_cut` is set when the collector did not finish in time and its step is ended.
 
     The TERM goes to the collector process itself, matched by its unique `--config` path. Sent to
     `srun` instead, TERM makes Slurm kill the step outright and INT is treated as a console
@@ -877,13 +1155,11 @@ def _render_collector_shutdown(
         # pkill sees only its own node, and the collector runs beside the driver, here not on the batch host.
         signal = f'srun --overlap --nodelist="${{gym_nodes[{driver_node}]}}" --nodes=1 --ntasks=1 {signal}'
     return (
-        "DRIVER_RC=$?\n"
         f"sleep {FINAL_SCRAPE_GRACE_SECONDS}\n"
         f"{signal} || true\n"
         f"for _i in $(seq 1 {SHUTDOWN_WAIT_SECONDS}); do kill -0 {pid} 2>/dev/null || break; sleep 1; done\n"
-        f"kill -TERM {pid} 2>/dev/null || true\n"
-        f"{before_exit}"
-        "exit $DRIVER_RC"
+        + (f"kill -0 {pid} 2>/dev/null && _gym_collector_cut=1\n" if mark_cut else "")
+        + f"kill -TERM {pid} 2>/dev/null || true\n"
     )
 
 
@@ -1055,8 +1331,24 @@ def _with_default_capture_dir(run: dict[str, Any], remote_bench_dir: Path) -> di
     """
     run = {OBSERVABILITY_ENABLED_KEY_NAME: True, **run}
     if run.get(OBSERVABILITY_ENABLED_KEY_NAME) and MODEL_CALL_CAPTURE_DIR_KEY_NAME not in run:
-        return {**run, MODEL_CALL_CAPTURE_DIR_KEY_NAME: str(remote_bench_dir / "model-calls")}
+        return {**run, MODEL_CALL_CAPTURE_DIR_KEY_NAME: str(remote_bench_dir / MODEL_CALLS_DIRNAME)}
     return run
+
+
+def planned_directories(config: SubmitConfig, benchmark_name: str, remote_bench_dir: Path) -> dict[str, str | None]:
+    """Where the benchmark's job script writes, by the name of the job record's field; None for what it never writes."""
+    benchmark = config.driver.benchmarks[benchmark_name]
+    capture_dir = None
+    if benchmark.command is None:
+        run = _with_default_capture_dir(benchmark.run, remote_bench_dir)
+        if run[OBSERVABILITY_ENABLED_KEY_NAME] and run.get(MODEL_CALL_CAPTURE_DIR_KEY_NAME):
+            capture_dir = str(run[MODEL_CALL_CAPTURE_DIR_KEY_NAME])
+    return {
+        "artifacts_dir": str(remote_bench_dir / ARTIFACTS_DIRNAME),
+        "otel_dir": str(remote_bench_dir / COLLECTOR_DIR) if otel_active(config) else None,
+        "model_calls_dir": capture_dir,
+        "exports_dir": str(remote_bench_dir / EXPORTS_DIRNAME) if effective_exports(config, benchmark_name) else None,
+    }
 
 
 # Set for each reverify step: the run's rollouts file, so a resources server can read what /verify is not sent
@@ -1248,9 +1540,9 @@ def build_sbatch_script(
         ]
     )
 
+    # The collector is waited for where it starts (see _render_collector_service).
     health_checks = "\n\n".join(
-        ([_render_collector_health_check(config, driver_node)] if observed else [])
-        + [
+        [
             render_health_check(
                 name,
                 service.health_check.port,
@@ -1310,6 +1602,7 @@ def build_sbatch_script(
             agent=benchmark.agent,
             sandbox=benchmark.sandbox,
             output_root=f"{remote_bench_dir}/{ARTIFACTS_DIRNAME}/harbor",
+            run=run_args,
         )
         gym_cmd = render_gym_cmd(
             "eval run", "GYM_CMD", target_args + [output_path] + extra_flags + flatten_run_args(run_args)
@@ -1333,6 +1626,8 @@ def build_sbatch_script(
     # Host PWD can resolve to an alias that is absent from the container bind mounts.
     driver_env["NEMO_GYM_BENCH_DIR"] = str(remote_bench_dir)
     exports = effective_exports(config, benchmark_name)
+    # `evalrdl` uploads the benchmark's directory, which must hold the telemetry by then.
+    flush_before_exports = observed and "evalrdl" in exports
     export_tail = (
         render_export_tail(
             remote_bench_dir,
@@ -1352,6 +1647,8 @@ def build_sbatch_script(
                 for name, settings in exports.items()
             ],
             reverify_steps(benchmark, remote_bench_dir),
+            # Both parts of the stop, and some time for the two sides to see each other's files.
+            FINAL_SCRAPE_GRACE_SECONDS + SHUTDOWN_WAIT_SECONDS + 30 if flush_before_exports else None,
         )
         if exports or benchmark.reverify
         else None
@@ -1368,6 +1665,8 @@ def build_sbatch_script(
     if export_tail is not None:
         # One file per attempt, so the marker of an earlier attempt of this run never counts for this one.
         driver_env = {**driver_env, EVAL_SUCCEEDED_MARKER_ENV: f"{RUNTIME_ENV_PREFIX}{EVAL_SUCCEEDED_MARKER_ENV}"}
+    if flush_before_exports:
+        driver_env = {**driver_env, TELEMETRY_FLUSH_ENV: f"{RUNTIME_ENV_PREFIX}{TELEMETRY_FLUSH_ENV}"}
     entrypoint = render_driver_entrypoint(
         repo=gi.repo if gi else None,
         ref=gi.ref if gi else None,
@@ -1451,6 +1750,7 @@ def build_sbatch_script(
     md_stats = compute.lustre_md_stats
     driver_command = (
         marker_definition
+        + (_render_collector_flush_on_request(config, remote_bench_dir, driver_node) if flush_before_exports else "")
         + (f"{gym_cmd}\n" if gym_cmd else "")
         + (f"_gym_md_stats {SERVICES_READY}\n" if md_stats else "")
         + _render_watched_driver(driver_srun, watched)
@@ -1462,7 +1762,7 @@ def build_sbatch_script(
     end_snapshot = f"_gym_md_stats {END}\n" if md_stats else ""
     if observed:
         driver_command += "\n" + _render_collector_shutdown(
-            config, remote_bench_dir, driver_node, before_exit=end_snapshot
+            config, remote_bench_dir, driver_node, before_exit=end_snapshot, flush_on_request=flush_before_exports
         )
     elif md_stats:
         # The snapshot returns the status before it, so the job's exit status is unchanged.
@@ -1473,6 +1773,9 @@ def build_sbatch_script(
             for part in (resume_prologue, _render_lustre_md_stats_start(compute, remote_bench_dir, total_nodes))
             if part
         )
+
+    # Ahead of the prologue, so the chain's checks and the follow-up it queues already see the re-read values.
+    resume_prologue = "\n\n".join(part for part in (_render_env_file_read(compute), resume_prologue) if part)
 
     return _SCRIPT_TEMPLATE.format(
         directives=directives,

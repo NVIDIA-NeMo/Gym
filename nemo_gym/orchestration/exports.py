@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from nemo_gym.artifacts.exporter_registry import RUN_EXPORTER_CONFIGS
-from nemo_gym.orchestration.jobs import ARTIFACTS_DIRNAME, EXPORT_RESULT_SUFFIX, EXPORTS_DIRNAME, ROLLOUTS_FILENAME
+from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME, EXPORT_RESULT_SUFFIX, EXPORTS_DIRNAME
+from nemo_gym.orchestration.jobs import ROLLOUTS_FILENAME
 
 
 if TYPE_CHECKING:
@@ -50,6 +51,9 @@ def effective_exports(config: "SubmitConfig", benchmark_name: str) -> dict[str, 
     `job.export` gives every benchmark a default; a benchmark's own `export` override it setting by setting,
     and `null` for an exporter drops it for that benchmark. A benchmark that runs a `command` has no rollouts
     file for an exporter to read, so it takes none of the job-level defaults.
+
+    `atif` comes first, because it writes into the benchmark's directory, which `evalrdl` uploads. The rest keep the
+    order they were configured in.
     """
     benchmark = config.driver.benchmarks[benchmark_name]
     if benchmark.command is not None:
@@ -62,7 +66,7 @@ def effective_exports(config: "SubmitConfig", benchmark_name: str) -> dict[str, 
             effective.pop(name, None)
         else:
             effective[name] = _merge(effective.get(name, {}), settings)
-    return effective
+    return dict(sorted(effective.items(), key=lambda export: export[0] != "atif"))
 
 
 def export_run_settings(

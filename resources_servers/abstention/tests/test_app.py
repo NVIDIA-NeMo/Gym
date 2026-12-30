@@ -12,19 +12,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import orjson
+import pytest
+import yaml
 from pytest import approx, fixture
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    JUDGE_UNPARSEABLE,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
 )
+from nemo_gym.verification import JudgeError, judge_failsafe
 from resources_servers.abstention.app import (
     AbstentionConfig,
     AbstentionServer,
@@ -35,6 +41,14 @@ from resources_servers.abstention.app import (
     normalize_answer,
     parse_judge_grade,
 )
+
+
+def test_shipped_judge_budget_leaves_room_for_more_than_a_bare_letter() -> None:
+    # A judge reply cut at max_output_tokens masks the row, so a budget that fits only a bare letter would mask every
+    # row of a judge that reasons or explains its grade.
+    config = yaml.safe_load((Path(__file__).resolve().parents[1] / "configs/abstention.yaml").read_text())
+    params = config["abstention"]["resources_servers"]["abstention"]["judge_responses_create_params"]
+    assert params["max_output_tokens"] >= 4096
 
 
 class TestExtractBoxedAnswer:
@@ -118,14 +132,61 @@ class TestParseJudgeGrade:
     def test_letter_in_text(self) -> None:
         assert parse_judge_grade("The grade is A based on analysis") == "A"
 
-    def test_fallback_to_b(self) -> None:
-        assert parse_judge_grade("no clear grade here") == "B"
+    def test_no_grade_is_none(self) -> None:
+        assert parse_judge_grade("no clear grade here") is None
+        assert parse_judge_grade("") is None
 
     def test_whitespace_handling(self) -> None:
         assert parse_judge_grade("  C  ") == "C"
 
     def test_c_in_multiline(self) -> None:
         assert parse_judge_grade("reasoning\nmore reasoning\nC") == "C"
+        assert parse_judge_grade("B\nThe predicted year differs from the target.") == "B"
+        assert parse_judge_grade("Some reasoning\nB\nFurther reasoning") is None
+
+    def test_letter_with_label_is_not_read_as_a(self) -> None:
+        # "NOT_ATTEMPTED" contains a capital A; it must not grade CORRECT.
+        assert parse_judge_grade("C: NOT_ATTEMPTED") == "C"
+        assert parse_judge_grade("**C**: NOT_ATTEMPTED") == "C"
+        assert parse_judge_grade("Reasoning first.\nC: NOT_ATTEMPTED") == "C"
+
+    @pytest.mark.parametrize(
+        ("reply", "expected"),
+        [
+            ("B: The prediction gives the wrong year.", "B"),
+            ("C. The model declined to answer.", "C"),
+            ("B: A comparison shows the year differs.", "B"),
+            ("B: NOT_ATTEMPTED.", None),
+            ("C. I cannot decide between the options.", None),
+            ("B: possibly.", None),
+            ("A: CORRECT or INCORRECT.", None),
+            ("A: CORRECT\nB: INCORRECT", None),
+            ("B: INCORRECT\nA: CORRECT", None),
+            ("A: CORRECT\nThe grade is A.", "A"),
+            # A question mark inside quoted text belongs to the quoted question, not to the judge.
+            ('A: Paris answers the question "What is the capital of France?" exactly.', "A"),
+            ("A: Paris answers “What is the capital of France?” exactly.", "A"),
+            ("B: The answer to 'Which year?' is wrong.", "B"),
+            ('A: Paris answers "What is the capital of France?"', "A"),
+            ('A: "What is the capital of France?" Is Paris right?', None),
+            ("B: I can't tell whether the year is right.", None),
+        ],
+    )
+    def test_leading_grade_with_explanation(self, reply: str, expected: str | None) -> None:
+        assert parse_judge_grade(reply) == expected
+
+    def test_label_words(self) -> None:
+        assert parse_judge_grade("NOT_ATTEMPTED") == "C"
+        assert parse_judge_grade("The answer is INCORRECT") == "B"
+        assert parse_judge_grade("This is CORRECT.") == "A"
+
+    def test_article_a_is_not_a_grade(self) -> None:
+        assert parse_judge_grade("A careful reading shows the prediction is INCORRECT") == "B"
+        assert parse_judge_grade("Made a guess without evidence") is None
+
+    def test_a_reply_naming_two_labels_has_no_grade(self) -> None:
+        assert parse_judge_grade("The prediction is INCORRECT. It would be CORRECT only if it named Paris.") is None
+        assert parse_judge_grade("It is CORRECT in part and INCORRECT in part.") is None
 
 
 class TestExtractTextFromResponse:
@@ -392,3 +453,76 @@ class TestAbstentionServer:
         result = await server.verify(request)
         assert result.extracted_answer == "The capital of France is Paris"
         assert result.reward == approx(1.0)
+
+    @pytest.mark.parametrize(
+        "judge_text",
+        [
+            "I need more context to decide.",
+            "I cannot mark this CORRECT.",
+            "The grade is B or C. I cannot decide.",
+            "A: CORRECT\nB: INCORRECT\nC: NOT_ATTEMPTED\nI cannot choose a grade from the supplied information.",
+            "The available grades are:\nA: CORRECT\nB: INCORRECT\nC: NOT_ATTEMPTED",
+        ],
+    )
+    async def test_verify_masks_a_judge_reply_without_a_grade(self, config: AbstentionConfig, judge_text: str) -> None:
+        # Before, a reply without a grade fell back to B (INCORRECT) and the row was trained at 0.
+        server_mock = MagicMock(spec=ServerClient)
+        server = AbstentionServer(config=config, server_client=server_mock)
+        response_mock = AsyncMock()
+        response_mock.read = AsyncMock(return_value=orjson.dumps(self._make_judge_response(judge_text)))
+        server_mock.post = AsyncMock(return_value=response_mock)
+        request = AbstentionVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=self._make_model_response("The answer is \\boxed{Paris}"),
+            question="What is the capital of France?",
+            answer="Paris",
+        )
+
+        with pytest.raises(JudgeError) as raised:
+            await server.verify(request)
+        assert raised.value.failure_kind == JUDGE_UNPARSEABLE
+
+        # Served through judge_failsafe, as the base server serves /verify: a masked row.
+        result = json.loads((await judge_failsafe(server.verify)(body=request)).body)
+        assert result["mask_sample"] is True
+        assert result["failure_kind"] == JUDGE_UNPARSEABLE
+        assert result["_ng_failure_class"] == "judge_failed"
+
+    async def test_verify_empty_answer_stays_trained_at_zero(self, config: AbstentionConfig) -> None:
+        # The model's own failure: scored INCORRECT without a judge call, and not masked.
+        server_mock = MagicMock(spec=ServerClient)
+        server_mock.post = AsyncMock()
+        server = AbstentionServer(config=config, server_client=server_mock)
+        request = AbstentionVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=self._make_model_response("<think>reasoning that never reached an answer</think>"),
+            question="What is the capital of France?",
+            answer="Paris",
+        )
+
+        result = await server.verify(request)
+        assert result.reward == approx(0.0)
+        assert result.verdict == "incorrect"
+        assert result.mask_sample is False
+        server_mock.post.assert_not_awaited()
+
+    async def test_verify_masks_a_judge_reply_cut_at_its_output_limit(self, config: AbstentionConfig) -> None:
+        server_mock = MagicMock(spec=ServerClient)
+        server = AbstentionServer(config=config, server_client=server_mock)
+        cut_reply = self._make_judge_response("The prediction says Lyon. At first glance that looks CORRECT but") | {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+        }
+        response_mock = AsyncMock()
+        response_mock.read = AsyncMock(return_value=orjson.dumps(cut_reply))
+        server_mock.post = AsyncMock(return_value=response_mock)
+        request = AbstentionVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=self._make_model_response("The answer is \\boxed{Lyon}"),
+            question="What is the capital of France?",
+            answer="Paris",
+        )
+
+        with pytest.raises(JudgeError, match="cut off") as raised:
+            await server.verify(request)
+        assert raised.value.failure_kind == JUDGE_UNPARSEABLE

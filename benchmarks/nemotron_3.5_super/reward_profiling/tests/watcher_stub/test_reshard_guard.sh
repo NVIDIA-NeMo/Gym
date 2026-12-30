@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # P0.2: restarting the watcher must not re-deal shards that are already dealt, because
 # _carry_existing_rollouts opens every shard's rollouts.jsonl with "w" (shard.py:239) --
 # truncating files that live jobs are appending to.

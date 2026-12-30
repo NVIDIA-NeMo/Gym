@@ -45,6 +45,7 @@ from nemo_gym.sandbox import (
     resolve_provider_config,
     resolve_provider_metadata,
 )
+from nemo_gym.sandbox.utils import rewrite_image
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseSeedSessionResponse,
@@ -59,6 +60,7 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
 )
 from nemo_gym.utils import bounded_text, is_nemo_gym_fastapi_entrypoint
+from nemo_gym.verification import unreachable_host_before_tests
 
 
 LOG = logging.getLogger(__name__)
@@ -250,6 +252,9 @@ EOF""",
     ],
 }
 
+# The task scripts a patch may change: shell scripts and the Python test files they run.
+_PATCHED_SCRIPT_SUFFIXES = (".sh", ".py")
+
 TEST_SH_PATCHES = {
     # Agent installs without recommends can leave curl present but its CA bundle
     # absent. Install the verifier's HTTPS dependency explicitly at grading time.
@@ -270,6 +275,12 @@ TEST_SH_PATCHES = {
     ],
     "terminal-bench/mteb-retrieve": [
         ("-w mteb==1.36.8", "-w mteb==1.36.8 --index https://download.pytorch.org/whl/cpu"),
+    ],
+    # The test moves the reference binary from /app to /tmp. os.rename fails with EXDEV where /tmp is a separate
+    # mount; shutil.move copies across mounts and renames on the same one.
+    "terminal-bench/path-tracing-reverse": [
+        ("import os\n", "import os\nimport shutil\n"),
+        ('os.rename("mystery", "/tmp/mystery")', 'shutil.move("mystery", "/tmp/mystery")'),
     ],
 }
 
@@ -419,7 +430,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         )
 
         eval_sandbox_spec = SandboxSpec(
-            image=verify_request.docker_image,
+            image=rewrite_image(verify_request.docker_image, self.config.sandbox_config.get("image_rewrites", [])),
             ttl_s=self.config.sandbox_config.get("ttl_s", None),
             ready_timeout_s=self.config.sandbox_config.get("ready_timeout_s", None),
             workdir=None,  # Default to container's WORKDIR
@@ -545,7 +556,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         patches: Dict[str, List[Tuple[str, str]]],
         unmatched: set[str],
     ):
-        if task_name not in patches or local_fpath.suffix != ".sh":
+        if task_name not in patches or local_fpath.suffix not in _PATCHED_SCRIPT_SUFFIXES:
             yield local_fpath
             return
 
@@ -555,7 +566,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                 unmatched.discard(old)
                 content = content.replace(old, new)
 
-        with NamedTemporaryFile(mode="w+", suffix=".sh", delete_on_close=False) as temp_file:
+        with NamedTemporaryFile(mode="w+", suffix=local_fpath.suffix, delete_on_close=False) as temp_file:
             temp_file.write(content)
             temp_file.flush()
 
@@ -595,7 +606,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
 
         if unmatched:
             print(
-                f"WARNING: {task_name}: patches matched no .sh file under {local_dirpath}; the task scripts may have "
+                f"WARNING: {task_name}: patches matched no script under {local_dirpath}; the task scripts may have "
                 f"changed, so these repairs were not applied. Unmatched: {sorted(unmatched)}",
                 file=stderr,
             )
@@ -758,6 +769,15 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                     evaluation_completed = True
                     reward_from_pytest_summary = True
 
+        # No test ran because test.sh could not download what it runs the tests with. test.sh runs in the agent's
+        # own sandbox, whose network the agent could have broken, so the 0 stands and the failure is only named.
+        network_failure = False
+        if failure_cause is None and reward == 0.0 and not reward_from_pytest_summary:
+            unreachable_host = unreachable_host_before_tests(test_output)
+            if unreachable_host is not None:
+                failure_cause = _VerifierInfraError(f"test.sh could not reach {unreachable_host} and ran no tests")
+                network_failure = True
+
         failure_reason: str | None = None
         counts_as_zero = False
         outcome_action: OutcomeAction | None = None
@@ -787,6 +807,8 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
             outcome_attribution = classify_failure(
                 failure_kind=failure.failure_kind, stage=failure.stage, http_status=failure.http_status
             )
+            if network_failure:
+                outcome_action = OutcomeAction.COUNT_AS_ZERO
             counts_as_zero = outcome_action == OutcomeAction.COUNT_AS_ZERO
 
         return TerminalBench21VerifyResponse(

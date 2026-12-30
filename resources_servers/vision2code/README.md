@@ -54,8 +54,8 @@ uv sync --locked --project resources_servers/vision2code
 source resources_servers/vision2code/.venv/bin/activate
 ```
 
-The worker needs Enroot. Build the renderer image on a Docker host and place the resulting
-`.sqsh` on the worker:
+The default renderer needs Enroot on the worker. Build the renderer image on a Docker
+host and place the resulting `.sqsh` on the worker:
 
 ```bash
 docker build -t vision2code-render:1 resources_servers/vision2code/container
@@ -66,6 +66,26 @@ The [container](container/) pins Python, rendering libraries, and fonts. Rebuild
 `.sqsh` when these change. [Enroot configuration](enroot/) gives each attempt a read-only
 rootfs, private `/workspace`, and network/PID isolation. References and host credentials
 are not mounted. The worker or scheduler must provide CPU/memory limits.
+
+To render off the worker, the worker needs neither Enroot nor the `.sqsh` file. Add
+[the OpenSandbox provider config](../../nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml)
+to `config_paths`, set `sandbox_provider: sandbox`, and set `sandbox_image` to the same
+image pushed to a registry that the sandbox service can pull (`linux/amd64` for most
+deployments). Each attempt then gets its own remote sandbox with a deny-all egress policy
+and the limits in `sandbox_resources`. It takes `cpu`, `memory_mib`, `disk_gib`, `gpu` and
+`gpu_type`, with `cpu: 1` and `memory_mib: 4096` by default, and it refuses unknown names.
+The program runs as `nobody` in a `/workspace` it owns. A root process then copies the
+output into a private directory, in one read, before it is checked and downloaded. This copy
+holds only while the program cannot get root. On some deployments, the sandbox's command
+service runs a command as root for any process in the sandbox that asks. There, the program
+can replace the copy before the download. The host still checks the downloaded image, so the
+program can only swap in another valid image. Other providers are refused, because they cannot
+give the program the same isolation.
+
+For an inline OpenSandbox configuration, set `operations.background_exec: true` under
+`opensandbox`. Without it, a timeout returns like a failed program, so the score stays zero
+but the revision feedback can tell the model that its code failed. The supplied OpenSandbox
+configuration already sets it.
 
 Programs receive `OUTPUT_PATH`, `TARGET_WIDTH`, and `TARGET_HEIGHT`. For Matplotlib,
 [launcher.py](launcher.py) redirects saves to the output path at target size and 100 DPI,
@@ -121,6 +141,12 @@ path, dimensions, and checksum in verifier metadata so it can check the referenc
 the output. Keep those source files accessible to the resource server. Prepared
 [example tasks](data/example.jsonl) and [real rollouts](data/example_rollouts.jsonl) are included.
 
+Preparation writes each reference as an absolute path, and the resources server reads an absolute
+path as is. For rows whose `image_path` is relative, set the resources server's `reference_root`
+to the absolute directory those paths start from. If `reference_root` is unset, relative paths
+resolve against the Gym checkout root. The committed example rows use repository-relative paths,
+so they need `reference_root` unset or set to a Gym checkout.
+
 ### Single-pass example
 
 Kimi K3 recreation with GPT-6.1-Sol judging; pixel-weighted reward **0.67684**.
@@ -162,6 +188,13 @@ gym eval run --no-serve --agent vision2code_simple_agent \
 Start with `--limit 1` to inspect a rollout. For reasoning endpoints, set the model adapter's
 `uses_reasoning_parser` and `uses_interleaved_reasoning` to match its response format.
 Configure these on the policy and judge adapters independently.
+
+Where no run-level `--max-output-tokens` applies, as in training, set the agent's `max_output_tokens`
+to cap each policy call, reasoning included; a task's smaller `responses_create_params.max_output_tokens`
+is kept. A response cut by the cap is scored as written. If its answer text holds no complete program,
+it fails to render and receives an unmasked zero. If the engine returns reasoning inside the reply
+text, cut reasoning counts as answer text. The last complete draft program written there is run and
+scored.
 
 ## Multi-pass revisions
 
@@ -254,7 +287,9 @@ setups, not an isolated test of pass count. [Recorded settings and score provena
 ## Failures and artifacts
 
 Code errors, execution timeouts, and missing/invalid images receive zero reward. Infrastructure,
-reference-image, and judge failures are masked and excluded from scored aggregates.
+reference-image, and judge failures are masked and excluded from scored aggregates. On
+OpenSandbox, a program that runs out of memory is a code error only when the provider confirms
+the kill. Otherwise the render is an infrastructure failure, so it is retried and then masked.
 Each attempt saves the Python code, reference, generated image, execution diagnostics,
 judge output, and result in its own artifact directory.
 

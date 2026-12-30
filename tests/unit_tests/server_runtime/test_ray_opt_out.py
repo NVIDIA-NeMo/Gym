@@ -28,6 +28,7 @@ WITHOUT_CLUSTER = OmegaConf.create({})
 DIRECT_RAY_COMPONENTS = {
     "resources_servers": {
         "code_fim",
+        "cuagym",
         "evalplus",
         "longmt_eval",
         "swerl_gen",

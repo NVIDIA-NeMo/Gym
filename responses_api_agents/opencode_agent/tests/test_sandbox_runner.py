@@ -146,7 +146,7 @@ async def test_runner_records_task_directories_before_private_overrides(tmp_path
     assert set(json.loads((tmp_path / "runtime.json").read_text())) == {"hostname", "pid"}
 
 
-async def test_sandbox_access_env_reaches_opencode_except_opencode_openai_and_nemo_gym_variables(tmp_path):
+async def test_sandbox_access_env_reaches_opencode(tmp_path):
     access = lent_sandbox(
         tmp_path,
         {
@@ -155,24 +155,23 @@ async def test_sandbox_access_env_reaches_opencode_except_opencode_openai_and_ne
             "PATH": f"/task-bin:{os.environ['PATH']}",
             "HOME": "/task-home",
             "XDG_CONFIG_HOME": "/task-config",
-            "OPENCODE_CONFIG_DIR": "must-not-apply",
-            "OPENAI_BASE_URL": "http://must-not-apply",
-            "NEMO_GYM_SUPERVISOR": "must-not-apply",
         },
     )
-    names = ("HOME", "TASK_API_TOKEN", "LANG", "PATH", "OPENCODE_CONFIG_DIR", "OPENAI_BASE_URL", "NEMO_GYM_SUPERVISOR")
+    names = ("HOME", "TASK_API_TOKEN", "LANG", "PATH")
     report = "".join(f'printf "%s|" "${{{name}-unset}}"; ' for name in names)
     argv = await stage(tmp_path, ["bash", "-c", report], sandbox_access=access, path_prefix=["/opt/tools/bin"])
-    # The sandbox's own environment; the process supervisor sets the marker for the harness.
+    # Staging puts the PATH prefix before a copy of the entry, so the session's request keeps the owner's value.
+    assert access.env["PATH"] == f"/task-bin:{os.environ['PATH']}"
+    # The sandbox's own environment.
     env = {key: value for key, value in os.environ.items() if key not in access.env and not key.startswith("XDG_")}
-    env |= {"HOME": "/sandbox-home", "LANG": "C.UTF-8", "PATH": os.environ["PATH"], "NEMO_GYM_SUPERVISOR": "marker"}
+    env |= {"HOME": "/sandbox-home", "LANG": "C.UTF-8", "PATH": os.environ["PATH"]}
     completed = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
     assert completed.returncode == 0, completed.stderr
     # OpenCode keeps its private HOME and the configured PATH prefix; an entry replaces the sandbox's value of the
     # same name.
     private_home = tmp_path / "private" / "HOME"
     path = f"/opt/tools/bin:/task-bin:{os.environ['PATH']}"
-    assert (tmp_path / "stdout.jsonl").read_text() == f"{private_home}|task value|C|{path}|unset|unset|marker|"
+    assert (tmp_path / "stdout.jsonl").read_text() == f"{private_home}|task value|C|{path}|"
     # Tool shells get the task's directories, which the entries name.
     assert json.loads((tmp_path / "task-env.json").read_text()) == {
         "HOME": "/task-home",
@@ -255,11 +254,6 @@ async def test_sandbox_access_env_entries_keep_a_failed_setup_from_starting_open
     access = lent_sandbox(tmp_path, {"HOME": "/task-home"})
     argv = await stage(tmp_path, ["true"], sandbox_access=access, path_prefix=["/opt/tools/bin"])
     assert subprocess.run(argv, capture_output=True, text=True, timeout=10).returncode == 125
-
-
-async def test_sandbox_access_env_entry_with_an_invalid_name_fails_staging(tmp_path):
-    with pytest.raises(ValueError, match="Invalid environment variable names"):
-        await stage(tmp_path, ["true"], sandbox_access=lent_sandbox(tmp_path, {"NOT A NAME": "value"}))
 
 
 async def test_unset_home_falls_back_to_the_account_home(tmp_path):

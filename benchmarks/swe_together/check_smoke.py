@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Audit a complete, one-repeat SWE-Together smoke from durable rollout records.
 
-A valid zero is healthy. Missing grades, failed auxiliary measurements and absent
-cleanup evidence fail qualification independently of the candidate's reward.
+A valid zero and an explicitly accepted judge refusal are healthy. Other missing
+grades, failed auxiliary measurements and absent cleanup evidence fail qualification.
 """
 
 import argparse
@@ -14,6 +14,7 @@ from pathlib import Path
 
 from environment_servers.swe_together.evaluation import PASS_THRESHOLD, derive_score
 from environment_servers.swe_together.task import MANIFEST
+from nemo_gym.core import accepted_evaluation_exclusion
 
 
 def inspect_row(row: dict, *, asset_root: Path) -> list[str]:
@@ -21,9 +22,18 @@ def inspect_row(row: dict, *, asset_root: Path) -> list[str]:
     errors = []
     task_id = row.get("task_id")
     score = row.get("judge_score")
-    if row.get("mask_sample") or row.get("failure_kind"):
+    exclusion = accepted_evaluation_exclusion(row)
+    if not exclusion and (row.get("mask_sample") or row.get("failure_kind")):
         errors.append("failed_or_masked")
-    if not isinstance(score, (int, float)) or isinstance(score, bool) or not math.isfinite(score):
+    if exclusion:
+        retained = row.get("retained_submission") or {}
+        if (
+            retained.get("archive") != "submission/state.tar.gz"
+            or not retained.get("archive_sha256")
+            or retained.get("archive_sha256") != (row.get("submission") or {}).get("archive_sha256")
+        ):
+            errors.append("missing_retained_submission")
+    elif not isinstance(score, (int, float)) or isinstance(score, bool) or not math.isfinite(score):
         errors.append("missing_judge_score")
     else:
         if row.get("reward") != float(score >= PASS_THRESHOLD):

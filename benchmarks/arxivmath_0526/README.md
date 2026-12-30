@@ -52,6 +52,7 @@ revision is pinned in `prepare.py` (`HF_REVISION`) for reproducibility.
 
 ```bash
 gym env start \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --model-type inference_provider \
     --benchmark arxivmath_0526
 ```

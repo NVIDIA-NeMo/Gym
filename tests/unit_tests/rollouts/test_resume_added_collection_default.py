@@ -12,14 +12,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A new collection setting with a default must not change the resume fingerprint of a run saved before it existed.
+"""A collection setting that left the digest must not change the resume fingerprint of a run saved before it did.
 
-``dispatch_connect_grace_s`` was added to the collection config with a default. A run saved before it (its digest has no
-such key) and a run saved after it (its digest has the default) both resume on a Gym that leaves it out of the digest.
+``dispatch_connect_grace_s`` and ``environment_protocol_violation_stop_after`` each came with a default, and a Gym
+recorded each in its digest before the setting left it. A run saved before the setting existed (its digest has no such
+key) and a run saved with it (its digest has the default) both resume on a Gym that leaves it out of the digest.
 """
 
 import json
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -37,10 +39,26 @@ from nemo_gym.rollouts.rollout_recovery import (
 )
 
 
-FIELD = "dispatch_connect_grace_s"
+class Setting(NamedTuple):
+    name: str
+    default: int | float  # as a Gym that recorded it took it: 3 and 3.0 digest differently
+    other: int | float
+
+
 GLOBAL = {
     "policy_model": {"responses_api_models": {"vllm_model": {"model": "demo-model", "request_timeout_s": 600}}},
 }
+
+
+@pytest.fixture(
+    params=[
+        Setting("dispatch_connect_grace_s", 60.0, 5.0),
+        Setting("environment_protocol_violation_stop_after", 3, 5),
+    ],
+    ids=lambda setting: setting.name,
+)
+def setting(request: pytest.FixtureRequest) -> Setting:
+    return request.param
 
 
 @pytest.fixture(autouse=True)
@@ -56,8 +74,8 @@ def collection(**overrides) -> dict:
     ).model_dump()
 
 
-def without_field(config: dict) -> dict:
-    return {key: value for key, value in config.items() if key != FIELD}
+def without(config: dict, setting: Setting) -> dict:
+    return {key: value for key, value in config.items() if key != setting.name}
 
 
 def digest_with(config: dict, global_config: dict = GLOBAL, **setting) -> str:
@@ -91,22 +109,22 @@ def current(tmp_path: Path, config: dict, global_config: dict = GLOBAL) -> RunMa
     return RunManifest.create(tmp_path / "input.jsonl", [], config, global_config)
 
 
-def test_the_setting_has_a_default_and_is_not_in_the_digest() -> None:
+def test_the_setting_has_a_default_and_is_not_in_the_digest(setting: Setting) -> None:
     config = collection()
-    assert config[FIELD] == 60.0
-    assert current_digest_ignores(config)
+    assert config[setting.name] == setting.default and type(config[setting.name]) is type(setting.default)
+    assert current_digest_ignores(config, setting)
 
 
-def current_digest_ignores(config: dict) -> bool:
+def current_digest_ignores(config: dict, setting: Setting) -> bool:
     return _digest(_without_null_defaults(_configuration_identity(config, GLOBAL, []))) == _digest(
-        _without_null_defaults(_configuration_identity({**config, FIELD: 5.0}, GLOBAL, []))
+        _without_null_defaults(_configuration_identity({**config, setting.name: setting.other}, GLOBAL, []))
     )
 
 
-def test_a_digest_only_run_saved_before_the_setting_existed_resumes(tmp_path: Path) -> None:
+def test_a_digest_only_run_saved_before_the_setting_existed_resumes(tmp_path: Path, setting: Setting) -> None:
     # Saved by a Gym whose collection config had no such key: its digest is the identity without it.
-    before = digest_with(without_field(collection()))
-    path, materialized = saved_run(tmp_path, without_field(collection()), digest=before)
+    before = digest_with(without(collection(), setting))
+    path, materialized = saved_run(tmp_path, without(collection(), setting), digest=before)
     assert not config_identity_path_for(path).exists()
 
     resumed = validate_resume(path, current(tmp_path, collection()), materialized)
@@ -115,39 +133,41 @@ def test_a_digest_only_run_saved_before_the_setting_existed_resumes(tmp_path: Pa
     assert not resume_drift_path_for(path).exists()
 
 
-def test_a_digest_only_run_saved_with_the_default_still_resumes(tmp_path: Path) -> None:
-    born_with_default = digest_with(collection(), **{FIELD: 60.0})
+def test_a_digest_only_run_saved_with_the_default_still_resumes(tmp_path: Path, setting: Setting) -> None:
+    born_with_default = digest_with(collection(), **{setting.name: setting.default})
     path, materialized = saved_run(tmp_path, collection(), digest=born_with_default)
 
     assert validate_resume(path, current(tmp_path, collection()), materialized) is not None
     # The setting is operational: resuming it with another value is not refused either.
-    assert validate_resume(path, current(tmp_path, collection(**{FIELD: 5.0})), materialized) is not None
+    other = collection(**{setting.name: setting.other})
+    assert validate_resume(path, current(tmp_path, other), materialized) is not None
 
 
-def test_a_non_default_value_is_operational_and_never_refuses(tmp_path: Path) -> None:
+def test_a_non_default_value_is_operational_and_never_refuses(tmp_path: Path, setting: Setting) -> None:
     # A saved identity names the difference as operational, so a run saved with a non-default value resumes with the
     # drift recorded (first, so no digest recorded in this process knows the value).
     (tmp_path / "id").mkdir()
-    born_with_five = digest_with(collection(**{FIELD: 5.0}), **{FIELD: 5.0})
-    path, materialized = saved_run(tmp_path / "id", collection(**{FIELD: 5.0}), digest=born_with_five, identity=True)
-    saved_identity = _configuration_identity(collection(**{FIELD: 5.0}), GLOBAL, [])
-    saved_identity["collection"][FIELD] = 5.0
+    other = collection(**{setting.name: setting.other})
+    born_with_other = digest_with(other, **{setting.name: setting.other})
+    path, materialized = saved_run(tmp_path / "id", other, digest=born_with_other, identity=True)
+    saved_identity = _configuration_identity(other, GLOBAL, [])
+    saved_identity["collection"][setting.name] = setting.other
     config_identity_path_for(path).write_text(json.dumps(_without_null_defaults(saved_identity)))
     assert validate_resume(path, current(tmp_path / "id", collection()), materialized) is not None
     (entry,) = [json.loads(line) for line in resume_drift_path_for(path).read_text().splitlines()]
-    assert entry["operational_keys"] == [f"collection.{FIELD}"]
+    assert entry["operational_keys"] == [f"collection.{setting.name}"]
 
     # A run saved before the setting existed resumes with another value, with nothing to record.
-    before = digest_with(without_field(collection()))
-    path, materialized = saved_run(tmp_path, without_field(collection()), digest=before)
-    assert validate_resume(path, current(tmp_path, collection(**{FIELD: 5.0})), materialized) is not None
+    before = digest_with(without(collection(), setting))
+    path, materialized = saved_run(tmp_path, without(collection(), setting), digest=before)
+    assert validate_resume(path, current(tmp_path, other), materialized) is not None
     assert not resume_drift_path_for(path).exists()
 
 
 @pytest.mark.parametrize("digest_only", [True, False])
-def test_a_semantic_change_still_refuses(tmp_path: Path, digest_only: bool) -> None:
-    before = digest_with(without_field(collection()))
-    path, materialized = saved_run(tmp_path, without_field(collection()), digest=before, identity=not digest_only)
+def test_a_semantic_change_still_refuses(tmp_path: Path, setting: Setting, digest_only: bool) -> None:
+    before = digest_with(without(collection(), setting))
+    path, materialized = saved_run(tmp_path, without(collection(), setting), digest=before, identity=not digest_only)
     changed = {
         "policy_model": {"responses_api_models": {"vllm_model": {"model": "other-model", "request_timeout_s": 600}}}
     }

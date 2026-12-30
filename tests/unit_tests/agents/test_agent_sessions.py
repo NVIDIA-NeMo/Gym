@@ -8,14 +8,16 @@ from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from nemo_gym.agents.agent_activation_types import AgentContinuationCapabilities
 from nemo_gym.agents.base_responses_api_agent import (
+    AGENT_OWNED_SANDBOX_ID_HEADER,
     ROLLOUT_STOP_METADATA_KEY,
+    ROLLOUT_STOP_TIMEOUT_SECONDS,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentSeedRejectedError,
@@ -29,12 +31,22 @@ from nemo_gym.agents.base_responses_api_agent import (
     SimpleResponsesAPIAgent,
 )
 from nemo_gym.agents.testing.agent_session_conformance import check_agent_seed_rejected
-from nemo_gym.agents.utils.sandbox_session import ExpiryUnsupportedError
+from nemo_gym.agents.utils.sandbox_session import ExpiryUnsupportedError, SandboxSession
 from nemo_gym.core.episode_types import EpisodeId, TaskId
 from nemo_gym.core.responses_api_types import NeMoGymResponse
+from nemo_gym.sandbox.api import AsyncSandbox
+from nemo_gym.sandbox.providers.base import SandboxHandle, SandboxSpec
+from nemo_gym.sandbox.providers.docker.provider import DockerProvider
+from nemo_gym.sandbox.providers.registry import get_provider_class
 from nemo_gym.server_runtime.agent_context import AgentContext, AgentContextArtifact
 from nemo_gym.server_runtime.tool_access import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
-from nemo_gym.trajectory.trajectory_record import TrajectoryRecord, TrajectoryTurn
+from nemo_gym.trajectory.trajectory_record import (
+    AgentInvocation,
+    AgentObservationBundle,
+    SandboxObservation,
+    TrajectoryRecord,
+    TrajectoryTurn,
+)
 
 
 class _Agent(SimpleResponsesAPIAgent):
@@ -278,6 +290,65 @@ def test_seed_response_carries_the_harness_task_tool_context_declaration() -> No
     assert AgentSeedSessionResponse.model_validate({"agent_session_id": "x"}).supports_task_tool_context is False
 
 
+@pytest.mark.parametrize(
+    "provider_name, owned, started, controller_on_state, reports_id",
+    [
+        ("docker", True, True, False, True),
+        ("docker", True, True, True, True),
+        ("local", True, True, True, False),
+        ("custom", True, True, True, False),
+        ("docker", False, True, False, False),
+        ("docker", True, False, False, False),
+    ],
+    ids=["rollout controller", "seeded controller", "local", "custom Docker wrapper", "borrowed", "unstarted"],
+)
+async def test_agent_seed_identifies_its_own_isolated_harness_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+    provider_name: str,
+    owned: bool,
+    started: bool,
+    controller_on_state: bool,
+    reports_id: bool,
+) -> None:
+    monkeypatch.setattr("nemo_gym.sandbox.providers.docker.provider._require_docker", lambda: "docker")
+
+    class WrappedDocker(DockerProvider):
+        pass
+
+    provider = WrappedDocker() if provider_name == "custom" else get_provider_class(provider_name)()
+    sandbox = AsyncSandbox(provider)
+    if started:
+        # Return a concrete provider handle without invoking Docker or launching a process.
+        handle = SandboxHandle(provider_name=provider_name, sandbox_id="id/1", raw=None)
+        monkeypatch.setattr(provider, "create", AsyncMock(return_value=handle))
+        await sandbox.start(SandboxSpec())
+    session = SandboxSession(
+        sandbox=sandbox, owns_sandbox=owned, workdir="/app", session_dir="/session", harness="test"
+    )
+
+    class Agent(_GrantCheckingAgent):
+        def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession:
+            return session
+
+    @dataclass
+    class SandboxState(AgentSessionState):
+        session: SandboxSession
+
+    class AgentWithoutRolloutStop(_GrantCheckingAgent):
+        calls_model_from_sandbox = True
+
+        async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> AgentSessionState:
+            return SandboxState(request=body, session=session)
+
+    agent_class = AgentWithoutRolloutStop if controller_on_state else Agent
+    agent = agent_class.model_construct(config=MagicMock(num_workers=1), server_client=MagicMock())
+    request = MagicMock(session={})
+    for _ in range(2):
+        response = Response()
+        await agent.seed_agent_session(request, _seed_request(), response)
+        assert response.headers.get(AGENT_OWNED_SANDBOX_ID_HEADER) == ("id%2F1" if reports_id else None)
+
+
 def test_agent_session_seed_carries_the_tasks_agent_timeout() -> None:
     """The environment server hands the task's `[agent].timeout_sec` to the harness in the seed."""
     seed = _seed_request()
@@ -481,7 +552,9 @@ class _StoppableAgent(_Agent):
 def _stoppable_agent(expired: list[bool]) -> _StoppableAgent:
     agent = _StoppableAgent.model_construct(config=MagicMock(num_workers=1), server_client=MagicMock())
     agent._installed = asyncio.Event()
-    agent._sandbox_session = MagicMock(expire=AsyncMock(side_effect=lambda *, timeout, reason: expired.pop(0)))
+    agent._sandbox_session = MagicMock(
+        expire=AsyncMock(side_effect=lambda *, timeout, reason, completed: expired.pop(0))
+    )
     return agent
 
 
@@ -507,6 +580,35 @@ def test_rollout_stop_expires_the_running_harness_once() -> None:
     assert first == RolloutStopResponse(rollout_id="rollout-a2", stopped=True)
     assert second == RolloutStopResponse(rollout_id="rollout-a2", stopped=False)
     assert [call.kwargs["reason"] for call in agent._sandbox_session.expire.await_args_list] == ["budget", None]
+    assert [call.kwargs["completed"] for call in agent._sandbox_session.expire.await_args_list] == [False, False]
+
+
+@pytest.mark.parametrize("during_install", [False, True])
+def test_a_stop_for_an_ended_task_reaches_the_harness_as_completed(during_install: bool) -> None:
+    """An environment server that ends an episode once its task has ended stops the run as completed, whether the
+    harness runs or still installs."""
+
+    async def scenario():
+        agent = _stoppable_agent([True])
+        seeding = asyncio.create_task(agent.seed_agent_session(MagicMock(session={}), _seed_request()))
+        if not during_install:
+            agent._installed.set()
+            await seeding
+        else:
+            await asyncio.sleep(0)
+        stop = await agent.stop_rollout("rollout-a2", RolloutStopRequest(reason="task_ended", completed=True))
+        agent._installed.set()
+        await seeding
+        return agent, stop
+
+    agent, stop = asyncio.run(scenario())
+    assert stop.stopped
+    agent._sandbox_session.expire.assert_awaited_once()
+    assert agent._sandbox_session.expire.await_args.kwargs == {
+        "timeout": ROLLOUT_STOP_TIMEOUT_SECONDS,
+        "reason": "task_ended",
+        "completed": True,
+    }
 
 
 def test_rollout_stop_answers_501_when_the_sandbox_cannot_stop_a_running_harness() -> None:
@@ -564,6 +666,48 @@ def test_rollout_stop_after_close_is_unknown() -> None:
     assert asyncio.run(scenario()) == 404
 
 
+@pytest.mark.parametrize(("expired", "completed", "root"), [(True, True, "completed"), (True, False, "incomplete")])
+def test_the_close_of_a_run_stopped_as_completed_says_its_invocation_completed(
+    expired: bool, completed: bool, root: str
+) -> None:
+    """A run whose stop said its task had ended answers as completed (report_rollout_stop), and its close says the same
+    of its top-level invocation; the sandbox keeps the supervisor's timeout, and a child invocation its own status."""
+    observations = AgentObservationBundle(
+        source="harness",
+        records=[
+            AgentInvocation(invocation_id="rollout-a2", status="incomplete", error_type="timeout"),
+            AgentInvocation(invocation_id="child", parent_invocation_id="rollout-a2", status="incomplete"),
+            SandboxObservation(role="agent", provider="local", sandbox_id="box", outcome="timeout"),
+        ],
+    )
+
+    class Agent(_StoppableAgent):
+        async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
+            return AgentCloseSessionResponse(
+                agent_session_id=state.request.agent_session_id, agent_observations=observations
+            )
+
+    async def scenario() -> AgentCloseSessionResponse:
+        agent = Agent.model_construct(config=MagicMock(num_workers=1), server_client=MagicMock())
+        agent._installed = asyncio.Event()
+        agent._installed.set()
+        agent._sandbox_session = MagicMock(expired=expired, expire_completed=completed)
+        await agent.seed_agent_session(MagicMock(session={}), _seed_request())
+        return await agent.close_agent_session(
+            MagicMock(session={}),
+            AgentCloseSessionRequest(
+                agent_session_id="agent-session", episode_id=EpisodeId(rollout_id="rollout", attempt=2)
+            ),
+        )
+
+    records = asyncio.run(scenario()).agent_observations.records
+    assert [(record.status, record.error_type) for record in records[:2]] == [
+        (root, None if root == "completed" else "timeout"),
+        ("incomplete", None),
+    ]
+    assert records[2].outcome == "timeout"
+
+
 @pytest.mark.parametrize(
     "status, expired, marked",
     [("incomplete", True, True), ("incomplete", False, False), ("failed", True, False), ("completed", True, False)],
@@ -582,11 +726,43 @@ def test_rollout_stop_marks_only_the_timeout_shaped_response_it_ended(status: st
         status=status,
         metadata={"existing": "retained"},
     )
-    reported = agent.report_rollout_stop(response, MagicMock(expired=expired, expire_reason="budget"))
+    reported = agent.report_rollout_stop(
+        response, MagicMock(expired=expired, expire_reason="budget", expire_completed=False)
+    )
     if marked:
         # A stop is not a failure: the marker replaces any failure kind, and the status stays ``incomplete``.
         assert reported.metadata == {"existing": "retained", ROLLOUT_STOP_METADATA_KEY: '{"reason":"budget"}'}
         assert reported.model_dump(exclude={"metadata"}) == response.model_dump(exclude={"metadata"})
+    else:
+        assert reported is response
+
+
+@pytest.mark.parametrize("status, expired, completed", [("incomplete", True, True), ("failed", True, False)])
+def test_a_stop_for_an_ended_task_answers_as_completed(status: str, expired: bool, completed: bool):
+    """A run stopped because its task had ended answers as completed, marked, with no incomplete details; a run the
+    stop did not end as a timeout keeps its answer."""
+    agent = _Agent.model_construct(config=MagicMock(num_workers=1), server_client=MagicMock())
+    response = NeMoGymResponse(
+        id="response",
+        created_at=0,
+        model="model",
+        object="response",
+        output=[],
+        tool_choice="auto",
+        parallel_tool_calls=True,
+        tools=[],
+        status=status,
+        incomplete_details={"reason": "max_output_tokens"} if status == "incomplete" else None,
+        metadata={"existing": "retained"},
+    )
+    session = MagicMock(expired=expired, expire_reason="task_ended", expire_completed=True)
+    reported = agent.report_rollout_stop(response, session)
+    if completed:
+        assert (reported.status, reported.incomplete_details) == ("completed", None)
+        assert reported.metadata == {
+            "existing": "retained",
+            ROLLOUT_STOP_METADATA_KEY: '{"reason":"task_ended","completed":true}',
+        }
     else:
         assert reported is response
 

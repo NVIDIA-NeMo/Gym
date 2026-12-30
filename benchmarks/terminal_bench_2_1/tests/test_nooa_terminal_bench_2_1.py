@@ -17,7 +17,7 @@ from nemo_gym.single_agent_turn_types import SingleAgentTurnTaskInput
 
 
 ROOT = Path(__file__).resolve().parents[3]
-RECIPE = ROOT / "benchmarks/terminal_bench_2_1/nooa.yaml"
+RECIPE = ROOT / "benchmarks/terminal_bench_2_1/nooa_single_agent_turn.yaml"
 
 
 def _load_config(recipe: Path = RECIPE) -> DictConfig:
@@ -76,7 +76,7 @@ def test_nooa_recipe_prepares_and_routes_canonical_terminal_tasks(
     assert benchmark is not None
     assert benchmark.agent_name == "agent"
     assert benchmark.environment_server == "experiment"
-    assert benchmark.dataset.taskset == "terminal-bench-2.1"
+    assert benchmark.dataset.taskset == "terminal_bench_2_1"
     assert benchmark.dataset.prepare_script == Path("benchmarks/terminal_bench_2_1/prepare.py")
     assert benchmark.dataset.jsonl_fpath == Path("benchmarks/terminal_bench_2_1/data/benchmark.jsonl")
 
@@ -150,7 +150,7 @@ def test_nooa_recipe_prepares_and_routes_canonical_terminal_tasks(
         )
     )
     assert row["_ng_environment_server"] == environment.name
-    assert row["task_id"] == {"taskset": "terminal-bench-2.1", "task_id": "fixture"}
+    assert row["task_id"] == {"taskset": "terminal_bench_2_1", "task_id": "fixture"}
     RolloutCollectionHelper._validate_environment_servers([row], config)
     task = SingleAgentTurnTaskInput.model_validate(row["task_input"])
     assert task.task_data == {
@@ -193,17 +193,16 @@ def test_nooa_sandboxed_profile_can_be_bound_to_harbor(tmp_path: Path) -> None:
     assert bound_agent in config
     agent = config[bound_agent].responses_api_agents.nooa_agent
     assert agent.entrypoint == "app.py"
-    assert agent.nooa.execution_mode == "sandboxed"
+    assert agent.execution_mode == "sandboxed"
     assert agent.model_server.name == "policy_model"
-    assert agent.sandbox_runner_timeout_seconds == 21600
-    assert agent.session_close_timeout_seconds == 30
+    assert agent.timeout == 21600
     assert config[environment_server_instance(taskset)].environment_servers.harbor.agent_server.name == bound_agent
     assert selection.instance_name not in config
 
 
 def test_nooa_sandboxed_profile_preserves_runtime_limits() -> None:
     pytest.importorskip("nooa")
-    from responses_api_agents.nooa_agent.config import NOOAAgentConfig
+    from responses_api_agents.nooa_agent.app import NOOAAgentConfig
 
     config = _load_config()
     agent = NOOAAgentConfig(
@@ -213,9 +212,8 @@ def test_nooa_sandboxed_profile_preserves_runtime_limits() -> None:
         **OmegaConf.to_container(config.agent.responses_api_agents.nooa_agent, resolve=True),
     )
     assert agent.resources_server is None
-    assert agent.nooa.execution_mode == "sandboxed"
-    assert agent.sandbox_runner_timeout_seconds == 21600
-    assert agent.session_close_timeout_seconds == 30
+    assert agent.execution_mode == "sandboxed"
+    assert agent.timeout == 21600
     assert agent.max_policy_calls is None
 
 
@@ -304,14 +302,14 @@ def test_documented_cli_uses_imported_dataset_and_private_overrides(
         (benchmark,) = prepared
         assert benchmark.agent_name == "agent"
         assert benchmark.environment_server == "experiment"
-        assert benchmark.dataset.taskset == "terminal-bench-2.1"
+        assert benchmark.dataset.taskset == "terminal_bench_2_1"
         assert benchmark.dataset.jsonl_fpath == Path("benchmarks/terminal_bench_2_1/data/benchmark.jsonl")
     else:
         config = global_config.get_global_config_dict()
         assert config.policy_model.responses_api_models.vllm_model.sampling_overrides.temperature == 0.37
         assert config.benchmark.resources_servers.terminal_bench_2_1.sandbox_config.resources.cpu == 8
         if command == "resolve":
-            assert "terminal-bench-2.1: experiment" in capsys.readouterr().out
+            assert "terminal_bench_2_1: experiment" in capsys.readouterr().out
         else:
             collected.assert_awaited_once()
             collection_config = collected.call_args.args[0]
@@ -320,5 +318,5 @@ def test_documented_cli_uses_imported_dataset_and_private_overrides(
                 == output.with_suffix("") / "preprocessed_datasets/benchmark.jsonl"
             )
             (row,) = RolloutCollectionHelper()._preprocess_rows_from_config(collection_config)
-            assert row["task_id"] == {"taskset": "terminal-bench-2.1", "task_id": "fixture"}
+            assert row["task_id"] == {"taskset": "terminal_bench_2_1", "task_id": "fixture"}
             assert row["_ng_environment_server"] == "experiment"
