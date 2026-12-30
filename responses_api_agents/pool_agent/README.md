@@ -100,9 +100,15 @@ task files available for verification.
 
 Pool's state and configuration live outside the task workdir. The default shell
 wrapper restores the task's HOME and XDG directories; explicit shell overrides in
-Pool tool calls bypass that wrapper. `SandboxAccess.env` is forwarded, except for
-Pool provider/sink overrides and OpenAI endpoint credentials that could redirect
-model calls. Gym supplies the sandbox, so Pool's own container sandboxing is disabled.
+Pool tool calls bypass that wrapper. `SandboxAccess.env` is forwarded. Pool
+provider and sink overrides and OpenAI endpoint credentials could redirect model
+calls, so a seed is rejected with HTTP 422, before the agent connects to the
+sandbox, when an entry's name begins with `POOL_` or `POOLSIDE_` or is
+`OPENAI_API_KEY` or `OPENAI_BASE_URL`. So is a seed with a `NEMO_GYM_*` name, a
+name that is not a shell variable name, or a value that holds a NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+The runner removes the same Pool and OpenAI variables from the task image's own
+environment. Gym supplies the sandbox, so Pool's own container sandboxing is disabled.
 
 Model requests preserve Gym's rollout-qualified URL and use nonstreaming responses.
 A loopback proxy removes provider-specific `cache_control` hints while preserving

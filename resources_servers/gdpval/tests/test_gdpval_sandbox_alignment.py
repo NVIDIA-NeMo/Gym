@@ -67,8 +67,8 @@ def test_dockerfile_installs_the_pinned_manifest_rather_than_loose_names():
     assert re.search(r"^FROM debian:trixie\b", text, re.MULTILINE), "base image must match the trixie-pinned closure"
     # Debian's interpreter, not the docker python image's later patch release.
     assert re.search(r"^\s+python3\.13 \\$", text, re.MULTILINE), "the Debian interpreter must be installed explicitly"
-    assert re.search(r'^\$PIP -r "\$EFFECTIVE"$', text, re.MULTILINE), (
-        "pins must be installed from a requirements file"
+    assert re.search(r'^\$PIP --no-deps -r "\$EFFECTIVE"$', text, re.MULTILINE), (
+        "pins must be installed from the effective manifest without reinstalling excluded dependencies"
     )
     for manifest in (_PY_MANIFEST, _APT_MANIFEST):
         assert re.search(rf"^COPY {re.escape(manifest.name)} ", text, re.MULTILINE), f"{manifest.name} is not staged"

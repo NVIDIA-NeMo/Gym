@@ -158,3 +158,11 @@ def test_preparation_checks_rows_against_the_resources_server_schema(monkeypatch
             task_data_validation=settings.effective_task_data_validation,
             output_dir=tmp_path / "prepared",
         )
+
+
+def test_training_harness_prompt_and_step_limit():
+    settings = OmegaConf.load(ROOT / "environments/pdf_analyst_qa/config.yaml")
+    agent = settings.pdf_analyst_qa_agent.responses_api_agents.opencode_agent
+    assert agent.opencode_config.agent.build.steps == 60
+    assert "`pdftotext`" in agent.system_prompt and "`pdftoppm`" in agent.system_prompt
+    assert "`-png`" in agent.system_prompt

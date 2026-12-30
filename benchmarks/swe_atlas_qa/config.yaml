@@ -9,5 +9,6 @@ swe_atlas_qa_agent:
       datasets:
         - name: swe_atlas_qa
           type: benchmark
+          taskset: swe_atlas_qa
           jsonl_fpath: resources_servers/swe_atlas_qa/data/benchmark.jsonl
           prepare_script: resources_servers/swe_atlas_qa/prepare.py

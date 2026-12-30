@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 
 from nemo_gym.orchestration.api import ResumeConfig
+from nemo_gym.orchestration.executors.slurm import resume_script
 from nemo_gym.orchestration.executors.slurm.resume_script import (
     ACCOUNTING_UNKNOWN_PREFIX,
     CHAIN_END_JOURNAL_NAME,
@@ -221,6 +222,7 @@ def _run_prologue(
     restart_count: str = "0",
     manual_resubmit: bool = False,
     admission_command: str | None = None,
+    exports: tuple[str, ...] = (),
     extra_env: dict[str, str] | None = None,
     driver: str | None = None,
     sentinel_id: str = "",
@@ -255,7 +257,9 @@ def _run_prologue(
             f"{resume.max_retries}, {_walltime_to_seconds(resume.max_walltime) if resume.max_walltime else None!r}, sys.argv[1], sys.argv[2], sys.argv[3]))"
         )
         admission_command = f'{shlex.quote(sys.executable)} -c {shlex.quote(code)} "$_gym_exit_code" "$_prev_slurm_job_id" "$_prev_state"'
-    body = render_resume_prologue(resume, admission_command=admission_command) + "\necho REACHED_WORK\n"
+    body = (
+        render_resume_prologue(resume, admission_command=admission_command, exports=exports) + "\necho REACHED_WORK\n"
+    )
     if driver is not None:
         # The driver step, then the epilogue job.sh runs after it.
         body += f"{driver}\n" + render_resume_epilogue()
@@ -1604,6 +1608,22 @@ def test_inspection_names_a_chain_stopped_on_an_exhausted_grading_quota(tmp_path
     assert "gym eval resubmit --recover" in decision.reason
 
 
+def test_inspection_names_a_chain_stopped_on_a_deployment_that_records_no_creates(tmp_path):
+    from nemo_gym.eval.recovery.planner import decide_from_collected
+    from nemo_gym.orchestration.executors.slurm.resume_script import CREATE_UNRECORDED_REASON
+    from tests.helpers.recovery_evidence import collect, ident, write_job_dir
+
+    job = write_job_dir(tmp_path / "job", n=2, results=[ident(0, reward=1.0)], failures=[])
+    line = f"Previous job 100 ended FAILED: {CREATE_UNRECORDED_REASON}"
+    (job / INCOMPLETE_MARKER_NAME).write_text(line + chr(10))
+    collected = collect(job)
+    decision = decide_from_collected(collected, max_infra_retries=3, max_walltime_s=None, live_job=False)
+
+    assert collected.chain_continuation_note == line
+    assert "the chain recorded: Previous job 100 ended FAILED: provider_create_unrecorded" in decision.reason
+    assert decision.chain_stop_kind == "provider_create_unrecorded"
+
+
 # ---------------------------------------------------------------------------
 # A complete, exported run ends the chain before any retry or budget decision
 # ---------------------------------------------------------------------------
@@ -1684,6 +1704,24 @@ def test_a_sentinel_ends_the_chain_of_a_complete_exported_run_instead_of_taking_
     assert _sbatch_calls(tmp_path) == []
     assert not (tmp_path / ".gym_infra_retries").exists()
     assert (tmp_path / ".gym_job_chain").read_text() == chain
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("state", [None, "failed", "running", "succeeded", "skipped"])
+def test_follow_up_requires_every_configured_export_even_without_live_tracking(tmp_path, monkeypatch, state) -> None:
+    _finished_run(tmp_path, monkeypatch, config="mlflow_tracking_required: false\n", receipt=None)
+    (tmp_path / ".gym_job_chain").write_text("100\n")
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    (exports / "atif.result.json").write_text(json.dumps({"state": "succeeded"}))
+    if state:
+        (exports / "evalrdl.result.json").write_text(json.dumps({"state": state}))
+    result = _run_prologue(tmp_path, ResumeConfig(), "TIMEOUT", exports=("atif", "evalrdl"))
+    if state in ("skipped", "succeeded"):
+        assert result.returncode == 0 and "Run complete" in result.stdout
+    else:
+        assert result.returncode == 1 and EXPORT_RECEIPT_MISSING in (tmp_path / INCOMPLETE_MARKER_NAME).read_text()
+    assert not _sbatch_calls(tmp_path)
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
@@ -2088,6 +2126,28 @@ def test_a_server_start_failure_with_saved_rollouts_keeps_the_saved_evidence_pat
     assert "restarting the run fresh" not in result.stdout
     assert not (tmp_path / f"{FRESH_RESTART_MARKER_NAME}.200").exists()
     assert result.returncode == 1 and "no eligible retries" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="the progress reporter reads /proc")
+@pytest.mark.parametrize("verdict", ["segment", "stop"])
+def test_a_slow_saved_evidence_read_logs_its_progress_and_keeps_its_decision(tmp_path, monkeypatch, verdict):
+    monkeypatch.setattr(resume_script, "ADMISSION_PROGRESS_INTERVAL_S", 1)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "rollouts_manifest.json").write_text("{}")
+    slow_reader = f"{shlex.quote(sys.executable)} -c 'import time; time.sleep(2.5)'; echo __GYM_CONTINUATION:{verdict}"
+
+    result = _run_prologue(tmp_path, ResumeConfig(max_retries=2), "FAILED", admission_command=slow_reader)
+
+    progress = re.search(r"^Still reading saved recovery evidence: (\d+)s elapsed\.$", result.stdout, re.M)
+    finished = re.search(r"^Continuation check finished in (\d+)s\.$", result.stdout, re.M)
+    assert progress and int(progress[1]) >= 1, result.stdout
+    assert finished and int(finished[1]) >= 2, result.stdout
+    if verdict == "segment":
+        assert result.returncode == 0 and "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "no eligible retries" in result.stdout and "REACHED_WORK" not in result.stdout, result.stdout
 
 
 # ---------------------------------------------------------------------------

@@ -364,6 +364,29 @@ def test_responses_to_chat_completion_instructions_fold_leading_system_and_devel
     assert [m["role"] for m in params.messages] == ["system", "user"]
 
 
+def test_responses_to_chat_completion_instructions_fold_joins_message_parts_with_a_newline(
+    converter: ChatCompletionsConverter,
+):
+    params = converter.responses_to_chat_completion_create_params(
+        NeMoGymResponseCreateParamsNonStreaming(
+            instructions="you are a coding agent",
+            input=[
+                NeMoGymEasyInputMessage(
+                    role="developer",
+                    content=[
+                        {"type": "input_text", "text": "first"},
+                        {"type": "input_text", "text": ""},
+                        {"type": "input_text", "text": "second"},
+                    ],
+                    type="message",
+                ),
+                NeMoGymEasyInputMessage(role="user", content="usr", type="message"),
+            ],
+        )
+    )
+    assert params.messages[0] == {"role": "system", "content": "you are a coding agent\n\nfirst\nsecond"}
+
+
 def test_responses_to_chat_completion_no_instructions_adds_no_message(converter: ChatCompletionsConverter):
     params = converter.responses_to_chat_completion_create_params(
         NeMoGymResponseCreateParamsNonStreaming(

@@ -12,7 +12,7 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 
-from nemo_gym.agents import SandboxPlatform
+from nemo_gym.sandbox import SandboxPlatform
 from responses_api_agents.hermes_agent.runtime import HERMES_DEFAULT_SOURCE, HERMES_SOURCE
 from responses_api_agents.hermes_agent.sandbox import _HERMES_RUNTIME, HERMES_MIN_GLIBC_MINOR
 

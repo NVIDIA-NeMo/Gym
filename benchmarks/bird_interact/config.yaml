@@ -4,12 +4,12 @@
 # BIRD-Interact Lite in c-Interact, on the bird_interact Environment Server with PostgreSQL. Each episode starts its
 # own database sandbox from the image that this folder's Dockerfile builds. See README.md.
 #
-#   gym eval prepare --benchmark bird_interact
-#   gym eval run --benchmark bird_interact --model-type vllm_model --split benchmark \
+#   gym eval prepare --benchmark bird_interact/lite/c_interact
+#   gym eval run --benchmark bird_interact/lite/c_interact --model-type vllm_model --split benchmark \
 #     --config nemo_gym/sandbox/providers/docker/configs/docker.yaml --output results/bird_interact_lite_c.jsonl
 #
-# The other releases and modes chain this file: a_interact.yaml, full.yaml and full_a_interact.yaml, each run with
-# --config benchmarks/bird_interact/<file> in place of --benchmark bird_interact.
+# The other releases and modes chain this file: a_interact.yaml, full.yaml and full_a_interact.yaml, run as
+# bird_interact/lite/a_interact, bird_interact/full/c_interact and bird_interact/full/a_interact.
 
 config_paths:
   - environment_servers/bird_interact/configs/bird_interact.yaml
@@ -26,8 +26,7 @@ prepare_script_args:
   mode: ${bird_interact_mode}
 
 environment_server_routes:
-  "bird_interact:c_interact": bird_interact_c_interact
-  "bird_interact:a_interact": bird_interact_a_interact
+  bird_interact/lite/c_interact: bird_interact_c_interact
 
 # One dataset for each release and mode, so each has its own file and metrics. Written out, not interpolated: the
 # manifest mirrors it.
@@ -38,7 +37,7 @@ bird_interact_agent:
         - name: bird_interact_lite_c_interact
           type: benchmark
           jsonl_fpath: benchmarks/bird_interact/data/lite/c_interact.jsonl
-          taskset: bird_interact:c_interact
+          taskset: bird_interact/lite/c_interact
           prepare_script: benchmarks/bird_interact/prepare.py
           num_repeats: 1
           license: CC BY-SA 4.0

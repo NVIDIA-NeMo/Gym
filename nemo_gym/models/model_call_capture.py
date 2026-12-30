@@ -49,7 +49,7 @@ from nemo_gym.core.correlation import CorrelationPathError, client_session_id, r
 from nemo_gym.core.episode_context import CALLER_SERVER_HEADER, VERIFIER_INVOCATION_HEADER, rollout_context
 from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog, StreamFailureReportReader
-from nemo_gym.core.responses_api_types import SSE_KEEPALIVE
+from nemo_gym.core.responses_api_types import SSE_KEEPALIVE, TOKEN_METADATA_FIELDS
 from nemo_gym.models._checkpoint import (
     attach_capture_context,
     ledger_removal_refusal,
@@ -1120,6 +1120,20 @@ def _reconstruct_streamed_response(raw: bytes, dialect: str) -> Optional[dict[st
     return _reconstruct_chat_sse(events)
 
 
+def _drop_resent_token_metadata(request: dict[str, Any]) -> None:
+    """Drop the token metadata that a request's message history re-sends inside ``provider_specific_fields``.
+
+    litellm-based harnesses re-send each answer's token metadata there, so each line would repeat every earlier
+    prompt's token IDs. The model server never reads these copies, and each answer's own line keeps its token metadata.
+    """
+    messages = request.get("messages")
+    for message in messages if isinstance(messages, list) else ():
+        fields = message.get("provider_specific_fields") if isinstance(message, dict) else None
+        if isinstance(fields, dict):
+            for field in TOKEN_METADATA_FIELDS:
+                fields.pop(field, None)
+
+
 def _record(
     store: CaptureStore,
     dialect: str,
@@ -1157,6 +1171,7 @@ def _record(
         try:
             parsed_request = json.loads(request_bytes)
             if isinstance(parsed_request, dict):
+                _drop_resent_token_metadata(parsed_request)
                 request_body = parsed_request
             else:
                 request_raw = request_bytes.decode("utf-8", errors="replace")

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 name: swe_together
-version: 0.1.0
+version: 0.2.0
 experimental: true
 kind: benchmark
 integration_profile: external-agent-loop

@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # 01 - Validate a manifest and materialize it into Gym's materialized-inputs file.
 #
 # Run once per (manifest, checkpoint). Every later rollout job resumes from the result and skips

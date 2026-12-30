@@ -116,7 +116,7 @@ class FakeBox:
     async def evaluate(self, trajectory: dict[str, Any], **_: Any) -> dict[str, Any]:
         self.world.trajectories.append(trajectory)
         self._step("evaluate")
-        return self.world.evaluation
+        return self.world.evaluation_queue.pop(0) if self.world.evaluation_queue else self.world.evaluation
 
     async def log_tail(self, path: str, **_: Any) -> str:
         return self.world.logs.get(path, "")
@@ -135,6 +135,8 @@ class World:
         self.logs: dict[str, str] = {}
         self.served_tools: list[str] = list(TOOLS)
         self.evaluation: dict[str, Any] = {"pass": True, "details": "All evaluation checks passed"}
+        # Results of the next evaluations, before `evaluation` applies.
+        self.evaluation_queue: list[dict[str, Any]] = []
         self.stop_error: Exception | None = None
         self.failing_starts = 0
         self.failed_starts_leave_a_container = False
@@ -164,6 +166,7 @@ def world(tmp_path, monkeypatch) -> World:
         max_active_sandboxes=2,
         sandbox_start_retry_delay_s=0,
         account_lock_dir=str(tmp_path / "locks"),
+        evaluation_rate_limit_backoff_s=[],
     )
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = {}

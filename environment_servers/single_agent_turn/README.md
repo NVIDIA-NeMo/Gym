@@ -57,7 +57,7 @@ environment_servers:
         name: tavily
 ```
 
-When the tools served to an episode come from several MCP endpoints, each endpoint lists itself under its server's `mcp_server_name`, or else its server's name, and the harness names the endpoint's tools after that name in its own way: Pi and mini-SWE as `mcp__<name>__<tool>`, OpenCode as `<name>_<tool>` (each agent's README says how). The Environment Server does not start when two granted endpoints list themselves under one name, since their tools would collide in every harness. Distinct names can still collide in a harness's own naming, which that harness's agent refuses: the OpenCode agent refuses `company` beside `company_files`, whose tools `files_list` and `list` would both be `company_files_list`.
+When the tools served to an episode come from several MCP endpoints, each endpoint lists itself under its server's `mcp_server_name`, or else its server's name, and the harness names the endpoint's tools after that name in its own way: Pi and OpenCode show the model `<name>_<tool>` (Gym records Pi's calls as `mcp__<name>__<tool>`), mini-SWE `mcp__<name>__<tool>` (each agent's README says how). The Environment Server does not start when two granted endpoints list themselves under one name, since their tools would collide in every harness. Distinct names can still collide in a harness's own naming: the OpenCode and Pi agents refuse `company` beside `company_files`, whose tools `files_list` and `list` would both be `company_files_list`, but not every agent checks this yet.
 
 ### Driving the agent one step at a time
 
@@ -132,7 +132,7 @@ A network rule allows each named server's whole host, so `model_only` also reach
 
 At startup the server builds the provider and refuses one that cannot apply the rule, such as Docker for `model_only`, or that no other process can connect to, such as the `local` provider, which runs commands on this host. Invalid sandbox settings and missing provider dependencies fail the attempt permanently. If the provider cannot start the sandbox, its working directory cannot be created, or a verifier that requires a sandbox cannot borrow its group, the attempt fails as a retryable infrastructure failure and records no reward. The agent harness determines which operations it runs through the borrowed handle. Simple Agent runs its whole loop in the lent sandbox and requires sandbox-reachable addresses for the model and any granted direct HTTP tools. A subclass using Simple Agent's seed must explicitly opt in to the standard loop.
 
-A shared verifier uses the agent group's original network rule, and processes the agent left running stay alive until that group stops. A separate verifier gets a fresh group with `no_network`.
+A shared verifier uses the agent group's original network rule, and processes the agent left running stay alive until that group stops. A separate verifier gets its own group with `no_network`, fresh unless its group allows reuse (see below).
 
 ### A sandbox only for grading
 
@@ -172,10 +172,22 @@ keeps its own image, working directory and inputs. Without a `verifier_group`, t
 initial files, environment and provider options. Declare a `verifier_group` when the agent configuration includes
 agent-only credentials or mounts.
 
-The Environment Server checks the pairing before the agent activates. After the agent closes, it starts one fresh
-group with `no_network`, lends it only to the verifier and releases it after grading. If provisioning or lending
-fails, the attempt records an infrastructure failure and receives no reward. Keep the agent-group configuration for
-tasks that need tools or a working environment during the turn.
+The Environment Server checks the pairing before the agent activates. After the agent closes, it lends a group
+with `no_network` only to the verifier and releases it after grading. The group is fresh
+unless the verifier group's `max_verifier_uses` is above 1. Then an idle group left by earlier grades of the same
+verifier serves up to that many requests, one at a time, and is stopped after a masked or interrupted grade, after
+its last use, or at shutdown. A verifier group's `max_concurrent_verifiers` caps how many of its groups are live at
+once in one Environment Server process; further grades wait for one to be returned or stopped. `math_with_judge`
+reuses each group for up to 16 requests (`verifier_sandbox_max_uses`) and caps them at
+`library_verifier_max_concurrency` (16) with its LLM judge off, or at that plus `judge_endpoint_max_concurrency` with it
+on (16 + 64 = 80 by default). If provisioning
+or lending fails, the attempt records an infrastructure failure and receives no reward. Keep the agent-group
+configuration for tasks that need tools or a working environment during the turn.
+
+To grade saved responses, `gym eval reverify` sends each row of a pairing whose sandboxes this server manages to
+its `/reverify`. It seeds the Resources Server session, lends the verifier its group as in an episode, posts the saved response to
+`/verify`, then closes the session and releases the group. No agent runs. A verifier that needs the original task
+workspace (`shared`, or a seed that lends its own sandbox) is refused with HTTP 422.
 
 ### What the Resources Server declares
 

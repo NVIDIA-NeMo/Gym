@@ -1,6 +1,6 @@
 ---
 title: "Run NOOA SWE-bench Pro with restricted networking"
-description: "Prepare NOOA offline and restrict only the SWE-bench Pro task sandbox on OpenSandbox."
+description: "Restrict only the SWE-bench Pro task sandbox on OpenSandbox when running NOOA."
 position: 5
 ---
 
@@ -42,58 +42,43 @@ creation errors fail explicitly; they never trigger an unrestricted retry.
 Choose the provider explicitly with a provider config overlay. The NOOA recipe does not load
 OpenSandbox credentials when another provider is selected. Existing unrestricted local/Docker configurations
 remain available only when the user explicitly sets `task_network_policy: null`; restricted configurations
-never disable their policy automatically. An intentionally online runtime also needs
-`runtime_wheelhouse_required: false` and `runtime_wheelhouse: null`. These choices permit internet access
-and are unsuitable for a restricted evaluation.
+never disable their policy automatically. That choice permits internet access and is unsuitable for a
+restricted evaluation.
 
 Configure the OpenSandbox deployment outside the task: no task environment variable
 can turn a DNS-only deployment into `dns+nft` enforcement.
 
 ## Prepare and run
 
-Use a controller with Python 3.13.14 or newer, package/GitHub access, and Docker
-capable of running a Linux amd64 build container. Install Gym and the NOOA agent
-requirements in your controller environment. Docker builds the runtime; the
-benchmark task and grading sandboxes run on OpenSandbox.
+Use a controller with Python 3.13.14 or newer and `uv`. Install Gym and the NOOA agent
+requirements in your controller environment. The benchmark task and grading sandboxes run on
+OpenSandbox.
 
-Prebuilding is intentional: Docker, package indexes, and GitHub are available on the build controller,
-not necessarily on the agent host or inside restricted task sandboxes. Startup reports a setup error
-when the required bundle path is unset; it does not attempt an online task installation.
+The task sandbox needs no package index, no GitHub access and no Python of its own. The Agent Server
+builds NOOA's runtime on its own host for the sandbox's architecture and C library, and copies it into
+the task sandbox when the agent session is seeded. The build downloads a pinned CPython and the NOOA
+packages, so the Agent Server host needs package index and GitHub access the first time it builds for a
+platform; the result is cached on that host. There is no bundle to prepare beforehand. The sandbox needs
+`bash`, `tar` and `gzip`. The runtime is installed in a directory of its own under `/tmp` and leaves the
+task image's Python as it is. A build or install that fails fails the seed; nothing is downloaded inside
+the sandbox.
 
-From the repository root, prepare a fresh bundle and the shared SWE dataset:
+From the repository root, prepare the shared SWE dataset:
 
 ```bash
-export NOOA_SWE_RUNTIME_WHEELHOUSE=/absolute/path/to/new-owned-runtime-bundle
-python -m responses_api_agents.nooa_agent.offline_runtime \
-  --output "$NOOA_SWE_RUNTIME_WHEELHOUSE" --target x86_64/gnu
 python benchmarks/swebench/pro/prepare.py
 ```
 
-The bundle contains portable Python, the pinned NOOA packages, the Gym runtime,
-and all dependency wheels. Its manifest binds the source, Python and wheel checksums,
-architecture, and builder glibc version. Task setup uses local wheels with
-`--no-index --no-deps` in a private prefix. It preserves the task image and its Python.
-Missing, incompatible, or corrupted bundles fail setup without an online fallback.
-Source or dependency changes require a fresh bundle directory. An existing empty output directory is
-accepted; a nonempty incompatible directory is preserved and rejected. Use an absolute bundle path or
-`~/...` (expanded by both preparation and agent configuration). Relative agent paths are rejected because
-the server working directory differs from the preparation shell. An existing bundle
-can be checked with the same command plus `--validate-only`.
-
-The recipe selects Linux amd64. An arm64 platform overlay requires a matching
-`aarch64/gnu` bundle and compatible task images. Task glibc must be at least the
-builder version; the default `manylinux2014` builder uses glibc 2.17, permitting older glibc task images
-such as Ubuntu 18.04. A custom newer builder still requires its newer glibc; musl targets are unsupported. Prepared bundles can be transferred
-between controllers with matching source and target.
+The recipe selects Linux amd64.
 
 Supply `OPENSANDBOX_DOMAIN` and `OPENSANDBOX_API_KEY` privately, and configure
 `policy_base_url`, `policy_api_key`, and `policy_model_name` through Gym's normal
 `env.yaml` or CLI overrides. The Gym model-server host must be reachable from the
-sandbox. Set the NOOA agent's optional `context_window` to the model's known context
-size when needed. The planner and outgoing request use the same output cap: explicit Gym
-`max_output_tokens` wins; otherwise NOOA's `max_tokens`, `max_completion_tokens`, or `max_output_tokens`,
-including an `extra_body` cap, is sent as `max_output_tokens`. Conflicting NOOA caps are rejected.
-When no cap is supplied, no request cap is invented; a planning fallback remains planning-only.
+sandbox. Set the NOOA agent's required `context_window`, `max_output_tokens`, `temperature`, `top_p`,
+`reasoning_effort` and `media_inputs` for the served model; see the
+[NOOA policy model settings](https://github.com/NVIDIA-NeMo/Gym/blob/main/responses_api_agents/nooa_agent/README.md#policy-model-settings).
+`context_window` is the budget of NOOA's context planner. `max_output_tokens` is sent on every model
+call unless the benchmark request sets its own.
 
 ```bash
 gym env start --config benchmarks/swebench/pro/nooa.yaml \
@@ -107,7 +92,7 @@ gym eval run --no-serve --agent swebench_pro_nooa_agent \
 
 ## Validate the deployment
 
-Before increasing concurrency, check a fresh task sandbox installs the offline
+Before increasing concurrency, check a fresh task sandbox installs the
 runtime and reaches the model server. Confirm external hostname and literal-IP
 requests are denied, grading completes in a separate sandbox with its original
 network settings, and both sandboxes are cleaned up. Unit tests and successful

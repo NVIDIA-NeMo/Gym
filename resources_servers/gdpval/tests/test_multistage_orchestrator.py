@@ -1,16 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Unit tests for the standard-flow multi-stage ELO orchestrator (no servers)."""
 
 from __future__ import annotations
@@ -473,6 +462,20 @@ class TestFinalStageIsTerminal:
 
 
 class TestRunStages:
+    async def test_sample_only_materialized_tasks_and_cap_first_stage(self) -> None:
+        selected = ["t2", "t4", "t8"]
+        config = parse_multistage_config({"enabled": True, "stages": [{"num_tasks": 3, "num_models": 1, "seed": 3}]})
+        results, summaries = await run_multistage_stages(
+            config,
+            REF_ELOS,
+            _distribution([f"t{i}" for i in range(10)]),
+            _materialized_rows(selected),
+            _fake_run_rollouts_factory(),
+        )
+        assert sorted(row["task_id"] for row in results) == selected
+        assert summaries[0]["reference_ids"] == ["b"]
+        assert all(set(row["per_reference"]) == {"b"} for row in results)
+
     async def test_threads_elo_and_shrinks_references(self) -> None:
         task_ids = [f"t{i}" for i in range(20)]
         rows = _materialized_rows(task_ids)

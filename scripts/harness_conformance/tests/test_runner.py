@@ -78,6 +78,9 @@ def test_launch_uses_local_endpoints_and_isolated_workspaces(harness, use_agent_
     agent = config["probe_agent"]["responses_api_agents"][f"{harness}_agent"]
     assert agent["model_server"] == {"type": "responses_api_models", "name": "policy_model"}
     assert config["model_call_capture_dir"] == str(tmp_path / "capture")
+    if harness == "openclaw":
+        assert agent["openclaw_version"] == "2026.11.5"
+        assert agent["timeout"] == 12
     environment_type = "single_agent_turn_legacy" if use_agent_sessions else "legacy_agent"
     assert set(config["probe_environment"]["environment_servers"]) == {environment_type}
     if use_agent_sessions:
@@ -93,10 +96,6 @@ def test_launch_uses_local_endpoints_and_isolated_workspaces(harness, use_agent_
             assert config["probe_environment"]["environment_servers"][environment_type][
                 "resources_tool_transports"
             ] == ["direct_http"]
-        elif harness == "nooa":
-            assert agent["nooa"]["execution_mode"] == "sandboxed"
-            assert "sandbox_config" not in agent and "sandbox_provider" not in agent
-            assert config["probe_sandbox"] == {"conformance_local": {"concurrency": 1}}
         else:
             assert agent["sandbox_config"]["workdir"] == str(tmp_path / "workspace")
             assert config[agent["sandbox_provider"]] == {"local": {"concurrency": 1}}
@@ -112,6 +111,41 @@ def test_launch_uses_local_endpoints_and_isolated_workspaces(harness, use_agent_
 
         module = importlib.import_module(f"responses_api_agents.{harness}_agent.app")
         getattr(module, HARNESSES[harness].agent).model_fields["config"].annotation.model_validate(agent)
+
+
+def test_nooa_settings_run_the_worker_in_the_sandbox_and_refuse_the_removed_mode(monkeypatch, tmp_path):
+    monkeypatch.delenv("NOOA_CONFORMANCE_AGENT", raising=False)
+    monkeypatch.delenv("NOOA_CONFORMANCE_RUNTIME", raising=False)
+    for mode in (None, "sandboxed"):
+        monkeypatch.delenv("NOOA_CONFORMANCE_MODE", raising=False)
+        if mode:
+            monkeypatch.setenv("NOOA_CONFORMANCE_MODE", mode)
+        overrides = _settings("nooa", tmp_path, 30.0)["harness_overrides"]
+        # The worker runs in the suite's local sandbox on this interpreter; no setting names another mode.
+        assert overrides["agent"] == "nooa_bench.gym:ShellAgent" and overrides["runtime_python"] == sys.executable
+        assert "execution_mode" not in overrides and "embedded_local_shell" not in overrides
+    monkeypatch.setenv("NOOA_CONFORMANCE_MODE", "embedded")
+    with pytest.raises(RuntimeError, match="NOOA_CONFORMANCE_MODE=embedded is not supported.*was removed"):
+        _settings("nooa", tmp_path, 30.0)
+
+
+def test_nooa_settings_keep_no_artifacts_unless_a_folder_is_named(monkeypatch, tmp_path):
+    """The agent's own default is `nooa-artifacts` under the working directory, which a run from a checkout
+    would leave behind as an untracked folder."""
+    for name in ("NOOA_CONFORMANCE_AGENT", "NOOA_CONFORMANCE_RUNTIME", "NOOA_CONFORMANCE_MODE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("NOOA_CONFORMANCE_ARTIFACTS", raising=False)
+    overrides = _settings("nooa", tmp_path, 30.0)["harness_overrides"]
+    # Both are stated: the agent refuses session records that have no artifacts folder to go to.
+    assert overrides["artifacts_dir"] is None and overrides["artifact_sessions"] is False
+    # The settings reach the agent's config as they are: a null is not dropped on the way.
+    ports = {"policy_model": 10001, "probe_resources": 10002, "probe_agent": 10003, "probe_environment": 10004}
+    config = _config("nooa", tmp_path / "launch", ports, 12, use_agent_sessions=True)
+    agent = config["probe_agent"]["responses_api_agents"]["nooa_agent"]
+    assert agent["artifacts_dir"] is None and agent["artifact_sessions"] is False
+    monkeypatch.setenv("NOOA_CONFORMANCE_ARTIFACTS", str(tmp_path / "kept"))
+    overrides = _settings("nooa", tmp_path, 30.0)["harness_overrides"]
+    assert overrides["artifacts_dir"] == str(tmp_path / "kept") and "artifact_sessions" not in overrides
 
 
 def test_session_runtime_does_not_require_host_cli(monkeypatch):
@@ -222,9 +256,9 @@ async def test_episode_selects_interface_and_collects_through_environment(tmp_pa
         episode,
         "importlib",
         SimpleNamespace(
-            import_module=lambda name, **kwargs: module
-            if name == "responses_api_agents.codex_agent.app"
-            else import_module(name, **kwargs)
+            import_module=lambda name, **kwargs: (
+                module if name == "responses_api_agents.codex_agent.app" else import_module(name, **kwargs)
+            )
         ),
     )
     monkeypatch.setattr(episode, "sys", SimpleNamespace(platform="linux"))
@@ -961,7 +995,7 @@ def test_compaction_runs_or_declares_failure_at_its_own_priority(retained_episod
     launched = []
 
     def run(command, *, directory, timeout):
-        launched.append((directory.parent.name, directory.name))
+        launched.append((command[command.index("--harness") + 1], command[command.index("--scenario") + 1]))
         for name, content in files.items():
             destination = directory / name
             destination.parent.mkdir(exist_ok=True)
@@ -1171,3 +1205,56 @@ def test_missing_judge_reference_fails_p1_without_blocking_p0(retained_episode):
     assert result["behavioral_status"] == "fail"
     assert result["verdict"] == "fulfilled"
     assert all(c["status"] in {"pass", "not_applicable"} for c in result["checks"] if c["tier"] == "P0")
+
+
+@pytest.mark.parametrize("failure", [None, "default", "safeguard", "inspection"])
+def test_named_runs_are_isolated_and_all_required(tmp_path, monkeypatch, failure):
+    from scripts.harness_conformance import runner
+    from scripts.harness_conformance.rendering import scenario_counts, scenario_details
+
+    scenario = SCENARIO["context_compaction"]
+    launched = []
+
+    def launch(command, *, directory, timeout):
+        name = command[command.index("--run") + 1]
+        launched.append(name)
+        assert directory.name == name and directory.parent.name == scenario.name
+        settings = _settings("openclaw", directory, timeout, scenario, run=name)
+        assert settings.harness_overrides.compaction_mode == name
+        return {"returncode": 0, "timed_out": False}
+
+    def inspect(scenario, directory, execution):
+        if failure == "inspection" and directory.name == "safeguard":
+            raise ValueError("missing evidence")
+        passed = directory.name != failure
+        return {
+            "scenario": scenario.name,
+            "tier": "P1",
+            "exercised": True,
+            "verdict": "fulfilled" if passed else "not_fulfilled",
+            "evidence": {},
+            "checks": [
+                {
+                    "id": "compaction.event",
+                    "kind": "behavioral",
+                    "tier": "P1",
+                    "status": "pass" if passed else "fail",
+                    "reasons": [] if passed else ["missing event"],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(runner, "run_process", launch)
+    monkeypatch.setattr(runner, "inspect_episode", inspect)
+    summary, code = run_suite(
+        harnesses=["openclaw"], scenarios=(scenario,), output=tmp_path / "run", timeout=1, gate_tier="P1"
+    )
+    assert launched == ["default", "safeguard"]
+    assert code == (0 if failure is None else 2 if failure == "inspection" else 1)
+    results = summary["harnesses"]["openclaw"]["scenarios"]
+    assert len(results) == 1 and len(results[0]["runs"]) == 2
+    assert ("1/1" if failure is None else "0/1") in scenario_counts(results)[0]
+    assert "default:" in scenario_details(results) and "safeguard:" in scenario_details(results)
+    assert all(
+        (tmp_path / "run" / "openclaw" / scenario.name / name / "scenario_result.json").is_file() for name in launched
+    )

@@ -28,12 +28,15 @@ driver step, cancels both when the job finished the run.
 """
 
 import logging
+import shlex
 
+from nemo_gym.artifacts.run_files import JOB_ALLOCATIONS_NAME, JOB_CHAIN_NAME
 from nemo_gym.core.failure_kinds import (
     COLLECTION_RESUME_REFUSED,
     DRIVER_INSTALL_FAILED,
     ENVIRONMENT_PREPARE_FAILED,
     ENVIRONMENT_PROTOCOL_VIOLATION,
+    PROVIDER_CREATE_UNRECORDED,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
     SERVER_SPINUP_TIMEOUT,
@@ -67,7 +70,6 @@ logger = logging.getLogger(__name__)
 _JOB_SCRIPT_NAME = "job.sh"
 # The first line of the prologue, so a resubmit can tell a resumable job.sh from one without the chain.
 PROLOGUE_MARKER = "# --- Auto-resume chain ---"
-JOB_CHAIN_NAME = ".gym_job_chain"
 # Written by a segment that restarted the run fresh after a server failed to start before any rollout was saved,
 # named by that segment's job id: the next segment restarts it no more, so one such restart is the bound.
 FRESH_RESTART_MARKER_NAME = ".gym_fresh_restart"
@@ -95,13 +97,15 @@ REQUEUE_RECONCILED_NOTE = (
 # sentinel is the job script, so it holds the run's allocation while it waits; the bound keeps that short.
 REQUEUE_SETTLE_POLL_S = 30
 REQUEUE_SETTLE_BOUND_S = 300
+# Reading a large run's saved recovery evidence can take hours with no other output; while it runs, the guard logs the
+# elapsed time this often, so a working job is not mistaken for a hung one.
+ADMISSION_PROGRESS_INTERVAL_S = 300
 # The sacct fields of every incarnation of every allocation of a chain (see recovery.chain_accounting).
 CHAIN_ACCOUNTING_FORMAT = "JobIDRaw,State,ElapsedRaw,Restarts"
-# Appended in the job dir: one JSON row per allocation incarnation of the run's jobs (chain segments, follow-ups and
+# Appended to JOB_ALLOCATIONS_NAME: one JSON row per allocation incarnation of the run's jobs (segments, follow-ups and
 # sentinels), from sacct, for GPU-hour accounting. Each job records every incarnation that has ended, and a job that
 # ends without a successor to record it (a stop, a complete run, an idle sentinel) also records its own as of its exit
 # (``"ended": false``).
-JOB_ALLOCATIONS_NAME = "job-allocations.jsonl"
 # Read with SLURM_TIME_FORMAT=%s, so Start and End are Unix seconds.
 JOB_ALLOCATIONS_FORMAT = "JobIDRaw,State,Start,End,ElapsedRaw,NNodes,NodeList,AllocTRES,Restarts"
 # Recording is best-effort: its sacct queries and the waits between them end within this many seconds.
@@ -140,6 +144,10 @@ PROTOCOL_VIOLATION_REASON = (
     f"{ENVIRONMENT_PROTOCOL_VIOLATION}: an environment server answered with a reply the collector cannot use; "
     "the chain does not retry it; fix the server or the benchmark pairing, then gym eval submit again"
 )
+CREATE_UNRECORDED_REASON = (
+    f"{PROVIDER_CREATE_UNRECORDED}: the sandbox deployment recorded no sandbox for its recent create requests; "
+    "the chain does not retry it; fix the deployment, then continue with gym eval resubmit --recover"
+)
 RESUME_REFUSED_REASON = (
     f"{COLLECTION_RESUME_REFUSED}: the saved rollouts do not verify against this run's inputs and configuration; "
     "the chain does not retry it; start a fresh run or set allow_unsafe_resume=true"
@@ -149,8 +157,8 @@ INSTALL_ERROR_MAX_CHARS = 200
 # The typed line that ends the chain of a complete run whose required MLflow export has no current receipt.
 EXPORT_RECEIPT_MISSING = "run_complete_export_receipt_missing"
 EXPORT_RECEIPT_MISSING_REASON = (
-    f"{EXPORT_RECEIPT_MISSING}: the run is complete, but its MLflow export receipt "
-    "(artifacts/rollouts_mlflow_export_done) for the saved artifacts is missing; the chain does not export the run; "
+    f"{EXPORT_RECEIPT_MISSING}: the run is complete, but a required export receipt is missing or invalid; "
+    "the chain does not export the run; "
     "continue with gym eval resubmit --recover"
 )
 # Appended in the job dir by a job whose driver step finished the run: how the chain ended there and the sentinel and
@@ -228,7 +236,7 @@ _gym_run_complete() {{
 }}
 # The saved config asks for an MLflow export unless it sets mlflow_tracking_required to false or leaves one of the three
 # MLflow names an exporter needs unset. An unreadable config, or an interpolated value, still asks for one.
-_gym_export_required() {{
+_gym_live_export_required() {{
     local _config="$_gym_artifacts/rollouts_resolved_config.yaml" _key _value
     [[ -r "$_config" ]] || return 0
     if grep -qxE 'mlflow_tracking_required:[[:space:]]*false' "$_config" 2>/dev/null; then
@@ -248,8 +256,22 @@ _gym_export_required() {{
     return 0
 }}
 # The export receipt is current only when every file it binds still has the digest it records.
+_gym_export_required() {{
+    [[ -n {exports} ]] || _gym_live_export_required
+}}
 _gym_receipt_current() {{
-    local _receipt _pair _re _have
+    local _receipt _pair _re _have _name
+    for _name in {export_words}; do
+        python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["state"] not in ("succeeded","skipped"))' \
+            "$OUTPUT_DIR/exports/$_name.result.json" 2>/dev/null || {{
+            echo "Missing or unfinished export: $_name"
+            return 1
+        }}
+    done
+    if ! _gym_live_export_required; then
+        _gym_export_note="all configured exports finished"
+        return 0
+    fi
     _receipt=$(cat "$_gym_artifacts/rollouts_mlflow_export_done" 2>/dev/null) || return 1
     for _pair in {receipt_artifacts}; do
         _re='"'"${{_pair%%:*}}"'":"([0-9a-f]{{64}})"'
@@ -721,6 +743,8 @@ if [[ "$_prev_slurm_job_id" != "" ]]; then
             _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {quota_exhausted_reason}" ;;
         {environment_protocol_violation})
             _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {protocol_violation_reason}" ;;
+        {provider_create_unrecorded})
+            _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {create_unrecorded_reason}" ;;
         {server_start_failed})
             # A server that did not start (its port taken, for instance) before the run saved anything: there is
             # nothing to resume, and the failure is the infrastructure's, so the segment starts the run again fresh,
@@ -761,6 +785,7 @@ if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/ar
         # the stop text. Either way the whole stderr is copied to the job log through the saved descriptor.
         _gym_admission_err=$(mktemp 2>/dev/null) || _gym_admission_err=/dev/null
         _gym_admission_error() {{
+            kill "$_gym_admission_progress" 2>/dev/null
             cat "$_gym_admission_err" >&9 2>/dev/null
             local _gym_error
             _gym_error=$(grep -m 1 -iE 'error|fatal' "$_gym_admission_err" 2>/dev/null || tail -n 1 "$_gym_admission_err" 2>/dev/null)
@@ -769,7 +794,27 @@ if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/ar
             printf '; the chain does not retry it'
         }}
         exec 9>&2 2>"$_gym_admission_err"
+        # Progress lines while the reader runs, with Bash builtins only. The waits use read's timeout, not sleep;
+        # _gym_admission_error or the line after the read ends the loop, and it never changes the reader's decision.
+        _gym_admission_start=$SECONDS
+        (
+            _gym_next={admission_progress_interval_s}
+            while :; do
+                read -rt 1 || true
+                # The script has ended when its process is gone or is a zombie not yet reaped (kill -0 still succeeds).
+                read -r _gym_state < "/proc/$$/stat" || break
+                [[ "${{_gym_state##*) }}" != 'Z '* ]] || break
+                if (( SECONDS - _gym_admission_start >= _gym_next )); then
+                    echo "Still reading saved recovery evidence: $((SECONDS - _gym_admission_start))s elapsed."
+                    _gym_next=$((_gym_next + {admission_progress_interval_s}))
+                fi
+            done <> <(:)
+        ) 2>/dev/null &
+        _gym_admission_progress=$!
         _gym_admission_output=$({admission_command}) || _gym_stop_incomplete "Installed recovery runtime failed$(_gym_admission_error)"
+        kill "$_gym_admission_progress" 2>/dev/null
+        wait "$_gym_admission_progress" 2>/dev/null || true
+        echo "Continuation check finished in $((SECONDS - _gym_admission_start))s."
         exec 2>&9 9>&-
         cat "$_gym_admission_err" >&2 2>/dev/null
         [[ "$_gym_admission_err" == /dev/null ]] || rm -f -- "$_gym_admission_err"
@@ -1089,7 +1134,9 @@ def fresh_restart_command(gym_job_id: str, benchmark: str) -> str:
     return f"gym eval resubmit {gym_job_id} {benchmark} --recover --max-walltime HH:MM:SS --walltime-reason TEXT"
 
 
-def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "false") -> str:
+def render_resume_prologue(
+    resume: ResumeConfig, *, admission_command: str = "false", exports: tuple[str, ...] = ()
+) -> str:
     """Render the auto-resume prologue for one benchmark's sbatch script."""
     max_walltime_check = ""
     if resume.max_walltime is not None:
@@ -1118,6 +1165,7 @@ def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "fa
             RUNTIME_ADMISSION_MARKER if admission_command != "false" else "# No installed-runtime continuation reader"
         ),
         admission_command=admission_command,
+        admission_progress_interval_s=ADMISSION_PROGRESS_INTERVAL_S,
         continuation_reason_prefix=CONTINUATION_REASON_PREFIX,
         retry_extension_marker=RETRY_EXTENSION_MARKER,
         retry_extension_name=RETRY_EXTENSION_NAME,
@@ -1157,7 +1205,11 @@ def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "fa
         environment_protocol_violation=ENVIRONMENT_PROTOCOL_VIOLATION,
         protocol_violation_reason=PROTOCOL_VIOLATION_REASON,
         quota_exhausted_reason=QUOTA_EXHAUSTED_REASON,
+        provider_create_unrecorded=PROVIDER_CREATE_UNRECORDED,
+        create_unrecorded_reason=CREATE_UNRECORDED_REASON,
         export_receipt_missing_reason=EXPORT_RECEIPT_MISSING_REASON,
+        exports=shlex.quote(" ".join(exports)),
+        export_words=shlex.join(exports),
         receipt_artifacts=" ".join(f"{key}:{name}" for key, name in _RECEIPT_ARTIFACTS),
     )
 

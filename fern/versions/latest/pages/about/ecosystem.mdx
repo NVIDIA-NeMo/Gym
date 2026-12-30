@@ -7,16 +7,6 @@ NeMo Gym is a standalone library and one of several specialized libraries in the
 
 NeMo Gym is also integrated with the broader agentic ecosystem. We would love your contribution! Open a PR to add an integration, or [file an issue](https://github.com/NVIDIA-NeMo/Gym/issues/new/choose) to share what would be valuable for you.
 
-## NeMo Gym Within NVIDIA NeMo
-
-NVIDIA NeMo is a GPU-accelerated platform for training generative AI models and optimizing AI agents. It includes specialized libraries that span the model lifecycle end to end:
-
-- **NeMo Curator**: Prepares, filters, and deduplicates training data at scale.
-- **NeMo Gym**: Runs agents on tasks and scores every attempt, producing the evaluation results and rollouts that agent optimization and training build on. This is the library these docs cover.
-- **NeMo RL**: Runs scalable post-training (GRPO, DPO, and SFT) against NeMo Gym environments.
-
-**NeMo Gym's role**: NeMo Gym is where agents are run on tasks and every attempt is scored. It standardizes how an agent interacts with the world (the agent harness), how task completion is scored (the verifier), and how per-task state is isolated. The result is the consistent scoring that evaluation and agent optimization depend on, and the rollouts and reward signals that training frameworks consume.
-
 ## Environment Libraries
 
 Seamlessly combine environments and benchmarks from other libraries alongside NeMo Gym environments, with access to over 1,000 community-contributed environments across integrated libraries.
@@ -71,6 +61,7 @@ Depending on your workflow, you may also find these NeMo libraries useful across
 
 | Library | Purpose |
 |---------|---------|
-| [NeMo Agent Toolkit](https://github.com/NVIDIA/NeMo-Agent-Toolkit) | Connect and optimize teams of AI agents |
+| [NeMo Switchyard](https://github.com/NVIDIA-NeMo/Switchyard) | Model routing algorithms for AI agents |
+| [NeMo Relay](https://github.com/NVIDIA/NeMo-Relay) | Agent observability and telemetry |
 | [NeMo Guardrails](https://github.com/NVIDIA-NeMo/Guardrails) | Enforce safety and policy rules |
 | [NeMo Retriever](https://github.com/NVIDIA/NeMo-Retriever) | Document extraction and retrieval for RAG pipelines |

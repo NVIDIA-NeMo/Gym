@@ -17,7 +17,7 @@ import re
 import sys
 import textwrap
 import threading
-from argparse import ArgumentParser
+from argparse import ArgumentParser, Namespace
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -71,6 +71,7 @@ from nemo_gym.config.config_types import (
     is_server_ref,
     maybe_get_server_instance_config,
 )
+from nemo_gym.config.harness_version import harness_commit_source, harness_version_target
 from nemo_gym.config.secret_utils import recursively_hide_secrets
 from nemo_gym.sandbox.providers.registry import plugin_distributions
 from nemo_gym.server_runtime._checkpoint.settings import CHECKPOINT_BLOCK
@@ -296,6 +297,7 @@ AGENT_SESSION_AGENT_TYPES = frozenset(
         "prefix_pass_k_agent",
         "prime_agent",
         "qwen_code_agent",
+        "react_toolbelt_agent",
         "simple_agent",
         "simple_strands_agent",
         "stirrup_agent",
@@ -325,10 +327,12 @@ ROLLOUT_STOP_AGENT_TYPES = frozenset(
         "kimi_code_agent",
         "langchain_deepagents_agent",
         "mini_swe_agent",
+        "opencode_agent",
         "openhands_agent",
         "pi_agent",
         "prime_agent",
         "qwen_code_agent",
+        "react_toolbelt_agent",
         "stirrup_agent",
         "terminus_2_agent",
     }
@@ -736,7 +740,22 @@ def _default_route_address() -> Optional[str]:
     return address if _advertisable(address) else None
 
 
+# Applied after the command-line overrides so Hydra writes no copy of the config or the overrides: no
+# outputs/<date>/<time>/.hydra/ folder, and no multirun/<date>/<time>/multirun.yaml.
+_HYDRA_NO_SAVED_CONFIG_OVERRIDES = ("hydra.output_subdir=null", "hydra.mode=RUN")
+
+
 class GlobalConfigDictParser(BaseModel):
+    @staticmethod
+    def server_config_yaml(config: DictConfig) -> str:
+        """Serialize the config for servers that start in a different working directory from the collector."""
+        output = config.get("output_jsonl_fpath")
+        if isinstance(output, str) and output and not Path(output).is_absolute():
+            # Keep the caller's path in CLI diagnostics and preserve symlinks for the collector's companion checks.
+            config = deepcopy(config)
+            config["output_jsonl_fpath"] = str(Path(output).absolute())
+        return OmegaConf.to_yaml(config)
+
     def parse_global_config_dict_from_cli(self) -> DictConfig:
         # We need to monkeypatch hydra here so that it doesn't use Hydra help so that we can use our own help down the line
         hydra_main_module = import_module("hydra.main")
@@ -766,6 +785,21 @@ class GlobalConfigDictParser(BaseModel):
             parser.conflict_handler = "error"
             for action_group in parser._action_groups:
                 action_group.conflict_handler = "error"
+
+            # Hydra would save copies of the composed config and the command-line overrides. Gym never reads them
+            # (`gym eval run` saves its own resolved config beside its rollouts), so they are not written. The
+            # overrides go last because Hydra applies the last value of a repeated override. Gym parses one config,
+            # so a multirun has no use here, and the --multirun flag, which Hydra applies after every override, is
+            # cleared too.
+            original_parse = parser.parse_intermixed_args
+
+            def parse_without_saved_hydra_config(*args: Any, **kwargs: Any) -> Namespace:
+                namespace = original_parse(*args, **kwargs)
+                namespace.overrides = [*namespace.overrides, *_HYDRA_NO_SAVED_CONFIG_OVERRIDES]
+                namespace.multirun = False
+                return namespace
+
+            parser.parse_intermixed_args = parse_without_saved_hydra_config
 
             return parser
 
@@ -1044,6 +1078,19 @@ Duplicate config paths:
             instances.append(_AgentInstance(name=str(name), agent_type=agent_type, server_config=server_config))
         return instances
 
+    def requested_harness_commits(self, config: DictConfig) -> dict[tuple[str, str], tuple[str, str]]:
+        """Validate source selectors before saving the config or using an existing deployment."""
+        commits = {}
+        for local in self._agent_instances(config):
+            agent, settings = harness_version_target(local.agent_type, local.server_config)
+            if source := harness_commit_source(agent.removesuffix("_agent"), settings):
+                if agent != local.agent_type:
+                    raise ValueError(
+                        f"Use {agent} directly for a Git commit. {local.agent_type} installs releases only."
+                    )
+                commits[local.name, agent] = source
+        return commits
+
     @staticmethod
     def _resources_server_reference(server_config: DictConfig) -> Optional[DictConfig]:
         """The agent's `resources_server` block, or None when it declares none.
@@ -1280,6 +1327,7 @@ Duplicate config paths:
         Those agents either do not implement agent sessions or are in HOST_RUN_SWAP_AGENT_TYPES, whose swap template
         runs on the host through /run, so single_agent_turn_legacy would fail every episode.
         The relay calls the agent's own /run, as the environment did before it moved to agent sessions.
+        It cannot lend an attempt or verifier sandbox, so a server that configures one is refused here.
         """
         for instance_name, instance in global_config_dict.items():
             if not isinstance(instance, DictConfig):
@@ -1297,6 +1345,12 @@ Duplicate config paths:
                 raise ConfigError(
                     f"Environment server '{instance_name}' configures an attempt sandbox, but the legacy_agent relay "
                     f"for '{agent_name}' cannot lend it. Choose a session agent that accepts the sandbox."
+                )
+            if server.get("verifier_sandbox") is not None:
+                raise ConfigError(
+                    f"Environment server '{instance_name}' configures a verifier_sandbox, but the legacy_agent relay "
+                    f"for '{agent_name}' cannot lend it to /verify, so every rollout would fail there. Choose a "
+                    f"session agent this environment supports."
                 )
             logger.info(
                 f"Environment server '{instance_name}' runs '{agent_name}' through a legacy_agent relay: "
@@ -2328,6 +2382,7 @@ Set the keys individually, in a config or as overrides, e.g.:
 
         # Set up exporters and log config. This must happen at the very last step.
         if not parse_config.offline and not parse_config.skip_exporters:  # pragma: no cover
+            self.requested_harness_commits(global_config_dict)
             setup_exporters(global_config_dict)
 
         return global_config_dict

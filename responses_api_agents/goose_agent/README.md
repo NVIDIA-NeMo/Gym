@@ -89,8 +89,12 @@ would under another harness. Certificate verification stays enabled, and an expl
 
 Goose runs in `SandboxAccess.workdir` through the shared `harness_runner.sh` under the process supervisor. Its
 config, sessions and state live under `GOOSE_PATH_ROOT` in a private session directory, so tool shells keep the
-task's `HOME` and `XDG_*` directories. `SandboxAccess.env` is forwarded, except `GOOSE_*`, `OPENAI_*`, `OTEL_*` and
-`LANGFUSE_*` variables, which could redirect Goose's configuration, model calls or traces. Close removes only the session directory. The Resources
+task's `HOME` and `XDG_*` directories. `SandboxAccess.env` is forwarded. `GOOSE_*`, `OPENAI_*`, `OTEL_*` and
+`LANGFUSE_*` variables could redirect Goose's configuration, model calls or traces, so a seed that states one is
+rejected with HTTP 422, before the agent connects to the sandbox. So is a seed with a `NEMO_GYM_*` name, a name that
+is not a shell variable name, or a value that holds a NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+Close removes only the session directory. The Resources
 Server destroys a borrowed sandbox, and the agent stops a sandbox it owns.
 
 `network_access: model_only` limits an agent-owned sandbox's egress to the model server's host (every port). The

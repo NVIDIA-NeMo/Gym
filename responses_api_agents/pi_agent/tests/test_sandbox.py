@@ -54,10 +54,13 @@ from nemo_gym.core import (
     EpisodeId,
     FailureHeader,
     FailureReport,
+    ModelCallSampling,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
     TaskId,
+    encode_model_sampling,
+    model_sampling_context,
     split_text_and_media,
 )
 from nemo_gym.data.tasks.harbor import load_task, materialize_task
@@ -795,6 +798,9 @@ def test_failed_or_partial_pi_output_is_preserved(setup, reason, expected):
         assert result.status_code == 200
         assert result.json()["status"] == expected
         assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+        # A reply the model stopped below the output cap ran out of context window; an abort is no limit.
+        outcome = result.json()["metadata"].get(AGENT_OUTCOME_METADATA_KEY)
+        assert outcome == ('{"failure_kind":"model_context_limit"}' if reason == "length" else None)
         assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
 
 
@@ -892,11 +898,28 @@ async def test_sandbox_runtime_guards_reach_the_pi_invocation(setup):
     sandbox.stop.assert_not_awaited()
 
 
+@pytest.mark.parametrize("plain", [False, True])
+async def test_sandbox_plain_system_prompt_loads_its_extension_only_when_on(setup, plain: bool):
+    agent, sandbox = setup
+    agent.config.plain_system_prompt = plain
+    request, session_id, task = await activate(agent, sandbox)
+    assert (await task).status == "completed"
+    command = staged(sandbox)["command"]
+    extensions = [command[i + 1].rsplit("/", 1)[1] for i, arg in enumerate(command) if arg == "--extension"]
+    # It loads before the runtime guards, which add to the system prompt: Pi 0.80's date line is the one at the end
+    # of the prompt Pi built.
+    edits = ["plain-prompt.mjs", "runtime-guards.mjs"] if plain else ["runtime-guards.mjs"]
+    assert [name for name in extensions if name in ("plain-prompt.mjs", "runtime-guards.mjs")] == edits
+    assert (f"{sandbox.directory}/plain-prompt.mjs" in sandbox.files) is plain
+    await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+
+
 @pytest.mark.parametrize("enable_tools", [True, False])
 async def test_mcp_grants_reach_pi_through_the_gym_extension(setup, enable_tools):
     agent, sandbox = setup
     agent.config.enable_tools = enable_tools
     agent.config.sandbox_mcp_timeout_seconds = 120
+    agent.config.sandbox_mcp_discovery_timeout_seconds = 90
     agent.config.finish_tool_names = ["finish"]
     body = seed_with_tools(
         mcp_grant("resources"),
@@ -904,7 +927,8 @@ async def test_mcp_grants_reach_pi_through_the_gym_extension(setup, enable_tools
         # Pi has no direct HTTP client, and an optional grant may be left unused.
         {"kind": "direct_http", "name": "unused", "base_url": "http://resources", "required": False},
     )
-    request, session_id, task = await activate(agent, sandbox, body)
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(max_output_tokens=128))):
+        request, session_id, task = await activate(agent, sandbox, body)
     response = await task
     assert response.status == "completed"
     payload = staged(sandbox)
@@ -913,12 +937,14 @@ async def test_mcp_grants_reach_pi_through_the_gym_extension(setup, enable_tools
     assert payload["command"][payload["command"].index(extension) - 1] == "--extension"
     assert payload["command"].index(extension) < payload["command"].index("--no-skills")
     assert payload["env"]["NEMO_GYM_PI_MCP_CONFIG"] == f"{sandbox.directory}/mcp-servers.json"
+    assert payload["env"]["NEMO_GYM_PI_ROLLOUT_CAP"] == "128"
     servers = json.loads(sandbox.files[f"{sandbox.directory}/mcp-servers.json"])
     assert servers == {
         "resources": {
             "url": "http://resources.example:7000/mcp",
             "headers": {"x-tool-session": "token-resources"},
             "timeout": 120000,
+            "discovery_timeout": 90000,
             "required": True,
             "terminal_tools": ["finish"],
         },
@@ -926,6 +952,7 @@ async def test_mcp_grants_reach_pi_through_the_gym_extension(setup, enable_tools
             "url": "http://resources.example:7000/mcp",
             "headers": {"x-tool-session": "token-web-extra"},
             "timeout": 120000,
+            "discovery_timeout": 90000,
             "required": False,
             "terminal_tools": ["finish"],
         },
@@ -1186,6 +1213,11 @@ async def test_timeout_reports_wall_time_for_a_run_that_was_still_working(setup,
     request, session_id, task = await activate(agent, sandbox, seed_with_tools(mcp_grant("resources")))
     response = await task
     assert (response.status, response.metadata.get("stop_reason")) == ("incomplete", stop_reason)
+    # The deadline is the limit that ended a run that was still working. A run that had already ended names the limit
+    # its last reply stopped at, if any: here a reply cut below the output cap, which ran out of context window.
+    limit = "agent_timeout" if stop_reason else "model_context_limit" if case == "ended-at-output-limit" else None
+    outcome = response.metadata.get(AGENT_OUTCOME_METADATA_KEY)
+    assert outcome == (json.dumps({"failure_kind": limit}, separators=(",", ":")) if limit else None)
     await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
 
 
@@ -1265,10 +1297,16 @@ async def test_interrupted_run_keeps_the_skipped_mcp_server_gaps(setup):
     assert ("mcp_server_skipped", f"extra.mcp: {_UNUSABLE_NAME}") in gaps
 
 
+@pytest.mark.parametrize("field", ["sandbox_mcp_timeout_seconds", "sandbox_mcp_discovery_timeout_seconds"])
 @pytest.mark.parametrize("value", [0, 0.0004, 2_147_484])
-def test_mcp_timeout_stays_within_node_timer_range(value):
+def test_mcp_timeout_stays_within_node_timer_range(field, value):
     with pytest.raises(ValidationError):
-        PiAgentConfig(name="pi", host="localhost", port=1, entrypoint="app.py", sandbox_mcp_timeout_seconds=value)
+        PiAgentConfig(name="pi", host="localhost", port=1, entrypoint="app.py", **{field: value})
+
+
+def test_mcp_discovery_keeps_its_30_second_deadline_by_default():
+    config = PiAgentConfig(name="pi", host="localhost", port=1, entrypoint="app.py")
+    assert config.sandbox_mcp_discovery_timeout_seconds == 30
 
 
 async def test_close_cancels_active_pi_before_detaching(setup):
@@ -2553,7 +2591,7 @@ async def test_pinned_pi_reports_a_context_overflow_after_a_long_turn(
         assert json.loads(response.metadata["ng_agent_outcome"]) == {"failure_kind": "unknown"}
 
 
-def _tool_turns_then_cut_off(requests, summary_status=200):
+def _tool_turns_then_cut_off(requests, summary_status=200, *, output_tokens=5):
     """A streaming chat model that reasons at length and calls `bash` three times, then replies with text cut at
     `length` well below the output cap, and finally answers. Pi's compaction requests, which carry no tools, get a
     summary, or `summary_status` with no body.
@@ -2584,13 +2622,37 @@ def _tool_turns_then_cut_off(requests, summary_status=200):
             "model": body.get("model"),
         }
         chunks = [{**data, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}]
+        output = output_tokens if finish == "length" else 5
         chunks.append(
-            {**data, "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+            {
+                **data,
+                "choices": [],
+                "usage": {"prompt_tokens": 10, "completion_tokens": output, "total_tokens": 10 + output},
+            }
         )
         stream = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
         return 200, "text/event-stream", f"{stream}data: [DONE]\n\n".encode()
 
     return handle
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux sandbox contract")
+async def test_pinned_pi_does_not_retry_a_remaining_context_rollout_cap(setup, tmp_path, monkeypatch):
+    agent, _ = setup
+    agent.config.output_token_policy = "remaining_context"
+    agent.config.auto_compaction = True
+    agent.config.max_output_tokens = 131072
+    model = functools.partial(_tool_turns_then_cut_off, output_tokens=32768)
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(max_output_tokens=32768))):
+        async with _pinned_pi_activation(setup, tmp_path, monkeypatch, grants=lambda up, down: [], model=model) as run:
+            response = await run.activation
+    assert response.status == "incomplete"
+    assert json.loads(response.metadata["ng_agent_outcome"])["failure_kind"] == "model_output_limit"
+    assert len(run.requests) == 4
+    assert all(
+        "tools" in request and "max_tokens" not in request and "max_completion_tokens" not in request
+        for request in run.requests
+    )
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux sandbox contract")
@@ -3730,6 +3792,45 @@ def test_thinking_level_map_keeps_the_gym_model_server_route(setup):
     assert provider["compat"] == {"supportsDeveloperRole": False, "supportsReasoningEffort": False}
     assert provider["headers"] == {"x-session-id": "pi-smoke-a2"}
     assert provider["models"][0]["thinkingLevelMap"] == {"max": "max"}
+
+
+@pytest.mark.parametrize("effort", ["none", "low", "medium", "max"])
+@pytest.mark.parametrize("policy", ["fixed", "remaining_context"])
+async def test_rollout_effort_reaches_pi_cli_and_model(setup, effort, policy):
+    agent, sandbox = setup
+    agent.config.output_token_policy = policy
+    if effort == "max":
+        agent.config.pi_version = "0.80.6"
+    agent.config.thinking = "high"
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort=effort, max_output_tokens=128))
+    with model_sampling_context(segment):
+        request, session_id, task = await activate(agent, sandbox)
+        await task
+        command = staged(sandbox)["command"]
+        thinking = "off" if effort == "none" else effort
+        assert command[command.index("--thinking") + 1] == thinking
+        provider = json.loads(sandbox.files[f"{sandbox.directory}/home/.pi/agent/models.json"])["providers"]["nemo"]
+        assert provider["compat"]["supportsReasoningEffort"] is True
+        assert provider["models"][0]["maxTokens"] == 128
+        assert provider["models"][0]["thinkingLevelMap"][thinking] == effort
+        await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    assert agent.config.thinking == "high"
+    default_provider = agent._build_models_config()["providers"]["nemo"]
+    assert default_provider["compat"]["supportsReasoningEffort"] is False
+    assert "thinkingLevelMap" not in default_provider["models"][0]
+
+
+async def test_old_sandbox_pi_refuses_trained_max_before_dispatch(setup):
+    agent, sandbox = setup
+    agent.config.pi_version = "0.80.5"
+    request = Request({"type": "http", "headers": [], "session": {}, "path_params": {"rollout_id": "pi-smoke-a2"}})
+    seeded = await agent.seed_agent_session(request, seed())
+    with model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort="max"))):
+        with pytest.raises(HTTPException, match=r"requires Pi 0.80.6 or later") as refused:
+            await agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task"))
+    assert refused.value.status_code == 422
+    assert not sandbox.started.is_set()
+    await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(seeded.agent_session_id)))
 
 
 @pytest.mark.parametrize(

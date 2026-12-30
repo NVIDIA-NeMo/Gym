@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Build the sandbox runtime's packages on this host, so the tests of real mini-SWE 2.4.6 and the MCP 2 CLI run.
+"""Build the sandbox runtime's packages on this host, so the tests of real mini-SWE 3.1.0 and the MCP 2 CLI run.
 
 When ``uv`` is on PATH and ``MINI_SWE_RUNTIME_PYTHON`` is unset, a venv is installed from the runtime lock before
 collection and exported in that variable, which the runtime tests read at import. The venv is keyed by the lock, so a
@@ -28,7 +28,7 @@ def pytest_configure(config: pytest.Config) -> None:
         return
     if uv is None:
         # The runtime tests would otherwise skip without saying the real mini-SWE runtime was never exercised.
-        raise pytest.UsageError("mini-SWE tests need uv on PATH, or MINI_SWE_RUNTIME_PYTHON set to a 2.4.6 runtime")
+        raise pytest.UsageError("mini-SWE tests need uv on PATH, or MINI_SWE_RUNTIME_PYTHON set to a 3.1.0 runtime")
     key = hashlib.sha256(b"".join((RUNTIME_FILES / name).read_bytes() for name in RUNTIME_INPUTS)).hexdigest()[:16]
     target = Path(tempfile.gettempdir()) / f"nemo-gym-mini-swe-test-runtime-{key}"
     if not target.exists():

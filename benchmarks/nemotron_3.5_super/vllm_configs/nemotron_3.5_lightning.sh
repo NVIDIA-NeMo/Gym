@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 # Nemotron 3.5 Nano on vLLM 0.30: four independent TP1 engines per node behind the cache-aware router.
 # Launch with VLLM_MODE=aggregated VLLM_ENGINES_PER_NODE=4 and

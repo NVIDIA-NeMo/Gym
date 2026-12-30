@@ -100,6 +100,7 @@ class IdentityState(StrEnum):
     TERMINAL = "terminal"
     MISSING = "missing"
     MASKED = "masked"
+    EXCLUDED = "excluded"
     OMITTED = "omitted"
     # Verification skipped by configuration: complete, never re-judged or rerun, and unverified by construction.
     SKIPPED = "skipped"
@@ -209,6 +210,7 @@ class RecoveryOutcome(BaseModel):
     decision: "RecoveryDecision"
     ok: bool
     dispatched: str | None
+    exports: list[dict[str, Any]] | None = None
     job_id: str | None = None
     unsupported: str | None = None
     # The acceptance gate task entry (status, expected/scored samples, score, errors, warnings); None without evidence.
@@ -339,7 +341,13 @@ class RecoveryDecision(BaseModel):
 
     @property
     def complete(self) -> bool:
-        settled = (IdentityState.SCORED, IdentityState.MODEL_FINAL, IdentityState.OMITTED, IdentityState.SKIPPED)
+        settled = (
+            IdentityState.SCORED,
+            IdentityState.MODEL_FINAL,
+            IdentityState.OMITTED,
+            IdentityState.SKIPPED,
+            IdentityState.EXCLUDED,
+        )
         return sum(self.counts.get(state, 0) for state in settled) == self.expected
 
     @property

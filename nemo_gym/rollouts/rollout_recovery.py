@@ -47,6 +47,8 @@ from nemo_gym.core.failure_kinds import (
     AGENT_ROUTE_FAILED,
     AGENT_TIMEOUT,
     COLLECTION_RESUME_REFUSED,
+    ENVIRONMENT_SERVER_FAILED,
+    ENVIRONMENT_SERVER_TIMEOUT,
     JUDGE_FAILED,
     JUDGE_FAILURE_KINDS,
     JUDGE_UNPARSEABLE,
@@ -66,12 +68,28 @@ from nemo_gym.core.failure_kinds import (
     is_server_status,
 )
 from nemo_gym.core.outcome_policy import OutcomeAction
+from nemo_gym.data.tasks.harbor.materialize import AGENT_TIMEOUT_METADATA_KEY
+from nemo_gym.data.tasks.harbor.materialize import ENVIRONMENT_SERVER_IMPL as HARBOR_ENVIRONMENT_SERVER
 from nemo_gym.utils.path_utils import (
     attempt_extension_path_for,
     failures_path_for,
     rerun_masked_journal_path_for,
     resubmit_offset_path_for,
 )
+
+
+def _lost_sandbox_ungraded(row: Mapping[str, Any]) -> bool:
+    """Whether the sandbox was lost while the agent was still working and nothing graded what the agent left.
+
+    The response saved with that failure is then only the transcript up to the loss: the files it produced were in the
+    sandbox. The agent server sets ``sandbox_lost_mid_run`` only when the agent recorded no exit status, so an agent
+    that had already submitted keeps its answer, even when its grading failed too.
+    """
+    return (
+        row.get("sandbox_lost_mid_run") is True
+        and row.get("evaluation_completed") is False
+        and failure_stage(row) == "agent"
+    )
 
 
 def has_saved_generation(row: Mapping[str, Any]) -> bool:
@@ -81,6 +99,7 @@ def has_saved_generation(row: Mapping[str, Any]) -> bool:
     one output item or a status: a producer finished it, even with no assistant text. A response object with no
     output and no status is a placeholder, for example from an agent that never ran. So is a response an agent
     marked with ``NG_NO_GENERATION_METADATA``: its empty assistant message was built without any generation.
+    So is the failed attempt's response when ``_lost_sandbox_ungraded``.
     """
     record = row.get("_ng_failure_record")
     failure = record.get("failure") if isinstance(record, Mapping) else None
@@ -94,6 +113,8 @@ def has_saved_generation(row: Mapping[str, Any]) -> bool:
         if stage == "agent" and answer.get("status") == "failed":
             continue
         if is_no_generation_placeholder(answer):
+            continue
+        if key == "_ng_failure_response" and _lost_sandbox_ungraded(row):
             continue
         output = answer.get("output")
         if not isinstance(output, list):
@@ -181,6 +202,13 @@ def is_answered_agent_deadline(
 COLLECTED_MODEL_CALLS_KEY = "_ng_collected_model_calls"
 # Faulted model calls own an agent's deadline when they took at least this share of its window.
 AGENT_TIMEOUT_FAULT_SHARE = 0.25
+# What marks a graded Harbor result its agent's own deadline cut (``is_graded_agent_deadline``), beside the Harbor
+# environment server type collection stamps on the row (``_ng_result_type``): the ``stop_reason`` the agent reports in
+# the response's metadata, and the key an operator's rollout stop adds beside it (``ROLLOUT_STOP_METADATA_KEY`` in
+# ``nemo_gym.agents.base_responses_api_agent``, spelled here because that module loads the agent server).
+WALL_TIME_STOP_REASON = "wall_time"
+ROLLOUT_STOP_MARKER = "ng_rollout_stop"
+AGENT_OUTCOME_MARKER = "ng_agent_outcome"
 # Capture error categories of a server-side failure: a 5xx class reply or an upstream error event, and a connection
 # that failed. ``timeout``, ``cancelled``, ``stream_truncated`` and client errors are not: a slow model is the model's
 # result under its time limit, and the agent's own deadline cancels the call it was waiting on.
@@ -255,7 +283,7 @@ def saved_failure_classification(output: Path) -> FailureClassificationConfig:
         config = OmegaConf.to_container(OmegaConf.load(resolved), resolve=False)
         benchmark = config["driver"]["benchmarks"][job.name]
         resumable = benchmark.get("resumable")
-        if resumable is None:
+        if resumable is None or isinstance(resumable, bool):
             resumable = {}
         if not isinstance(resumable, Mapping):
             raise ValueError("resumable must be a mapping")
@@ -342,11 +370,15 @@ def _number(value: Any) -> float | None:
 
 
 def _material_model_call_faults(
-    row: Mapping[str, Any], *, classification: FailureClassificationConfig | None = None
+    row: Mapping[str, Any],
+    *,
+    classification: FailureClassificationConfig | None = None,
+    window_s: float | None = None,
 ) -> bool:
     """Whether server-faulted model calls own the window: the agent's last call faulted, or faulted calls took at
-    least ``AGENT_TIMEOUT_FAULT_SHARE`` of it. The window is the attempt's recorded elapsed time, else the span of its
-    captured calls; an early fault that a retry recovered within a long window is the model's time, not ours."""
+    least ``AGENT_TIMEOUT_FAULT_SHARE`` of it. The window is ``window_s`` when given (the agent's own time limit),
+    else the attempt's recorded elapsed time, else the span of its captured calls; an early fault that a retry
+    recovered within a long window is the model's time, not ours."""
     calls = captured_model_calls(row)
     if not calls:
         return False
@@ -364,7 +396,7 @@ def _material_model_call_faults(
     )
     if not faulted:
         return False
-    elapsed = _number(row.get("_ng_elapsed_s")) or observed_elapsed(dict(row))
+    elapsed = window_s or _number(row.get("_ng_elapsed_s")) or observed_elapsed(dict(row))
     if elapsed:
         window_ms = elapsed * 1000
     else:
@@ -407,24 +439,92 @@ def _sandbox_or_tool_fault(
     return False
 
 
+# ``AgentOutcome(failure_kind="agent_timeout")`` as JSON, with or without its unset ``status_code``; the evidence
+# collector keeps exactly these and writes the first.
+_AGENT_TIMEOUT_OUTCOMES = ({"failure_kind": AGENT_TIMEOUT}, {"failure_kind": AGENT_TIMEOUT, "status_code": None})
+
+
+def _reports_agent_deadline(metadata: Mapping[str, Any]) -> bool:
+    """Whether response metadata names the agent's own deadline: ``stop_reason: wall_time`` (Terminus 2), or an
+    ``ng_agent_outcome`` of ``agent_timeout`` and nothing else (harnesses that report their limit through
+    ``report_outcome``)."""
+    if metadata.get("stop_reason") == WALL_TIME_STOP_REASON:
+        return True
+    try:
+        outcome = json.loads(metadata.get(AGENT_OUTCOME_MARKER) or "null")
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return outcome in _AGENT_TIMEOUT_OUTCOMES
+
+
+def agent_time_limit_s(metadata: Mapping[str, Any]) -> float | None:
+    """The agent's own time limit as its harness echoed it in the response metadata (``agent_timeout_sec``, the
+    effective budget the run was held to): a positive, finite number of seconds, as a number or its string form;
+    ``None`` when the harness echoed none or something else."""
+    raw = metadata.get(AGENT_TIMEOUT_METADATA_KEY)
+    if type(raw) not in (str, int, float):
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def is_graded_agent_deadline(row: Mapping[str, Any]) -> bool:
+    """Whether a graded Harbor result is what an agent left when its own deadline cut it.
+
+    Harbor's verifier grades the sandbox such a run left and writes a valid reward with no ``failure_kind``, so only
+    the response tells: it is ``incomplete`` and its metadata names the deadline (``_reports_agent_deadline``), with
+    no operator's rollout stop marked beside it (``ROLLOUT_STOP_METADATA_KEY``), which ends a run the same way but on
+    purpose. The row is unmasked, graded and names no failure: no selected failure event, no
+    failure kind and no applied decision. It is a single-turn episode (no ``turn_reward_strategy``): a multi-step
+    episode's reward rolls up its steps, each under its own time limit, while its model calls span every step, so a
+    fault an earlier step recovered from would be read against the last step's deadline.
+    """
+    reward, response = row.get("reward"), row.get("response")
+    metadata = response.get("metadata") if isinstance(response, Mapping) else None
+    return (
+        row.get("_ng_result_type") == HARBOR_ENVIRONMENT_SERVER
+        and row.get("turn_reward_strategy") is None
+        and row.get("mask_sample") is not True
+        and type(reward) in (int, float)
+        and math.isfinite(reward)
+        and "_ng_failure_id" not in row
+        and _row_failure_kind(row) is None
+        and applied_failure_class(row) is None
+        and isinstance(metadata, Mapping)
+        and response.get("status") == "incomplete"
+        and _reports_agent_deadline(metadata)
+        and ROLLOUT_STOP_MARKER not in metadata
+    )
+
+
 def is_infrastructure_agent_timeout(
     row: Mapping[str, Any], *, classification: FailureClassificationConfig | None = None
 ) -> bool:
-    """Whether an ``agent_timeout`` row's window held a recorded server-side fault: the evaluation's failure.
+    """Whether an agent timeout's window held a recorded server-side fault: the evaluation's failure.
 
-    The row (a failure row, or a graded result such as Harbor's) names ``agent_timeout`` and either recorded a sandbox
-    or tool-server failure event (``_sandbox_or_tool_fault``), or its captured model calls show a server fault
-    (``is_server_fault_call``) that owns the window (``_material_model_call_faults``). A clean agent timeout stays the
-    model's result under the benchmark's time limit. Read from saved rows alone, so it applies to existing runs.
+    The row is a failure row or a graded result that names ``agent_timeout``, or a graded Harbor result its agent's
+    own deadline cut (``is_graded_agent_deadline``), and either recorded a sandbox or tool-server failure event
+    (``_sandbox_or_tool_fault``), or its captured model calls show a server fault (``is_server_fault_call``) that owns
+    the window (``_material_model_call_faults``). A clean agent timeout stays the model's result under the benchmark's
+    time limit. Read from saved rows alone, so it applies to existing runs.
+
+    A graded Harbor deadline's window is the agent's own time limit (``agent_time_limit_s``) when its harness echoed
+    one: the episode's elapsed time also holds the sandbox's start and the verifier's run, which would otherwise
+    decide whether the same faults count. A row without it falls back to the elapsed time.
     """
     applied = applied_failure_class(row)
     if applied is not None:
         if row.get("failure_outcome_action") in (OutcomeAction.COUNT_AS_ZERO, OutcomeAction.FAIL):
             return False
         return _row_failure_kind(row) == AGENT_TIMEOUT and applied == FailureClass.EVALUATION
-    return _row_failure_kind(row) == AGENT_TIMEOUT and (
+    graded_deadline = is_graded_agent_deadline(row)
+    window_s = agent_time_limit_s(row["response"]["metadata"]) if graded_deadline else None
+    return (_row_failure_kind(row) == AGENT_TIMEOUT or graded_deadline) and (
         _sandbox_or_tool_fault(row, classification=classification)
-        or _material_model_call_faults(row, classification=classification)
+        or _material_model_call_faults(row, classification=classification, window_s=window_s)
     )
 
 
@@ -601,7 +701,7 @@ def has_unclassified_execution_failure(row: Mapping[str, Any]) -> bool:
             return True
         if (
             event.get("boundary") == "environment"
-            and event.get("failure_kind") == "environment_server_failed"
+            and event.get("failure_kind") in {ENVIRONMENT_SERVER_FAILED, ENVIRONMENT_SERVER_TIMEOUT}
             and event.get("operation") == "episode.deadline"
         ):
             # The relay stopped waiting; the agent may already have generated an answer.
@@ -1166,6 +1266,27 @@ def _null_default_digests(identity: dict) -> dict[str, tuple[str, ...]]:
     return digests
 
 
+def _without_images_digests(value: Any) -> Any:
+    """``value`` without the ``images_digest`` of any taskset."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                {
+                    name: {k: v for k, v in taskset.items() if k != "images_digest"}
+                    if isinstance(taskset, dict)
+                    else taskset
+                    for name, taskset in item.items()
+                }
+                if key == "tasksets" and isinstance(item, dict)
+                else _without_images_digests(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_without_images_digests(item) for item in value]
+    return value
+
+
 # The normalized identity behind each configuration digest this process recorded (deterministic: digest of identity).
 _CONFIG_IDENTITIES: dict[str, dict] = {}
 
@@ -1270,18 +1391,22 @@ def _is_semantic(key: str) -> bool:
     return not _OPERATIONAL_SETTING.search(segments[-1])
 
 
-def _differing_keys(saved: Any, current: Any, prefix: str = "") -> list[str]:
-    """Dotted keys whose values differ between two identities; a list is one value."""
+def _differing_paths(saved: Any, current: Any, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
+    """Paths of the values that differ between two identities; a list is one value."""
     if isinstance(saved, dict) and isinstance(current, dict):
-        keys = []
+        paths = []
         for key in sorted(set(saved) | set(current), key=str):
-            dotted = f"{prefix}.{key}" if prefix else str(key)
+            path = (*prefix, str(key))
             if key not in saved or key not in current:
-                keys.append(dotted)
+                paths.append(path)
             else:
-                keys.extend(_differing_keys(saved[key], current[key], dotted))
-        return keys
-    return [] if saved == current else [prefix or "<root>"]
+                paths.extend(_differing_paths(saved[key], current[key], path))
+        return paths
+    return [] if saved == current else [prefix]
+
+
+def _dotted(path: tuple[str, ...]) -> str:
+    return ".".join(path) or "<root>"
 
 
 def _configuration_drift(
@@ -1298,8 +1423,49 @@ def _configuration_drift(
     if current.config_digest not in _CONFIG_IDENTITIES or _digest(identity) != saved.config_digest:
         return None
     # An identity an earlier Gym saved may hold credentials: compare on its credential-safe form.
-    keys = _differing_keys(_credential_safe(identity), _CONFIG_IDENTITIES[current.config_digest])
-    return [key for key in keys if _is_semantic(key)], [key for key in keys if not _is_semantic(key)]
+    saved_identity = _credential_safe(identity)
+    current_identity = _CONFIG_IDENTITIES[current.config_digest]
+    paths = _differing_paths(saved_identity, current_identity)
+
+    def semantic(path: tuple[str, ...]) -> bool:
+        # The images digest is compared only for a moved folder; an unmoved folder resumes as before.
+        if _is_taskset_field(path, "images_digest"):
+            return False
+        return _is_semantic(_dotted(path)) and not _is_moved_taskset_folder(path, saved_identity, current_identity)
+
+    return [_dotted(p) for p in paths if semantic(p)], [_dotted(p) for p in paths if not semantic(p)]
+
+
+def _is_taskset_field(path: tuple[str, ...], field: str) -> bool:
+    return len(path) >= 3 and path[-1] == field and path[-3] == "tasksets"
+
+
+def _is_moved_taskset_folder(path: tuple[str, ...], saved: Any, current: Any) -> bool:
+    """Whether ``path`` is a task-folder taskset's ``folder`` that moved while what it served stayed.
+
+    The folder is where the tasks were read, for example a per-job temporary Gym checkout. The digest of each task
+    and the digest of the pinned images the run starts pin what was served; a taskset without both keeps its folder
+    semantic.
+    """
+    if not _is_taskset_field(path, "folder"):
+        return False
+
+    def taskset(identity: Any) -> dict:
+        node = identity
+        for key in path[:-1]:
+            node = node.get(key) if isinstance(node, dict) else None
+        return node if isinstance(node, dict) else {}
+
+    before, after = taskset(saved), taskset(current)
+    digests, images = before.get("tasks"), before.get("images_digest")
+    return (
+        isinstance(digests, dict)
+        and bool(digests)
+        and all(isinstance(digest, str) and digest for digest in digests.values())
+        and digests == after.get("tasks")
+        and isinstance(images, str)
+        and images == after.get("images_digest")
+    )
 
 
 def _record_resume_drift(path: Path, saved: "RunManifest", current: "RunManifest", keys: list[str]) -> None:
@@ -1407,6 +1573,13 @@ class RunManifest(BaseModel):
             earlier = None
         if earlier is not None:
             legacy = {_digest(_without_null_defaults(earlier)): ()} | _legacy_config_digests(earlier, config) | legacy
+        for form in (identity, earlier):
+            # A run saved before tasksets recorded their images digest resumes as before when nothing else changed.
+            stripped = _without_images_digests(form)
+            if stripped != form:
+                legacy = (
+                    {_digest(_without_null_defaults(stripped)): ()} | _legacy_config_digests(stripped, config) | legacy
+                )
         _LEGACY_CONFIG_DIGESTS[config_digest] = _LEGACY_CONFIG_DIGESTS.get(config_digest, {}) | legacy
         manifest = cls(
             max_rollout_attempts=_get_max_rollout_attempts(),
@@ -1459,6 +1632,7 @@ def validate_resume(
     materialized_path: Path,
     *,
     allow_unsafe: bool = False,
+    read_only: bool = False,
 ) -> RunManifest | None:
     """Reject unknown or incompatible saved work before any output is modified.
 
@@ -1466,7 +1640,8 @@ def validate_resume(
     difference only in operational settings (timeouts, retries, transport, ports, concurrency, health, paths,
     tracking) resumes, with a warning and a line in the resume-drift journal; a difference in a semantic setting
     (dataset, task limits, repeats, agent and model identity, sampling, judge and grading) refuses and names it. A
-    manifest saved without that identity can only be compared by digest, as before.
+    manifest saved without that identity can only be compared by digest, as before. A read-only check before
+    re-judgment leaves identity backfill and drift reporting to the collector that accepts the resume.
 
     ``allow_unsafe`` is an explicit compatibility escape hatch for legacy artifacts or
     deliberate identity overrides. Unsupported/corrupt manifests remain errors.
@@ -1514,7 +1689,10 @@ def validate_resume(
                 operational_drift = list(
                     _LEGACY_CONFIG_DIGESTS.get(current.config_digest, {}).get(saved.config_digest, ())
                 )
-            elif (
+        if not mismatches and current is not None:
+            if read_only:
+                return saved
+            if (
                 current.config_digest == saved.config_digest
                 and current.config_digest in _CONFIG_IDENTITIES
                 and not config_identity_path_for(path).exists()
@@ -1523,7 +1701,6 @@ def validate_resume(
                 atomic_write_json(
                     config_identity_path_for(path), _CONFIG_IDENTITIES[current.config_digest], mode=0o600
                 )
-        if not mismatches:
             if operational_drift or resume_drift_path_for(path).exists():
                 # Once a run has drifted, every later resume adds a line, so the last one is the latest resume's.
                 _record_resume_drift(path, saved, current, operational_drift)

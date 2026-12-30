@@ -2,3 +2,4 @@
 **/data/*_metrics.json
 # prefix_pass_k: per-row prefix files that prepare_automationbench.py writes for the agent's agent_context.
 prefix_pass_k/data/automationbench_prefixes/
+prefix_pass_k/data/prefix_pass_k_*_benchmark_prefixes/

@@ -1,16 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Run multi-stage adaptive ELO *through* the standard Gym rollout collection.
 
 This is the single supported way to run multi-stage ELO. It drives the
@@ -1152,8 +1141,14 @@ async def run_multistage_stages(
     # Sample each stage's ``T`` tasks up front (``num_tasks=None`` ⇒ the full task
     # set). Within a stage each task is then assigned one reference (see
     # ``_plan_stage``); stages differ in ``T`` and in which references are included.
+    # The cached distribution describes the entire dataset. Apply the collection's
+    # task selection before drawing, so excluded tasks cannot consume a stage slot.
+    available = {
+        group: {**entry, "task_ids": [tid for tid in entry["task_ids"] if tid in rows_by_task]}
+        for group, entry in distribution.items()
+    }
     stage_task_sets = plan_stage_task_ids(
-        distribution,
+        available,
         multistage_config.stages,
         rng=base_rng,
         nested=multistage_config.nested_tasks,

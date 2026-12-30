@@ -47,6 +47,7 @@ from nemo_gym.orchestration.executors.slurm import SlurmExecutor
 from nemo_gym.orchestration.executors.slurm import chain as slurm_chain
 from nemo_gym.orchestration.executors.slurm import executor as slurm_executor
 from nemo_gym.orchestration.executors.slurm import judge_job as slurm_judge_job
+from nemo_gym.orchestration.executors.slurm import script as slurm_script
 from nemo_gym.orchestration.executors.slurm.resume_script import render_resume_epilogue
 from nemo_gym.orchestration.executors.slurm.script import (
     _collector_command,
@@ -923,8 +924,8 @@ def _finish(jobs: dict[int, subprocess.Popen]) -> dict[int, str]:
 
 @_NEEDS_SHELL_TOOLS
 def test_two_jobs_whose_ids_pick_the_same_ports_each_start_a_collector_of_their_own(tmp_path):
-    # Job ids 426 apart pick the same first slot, and both collectors start before either binds. The one that loses
-    # the bind exits, and its job starts its collector again on other ports before any of its steps sends to them.
+    # Job ids 426 apart pick the same first slot, and both collectors start before either binds. At least one job
+    # must retry, but both may retry before each owns all three ports. Each must recover before sending telemetry.
     bin_dir = _fake_slurm_tools(tmp_path)
     barrier = tmp_path / "bind"
     jobs = {
@@ -948,7 +949,7 @@ def test_two_jobs_whose_ids_pick_the_same_ports_each_start_a_collector_of_their_
         assert output.endswith(f"Gym telemetry collector of Slurm job {job_id}")
         health_ports.add(health)
     assert len(health_ports) == 2
-    assert sum("otel_collector exited on ports" in output for output in outputs.values()) == 1
+    assert any("otel_collector exited on ports" in output for output in outputs.values())
 
 
 @_NEEDS_SHELL_TOOLS
@@ -994,6 +995,132 @@ def test_script_flushes_the_collector_after_the_driver_and_keeps_the_driver_exit
     assert tail.index("sleep 20") < tail.index("pkill -TERM") < tail.index("kill -0 $OTEL_COLLECTOR_PID")
     # srun only gets TERM as a last resort, after the collector had its chance to flush.
     assert tail.index("kill -0 $OTEL_COLLECTOR_PID") < tail.index("kill -TERM $OTEL_COLLECTOR_PID")
+
+
+def _write_tool(bin_dir: Path, name: str, script: str) -> None:
+    (bin_dir / name).write_text(script)
+    (bin_dir / name).chmod(0o755)
+
+
+def _run_job_with_exports(tmp_path: Path, monkeypatch, exports: dict, *, gym_exit_code: int = 0, collector: str = ""):
+    """Run a whole job.sh with stand-ins for srun, the collector, `gym` and the export step.
+
+    Returns the batch script's result and, if `evalrdl` ran, the traces and the trajectory its upload would hold.
+    """
+    monkeypatch.setattr(slurm_script, "FINAL_SCRAPE_GRACE_SECONDS", 0)
+    monkeypatch.setattr(slurm_script, "_FLUSH_REQUEST_POLL_SECONDS", 0.1, raising=False)
+    job_id = str(500_000_000 + os.getpid())
+    bench_dir = tmp_path / "gym-job-x" / "scicode"
+    for name in ("otel", "logs", "artifacts"):
+        (bench_dir / name).mkdir(parents=True)
+    bin_dir = _fake_slurm_tools(tmp_path)
+    python = shlex.quote(sys.executable)
+    # A shell that stays the parent of the stand-in, so it can write one more span when it is asked to stop.
+    _write_tool(
+        bin_dir,
+        "otelcol-contrib",
+        "#!/bin/sh\n"
+        'echo start >> "$GYM_OTEL_LOCAL_DIR/traces.jsonl"\n'
+        f'{python} {shlex.quote(str(_FAKE_OTELCOL))} "$@" & child=$!\n'
+        "trap 'echo flushed >> \"$GYM_OTEL_LOCAL_DIR/traces.jsonl\"; kill $child; exit 0' TERM\n"
+        f"{collector}\n"
+        "while :; do sleep 0.1; done\n",
+    )
+    # The stand-in's command line starts with its shell; the anchored pattern has a test of its own.
+    _write_tool(
+        bin_dir,
+        "pkill",
+        f'#!/bin/bash\nfor last; do :; done\nexec {shlex.quote(shutil.which("pkill"))} -TERM -f -- "${{last#^}}"\n',
+    )
+    _write_tool(bin_dir, "gym", f"#!/bin/sh\necho rollout > artifacts/rollouts.jsonl\nexit {gym_exit_code}\n")
+    upload = tmp_path / "upload"
+    _write_tool(
+        bin_dir,
+        "python3",
+        "#!/bin/sh\n"
+        f'[ "$2" = nemo_gym.orchestration.export_step ] || exec {python} "$@"\n'
+        "case $3 in\n"
+        "atif) mkdir -p exports/atif && echo trajectory > exports/atif/0.json ;;\n"
+        f"evalrdl) cat otel/traces.jsonl exports/atif/0.json > {shlex.quote(str(upload))} 2>/dev/null ;;\n"
+        "esac\n",
+    )
+    config = _config(
+        services={},
+        driver={"container": "gym:latest", "benchmarks": {"scicode": {}}},
+        job={"output_path": str(tmp_path), "export": exports},
+        otel={"endpoint": None, "remote_export": False, "binary": str(bin_dir / "otelcol-contrib")},
+    )
+    (bench_dir / "otel" / "collector.yaml").write_text(render_collector_config(config, "scicode", bench_dir))
+    job = subprocess.Popen(
+        ["bash", "-c", _script(config, bench_dir)],
+        cwd=bench_dir,
+        env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "SLURM_JOB_ID": job_id, "USER": "me"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    output = _finish({int(job_id): job})[int(job_id)]
+    driver_log = (bench_dir / "logs" / f"driver-{job_id}.log").read_text()
+    uploaded = upload.read_text().split() if upload.exists() else None
+    return job.returncode, uploaded, (bench_dir / "otel" / "traces.jsonl"), output + driver_log
+
+
+_NEEDS_JOB_TOOLS = pytest.mark.skipif(
+    any(shutil.which(tool) is None for tool in ("bash", "curl", "mktemp", "pkill")),
+    reason="bash, curl, mktemp and pkill needed",
+)
+
+
+@_NEEDS_JOB_TOOLS
+@pytest.mark.parametrize("order", [("evalrdl", "atif"), ("atif", "evalrdl")])
+def test_an_upload_holds_the_flushed_traces_and_the_trajectories_in_either_export_order(tmp_path, monkeypatch, order):
+    settings = {"atif": {"agent_version": "1"}, "evalrdl": {}}
+
+    rc, uploaded, traces, log = _run_job_with_exports(tmp_path, monkeypatch, {name: settings[name] for name in order})
+
+    assert rc == 0, log
+    assert uploaded == ["start", "flushed", "trajectory"], log
+    # Stopped once: the shutdown after the driver finds the collector already gone.
+    assert traces.read_text().split() == ["start", "flushed"]
+
+
+@_NEEDS_JOB_TOOLS
+def test_a_failed_evaluation_still_flushes_the_collector_and_uploads_nothing(tmp_path, monkeypatch):
+    rc, uploaded, traces, log = _run_job_with_exports(tmp_path, monkeypatch, {"evalrdl": {}}, gym_exit_code=3)
+
+    assert rc == 3, log
+    assert uploaded is None
+    assert traces.read_text().split() == ["start", "flushed"]
+
+
+@_NEEDS_JOB_TOOLS
+def test_a_collector_that_already_died_does_not_hold_up_the_upload(tmp_path, monkeypatch):
+    dies = "while [ ! -e artifacts/rollouts.jsonl ]; do sleep 0.05; done; kill $child; exit 1"
+
+    rc, uploaded, _, log = _run_job_with_exports(tmp_path, monkeypatch, {"evalrdl": {}}, collector=dies)
+
+    assert rc == 0, log
+    assert uploaded == ["start"], log
+
+
+@_NEEDS_JOB_TOOLS
+def test_a_collector_that_is_cut_off_is_reported_and_the_upload_still_runs(tmp_path, monkeypatch):
+    monkeypatch.setattr(slurm_script, "SHUTDOWN_WAIT_SECONDS", 1)
+
+    rc, uploaded, _, log = _run_job_with_exports(tmp_path, monkeypatch, {"evalrdl": {}}, collector="trap '' TERM")
+
+    assert rc == 0, log
+    assert uploaded == []
+    assert "the exports may miss telemetry" in log
+
+
+def test_only_an_export_that_uploads_the_directory_stops_the_collector_early():
+    job = {"output_path": "/remote/jobs", "export": {"atif": {"agent_version": "1"}}}
+    assert "GYM_TELEMETRY_FLUSH" not in _script(_config(job=job))
+    job["export"]["evalrdl"] = {}
+    assert "GYM_TELEMETRY_FLUSH" in _script(_config(job=job))
+    assert "GYM_TELEMETRY_FLUSH" not in _script(_config(job=job, otel={"enabled": False}))
 
 
 def _pkill_regex(script, job_id):
@@ -1054,7 +1181,7 @@ def test_script_switches_on_gym_lens_telemetry_toward_the_collector():
     # The endpoint is the job's own collector port, which job.sh exports for every step.
     assert "OTEL_EXPORTER_OTLP_ENDPOINT=" not in line
     assert "OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf" in line
-    assert _sync_extras(script) == " --extra telemetry --extra ray"
+    assert _sync_extras(script) == " --extra telemetry --extra sandbox --extra ray"
 
 
 def test_script_installs_the_sdk_of_a_configured_exporter():
@@ -1064,13 +1191,16 @@ def test_script_installs_the_sdk_of_a_configured_exporter():
         "mlflow_run_name": "run",
     }
     driver = {**_DRIVER_WITH_INSTALL, "benchmarks": {"scicode": {"run": run}}}
-    assert _sync_extras(_script(_config(driver=driver))) == " --extra telemetry --extra mlflow --extra ray"
+    assert (
+        _sync_extras(_script(_config(driver=driver)))
+        == " --extra telemetry --extra mlflow --extra sandbox --extra ray"
+    )
 
 
 def test_script_skips_the_sdk_of_a_partly_configured_exporter():
     # A tracking URI alone (a registry lookup) opens no exporter, so needs no SDK.
     driver = {**_DRIVER_WITH_INSTALL, "benchmarks": {"scicode": {"run": {"mlflow_tracking_uri": "https://x"}}}}
-    assert _sync_extras(_script(_config(driver=driver))) == " --extra telemetry --extra ray"
+    assert _sync_extras(_script(_config(driver=driver))) == " --extra telemetry --extra sandbox --extra ray"
 
 
 @pytest.mark.parametrize("section", ["prepare", "run"])
@@ -1079,7 +1209,7 @@ def test_script_installs_mlflow_for_gitlab_dataset_storage(section):
     creds = {"mlflow_tracking_uri": "https://gitlab.example", "mlflow_tracking_token": "token"}
     driver = {**_DRIVER_WITH_INSTALL, "benchmarks": {"scicode": {section: creds}}}
     script = _script(_config(driver=driver))
-    assert _sync_extras(script) == " --extra telemetry --extra mlflow --extra ray"
+    assert _sync_extras(script) == " --extra telemetry --extra mlflow --extra sandbox --extra ray"
     assert "uv pip install" not in script
 
 
@@ -1092,7 +1222,7 @@ def test_script_installs_mlflow_once_for_an_exporter_and_gitlab_storage():
     }
     driver = {**_DRIVER_WITH_INSTALL, "benchmarks": {"scicode": {"prepare": run, "run": run}}}
     script = _script(_config(driver=driver))
-    assert _sync_extras(script) == " --extra telemetry --extra mlflow --extra ray"
+    assert _sync_extras(script) == " --extra telemetry --extra mlflow --extra sandbox --extra ray"
     assert script.count("--extra mlflow") == 1
     assert "uv pip install" not in script
 
@@ -1256,7 +1386,7 @@ def test_gym_telemetry_off_keeps_the_collector_and_skips_lens():
     script = _script(_config(otel={"gym_telemetry": False}, driver=_DRIVER_WITH_INSTALL))
     assert "--output=logs/otel_collector-$SLURM_JOB_ID.log" in script
     assert "NEMO_GYM_OTEL_ENABLED" not in script
-    assert _sync_extras(script) == " --extra ray"
+    assert _sync_extras(script) == " --extra sandbox --extra ray"
 
 
 def test_submit_without_a_token_stages_and_persists_local_only_collection(tmp_path, monkeypatch, caplog):
@@ -1337,7 +1467,7 @@ def test_submit_stages_the_collector_config_and_exports_the_token_only_to_the_sh
 
     commands = conn.commands[0]
     assert commands[0] == "export OTEL_TOKEN=secret-token"
-    assert commands[1].startswith("out=$(sbatch --parsable ")
+    assert commands[1].startswith("out=$(env -u PWD sbatch --parsable ")
 
 
 def test_submit_without_otel_neither_stages_nor_exports(tmp_path, monkeypatch):

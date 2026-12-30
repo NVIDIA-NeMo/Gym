@@ -350,6 +350,9 @@ the training-token records (ledger rows, manifest records and failures, receipts
 an unnamed agent, so a single-agent record keeps its earlier shape. `ModelCallRecord` always has both and
 sets them to `null`. Read an absent field and `null` as the same thing: the agent is unnamed.
 
+Hermes and OpenClaw name one agent instance per agent session, such as `hermes.<hash of the session ID>`. They leave
+the name out when training token capture is on, because capture builds one training sample per agent instance.
+
 A call that a Gym server made while handling a rollout, such as a judge call from a resources server's
 `/verify`, also carries `caller_server`: the top-level config name of the server that made it, read from its
 `NEMO_GYM_CONFIG_PATH`. The field is
@@ -552,6 +555,10 @@ has. If any value differs, the copy keeps its entire group; matching item IDs al
 A copy loses its whole group, including a null `routed_experts` placeholder, or none of it. Item ids
 stay, so a copy still joins to its canonical item.
 A raw response string that could not be parsed keeps whatever it contains.
+
+Harnesses built on litellm keep each answer's token metadata in its chat message's `provider_specific_fields` and
+send it back on every later call. The model server drops that field, and the capture leaves these copies out of the
+request it stores. Each answer's token metadata stays in its own line's response.
 
 <Warning>
 Consumers that previously read token metadata from model-call capture, trajectory, or agent

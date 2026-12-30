@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Strict offline conversion from Gym rollout trajectories to ATIF v1.7."""
+"""Strict and diagnostic offline conversion from Gym rollout trajectories to ATIF v1.7."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import yaml
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_validator
 
 from nemo_gym import __version__
@@ -42,6 +43,7 @@ from nemo_gym.config.global_config import (
     TASK_INDEX_KEY_NAME,
     rollout_agent_label,
 )
+from nemo_gym.config.harness_version import harness_version_location
 from nemo_gym.core.responses_api_types import (
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
@@ -75,6 +77,7 @@ from nemo_gym.trajectory.row_media import (
     row_media_dirs,
 )
 from nemo_gym.trajectory.trajectory_record import ModelCallRef, TrajectoryModelCall, TrajectoryRecord
+from nemo_gym.utils.path_utils import saved_rollout_config_path
 
 
 class AtifExportError(ConfigError):
@@ -87,7 +90,8 @@ class ExportAtifConfig(RunExportConfig):
     format: Literal["atif"] = "atif"
     output_dirpath: Path
     session_id: str = Field(min_length=1)
-    agent_version: str = Field(min_length=1)
+    profile: Literal["strict", "diagnostic"] = "strict"
+    agent_version: str = Field(default="auto", min_length=1)
     model_call_capture_dir: Path | None = Field(
         default=None,
         description=(
@@ -1222,6 +1226,238 @@ def _encoded_trajectory(trajectory: AtifTrajectoryV1_7) -> bytes:
         raise AtifExportError("Generated ATIF trajectory is not valid UTF-8 JSON") from exc
 
 
+def _deployed_versions(source: Path) -> dict[str, str]:
+    """Read only deployed pins. Never resolve interpolations in a saved config."""
+    path = saved_rollout_config_path(source)
+    if not path.is_file():
+        return {}
+    try:
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise AtifExportError(f"Cannot read deployed agent versions from {path}") from exc
+    versions = {}
+    for label, block in config.items() if isinstance(config, dict) else ():
+        agents = block.get("responses_api_agents") if isinstance(block, dict) else None
+        if not isinstance(agents, dict) or len(agents) != 1:
+            continue
+        agent, settings = next(iter(agents.items()))
+        if not isinstance(agent, str) or not isinstance(settings, dict):
+            continue
+        location = harness_version_location(agent, settings)
+        if location is None:
+            continue
+        name, child = location
+        if child:
+            settings = settings.get(child)
+        version = settings.get(f"{name}_version") if isinstance(settings, dict) else None
+        if isinstance(version, str) and version.strip() and "${" not in version and version != "latest":
+            versions[label] = version
+    return versions
+
+
+def _diagnostic_segments(conversation: list[dict[str, Any]], reasons: set[str]) -> list[list[dict[str, Any]]]:
+    """Keep valid items together so observations can still find calls across a gap."""
+    segments: list[list[dict[str, Any]]] = [[]]
+    open_calls: set[str] = set()
+    seen_output = False
+    for raw in conversation:
+        if not isinstance(raw, dict):
+            reasons.add("unsupported_item")
+            continue
+        if raw.get("status") not in (None, "completed"):
+            reasons.add("incomplete_message")
+        # A tool observation can have both an unsupported part and a useful text caption.
+        field = "output" if raw.get("type") == "function_call_output" else "content"
+        parts = raw.get(field)
+        if isinstance(parts, list) and parts and raw.get("type") != "reasoning":
+            kept = []
+            for part in parts:
+                try:
+                    _transcript_text([part], path=field, reasons=reasons if raw.get("role") == "assistant" else None)
+                except AtifExportError:
+                    reasons.add("unsupported_content")
+                else:
+                    kept.append(part)
+            if not kept:
+                continue
+            raw = {**raw, field: kept}
+        try:
+            (item,) = _CONVERSATION_ADAPTER.validate_python([raw])
+        except ValidationError:
+            reasons.add("unsupported_item")
+            continue
+        if isinstance(item, (NeMoGymEasyInputMessage, NeMoGymMessage)):
+            if item.role == "assistant":
+                reasons.add("copied_assistant_context")
+                continue
+            if seen_output and item.role in ("system", "developer"):
+                # A compaction can follow reasoning with no final message.
+                segments.append([])
+                open_calls.clear()
+                seen_output = False
+                reasons.add("later_instruction")
+        elif isinstance(item, NeMoGymResponseFunctionToolCall):
+            if not item.call_id.strip() or not item.name.strip() or item.call_id in open_calls:
+                reasons.add("invalid_tool_call")
+                continue
+            open_calls.add(item.call_id)
+            seen_output = True
+        elif isinstance(item, NeMoGymFunctionCallOutput):
+            if item.call_id not in open_calls:
+                reasons.add("unmatched_tool_result")
+                continue
+            open_calls.remove(item.call_id)
+        elif isinstance(item, (NeMoGymResponseOutputMessage, NeMoGymResponseReasoningItem)):
+            seen_output = True
+        else:
+            reasons.add("unsupported_item")
+            continue
+        segments[-1].append(raw)
+    return segments
+
+
+def _diagnostic_trajectory(
+    row: dict[str, Any],
+    *,
+    session_id: str,
+    trajectory_id: str,
+    agent_name: str,
+    agent_version: str,
+    images: AtifImageFiles,
+) -> AtifTrajectoryV1_7:
+    """Project recorded conversations without enforcing training completeness or exporting raw model payloads."""
+    source = row.get("ng_trajectory")
+    if not isinstance(source, dict) or source.get("schema_version", "1.0") not in ("1.0", "2.0"):
+        raise AtifExportError("Expected an ng_trajectory with schema version 1.0 or 2.0")
+    invocations = source.get("invocations") or []
+    if not invocations:
+        raise AtifExportError("No recorded invocations")
+    reasons = set()
+    if agent_version == "unknown":
+        reasons.add("agent_version_unavailable")
+    if source.get("gaps"):
+        reasons.add("source_gaps")
+    if source.get("failure_events"):
+        reasons.add("failure_events")
+    tools = source.get("tool_calls") or []
+    if any(tool.get("status") != "completed" for tool in tools):
+        reasons.add("unfinished_tool")
+    calls = []
+    for call in source.get("model_calls") or []:
+        metadata = call.get("response_metadata") or {}
+        if metadata.get("error_category") or metadata.get("response_status") not in (None, "completed"):
+            reasons.add("model_call_error")
+        for key in ("status_code", "upstream_status_code", "local_status_code"):
+            code = metadata.get(key)
+            if code is not None and not 200 <= code < 300:
+                reasons.add("model_call_error")
+        if (metadata.get("finish_reason") or "").strip().lower() in _KNOWN_INCOMPLETE_FINISH_REASONS:
+            reasons.add("incomplete_response")
+        if any((op.get("http_attempts") or 0) > 1 for op in metadata.get("model_operations") or []):
+            reasons.add("model_call_retried")
+        calls.append({key: value for key, value in call.items() if key not in ("request", "response")})
+
+    def project(invocation: dict[str, Any], identifier: str) -> AtifTrajectoryV1_7:
+        status = invocation.get("status", "unknown")
+        if status != "completed" or invocation.get("error_type"):
+            reasons.add(f"invocation_{status}")
+        steps = []
+        for segment in _diagnostic_segments(invocation.get("conversation") or [], reasons):
+            if not segment:
+                continue
+            part = transcript_to_atif(
+                segment,
+                [],
+                session_id=session_id,
+                agent_name=agent_name,
+                agent_version=agent_version,
+                images=images,
+            )
+            conversion = part.extra["nemo_gym"]["conversion"]
+            reasons.update(conversion.get("reasons", []))
+            if conversion.get("open_tool_calls"):
+                reasons.add("open_tool_calls")
+            for step in part.steps:
+                steps.append(step.model_copy(update={"step_id": len(steps) + 1}))
+        if not steps:
+            # ATIF requires at least one step. Mark empty evidence explicitly without inventing a user or agent turn.
+            reasons.add("no_exportable_messages")
+            steps.append(AtifStep(step_id=1, source="system", message="", extra={"nemo_gym": {"placeholder": True}}))
+        return AtifTrajectoryV1_7(
+            schema_version=ATIF_SCHEMA_VERSION,
+            trajectory_id=identifier,
+            session_id=session_id,
+            agent=AtifAgent(name=agent_name, version=agent_version),
+            steps=steps,
+            extra={"nemo_gym": {"invocation": {k: v for k, v in invocation.items() if k != "conversation"}}},
+        )
+
+    roots = [item for item in invocations if not item.get("parent_invocation_id")]
+    if not roots:
+        raise AtifExportError("No root invocation")
+    root = project(roots[0], trajectory_id)
+    by_id = {roots[0]["invocation_id"]: root}
+    children = []
+    additional_roots = []
+    for index, invocation in enumerate(invocations):
+        if invocation is roots[0]:
+            continue
+        child = project(invocation, f"{trajectory_id}:{index}")
+        if invocation["invocation_id"] in by_id:
+            raise AtifExportError("Duplicate invocation_id")
+        by_id[invocation["invocation_id"]] = child
+        if invocation.get("parent_invocation_id"):
+            children.append((invocation, child))
+        else:
+            reasons.add("multiple_root_invocations")
+            additional_roots.append(child)
+    for invocation, child in children:
+        parent = by_id.get(invocation.get("parent_invocation_id"))
+        call_id = invocation.get("spawned_by_tool_call_id")
+        if parent is None or not call_id:
+            reasons.add("unlinked_invocation")
+            continue
+        matches = [
+            step for step in parent.steps if any(call.tool_call_id == call_id for call in step.tool_calls or [])
+        ]
+        if len(matches) != 1:
+            reasons.add("unlinked_invocation")
+            continue
+        step = matches[0]
+        if step.observation is None:
+            step.observation = AtifObservation(results=[])
+        results = step.observation.results
+        observation = next((r for r in results if r.source_call_id == call_id), None)
+        if observation is None:
+            observation = AtifObservationResult(source_call_id=call_id)
+            results.append(observation)
+        observation.subagent_trajectory_ref = [
+            *(observation.subagent_trajectory_ref or []),
+            {"trajectory_id": child.trajectory_id},
+        ]
+    if children:
+        root.subagent_trajectories = [child.model_dump(mode="json", exclude_none=True) for _, child in children]
+    if additional_roots:
+        root.extra["nemo_gym"]["additional_invocations"] = [
+            invocation.model_dump(mode="json", exclude_none=True) for invocation in additional_roots
+        ]
+    root.extra["nemo_gym"].update(
+        source={
+            key: source[key] for key in ("schema_version", "task_id", "rollout_id", "capture_key") if key in source
+        },
+        tool_calls=tools,
+        model_calls=calls,
+        failure_events=source.get("failure_events", {}),
+        gaps=source.get("gaps", []),
+        conversion={
+            "profile": "diagnostic",
+            "status": "partial" if reasons else "complete",
+            "reasons": sorted(reasons),
+        },
+    )
+    return root
+
+
 def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
     """Validate a rollout JSONL completely, then atomically publish ATIF files and a manifest."""
 
@@ -1232,6 +1468,8 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
     if os.path.lexists(output):
         raise AtifExportError(f"Output path already exists: {output}")
 
+    versions = _deployed_versions(source) if config.agent_version == "auto" else {}
+    diagnostic = config.profile == "diagnostic"
     keys: set[tuple[int, int]] = set()
     agent_names: set[str] = set()
     # The images of every row, written once under images/ beside the trajectory files that name them.
@@ -1276,16 +1514,29 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
                     key = (task_index, rollout_index)
                     if key in keys:
                         raise _path_error(f"line {line_no}", f"duplicate Gym rollout key {key}")
-                    keys.add(key)
                     label = rollout_agent_label(row)
                     if isinstance(label, str):
                         agent_names.add(label)
-                    trajectory = gym_rollout_to_atif(
-                        row,
-                        session_id=config.session_id,
-                        agent_version=config.agent_version,
-                        images=images,
+                    version = (
+                        versions.get(label, "unknown") if config.agent_version == "auto" else config.agent_version
                     )
+                    # A later invocation can fail after an earlier one has produced images.
+                    row_images = AtifImageFiles()
+                    if diagnostic:
+                        trajectory = _diagnostic_trajectory(
+                            row,
+                            session_id=config.session_id,
+                            trajectory_id=f"{config.session_id}:{task_index}:{rollout_index}",
+                            agent_name=label or "unknown",
+                            agent_version=version,
+                            images=row_images,
+                        )
+                    else:
+                        if config.agent_version == "auto" and version == "unknown":
+                            raise AtifExportError("No deployed harness version found. Supply --agent-version.")
+                        trajectory = gym_rollout_to_atif(
+                            row, session_id=config.session_id, agent_version=version, images=row_images
+                        )
                     encoded = _encoded_trajectory(trajectory)
                     digest = hashlib.sha256(encoded).hexdigest()
                     filename = f"{task_index}-{rollout_index}.json"
@@ -1295,9 +1546,21 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
                         ROLLOUT_INDEX_KEY_NAME: rollout_index,
                         "expected_sha256": digest,
                     }
+                    if diagnostic:
+                        manifest["conversion"] = trajectory.extra["nemo_gym"]["conversion"]
+                    keys.add(key)
                     (staging / filename).write_bytes(encoded)
                     manifest_lines.append(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
-                except AtifExportError as exc:
+                    images.files.update(row_images.files)
+                except (AtifExportError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+                    if diagnostic:
+                        reason = str(exc) if isinstance(exc, AtifExportError) else type(exc).__name__
+                        manifest_lines.append(
+                            json.dumps({"line": line_no, "conversion": {"status": "failed", "reasons": [reason]}})
+                        )
+                        continue
+                    if not isinstance(exc, AtifExportError):
+                        raise
                     message = str(exc)
                     row_errors.append(
                         message if message.startswith(f"line {line_no}") else f"line {line_no}: {message}"
@@ -1308,7 +1571,7 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
             raise AtifExportError(f"ATIF export rejected {len(row_errors)} row(s):\n{details}")
         if not manifest_lines:
             raise AtifExportError("Rollouts file contains no records")
-        if len(agent_names) != 1:
+        if not diagnostic and len(agent_names) != 1:
             raise AtifExportError(
                 "Strict ATIF export requires one agent_ref.name per file because --agent-version is batch-scoped"
             )
@@ -1324,7 +1587,7 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
 
     return AtifExportResult(
         output_dirpath=output,
-        trajectory_count=len(manifest_lines),
+        trajectory_count=len(keys),
         manifest_fpath=output / "manifest.jsonl",
         image_count=len(images.files),
     )

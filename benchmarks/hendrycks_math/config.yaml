@@ -15,6 +15,7 @@ hendrycks_math_math_with_judge_simple_agent:
       datasets:
       - name: hendrycks_math
         type: benchmark
+        taskset: hendrycks_math
         jsonl_fpath: benchmarks/hendrycks_math/data/hendrycks_math_benchmark.jsonl
         prompt_config: benchmarks/prompts/generic/math.yaml
         prepare_script: benchmarks/hendrycks_math/prepare.py

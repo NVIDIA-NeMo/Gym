@@ -24,9 +24,7 @@ test set is one profile; all four are prepared by default (49,297 rows, about 15
 - Metrics, published as `audio/<profile>/pass@1/<key>` and, for each language pair such as `ara-eng`,
   `audio/<profile>-<pair>/pass@1/<key>`. `wer` is the mixed error rate (pooled edit counts, stored under the `wer`
   key, so it is not a word error rate) and `cer` a parallel character error rate over every row, computed after
-  lowercasing and removing punctuation (`lower_nopunct`). `no_answer` is the share of empty generations divided by two:
-  the half-rate scaling convention that the audio benchmarks inherit (the base counter increments once per empty
-  answer, and no second increment exists). The overall number pools language pairs of very different sizes; compare
+  lowercasing and removing punctuation (`lower_nopunct`). `no_answer` is the share (%) of empty generations. The overall number pools language pairs of very different sizes; compare
   per pair. Keys of each group, exactly as returned:
   `num_entries`, `avg_tokens`, `no_answer`, `correct`, `success_rate`,
   `wer`, `substitutions`, `insertions`, `deletions`, `ref_words`, `wer_macro`,

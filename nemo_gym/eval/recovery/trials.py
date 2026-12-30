@@ -41,6 +41,7 @@ from nemo_gym.core.failure_kinds import (
 )
 from nemo_gym.core.failure_records import FailureBoundary, FailureEvent
 from nemo_gym.core.outcome_policy import is_policy_counted_zero
+from nemo_gym.data.tasks.harbor.materialize import ENVIRONMENT_SERVER_IMPL as HARBOR_ENVIRONMENT_SERVER
 from nemo_gym.eval.recovery.decision import (
     FAILURE_CLASS,
     FAILURE_EVENTS,
@@ -69,6 +70,7 @@ from nemo_gym.eval.recovery.grading import (
 from nemo_gym.eval.recovery.policy import (
     _policy_evidence,
 )
+from nemo_gym.rollouts.health.checks import _is_failed
 from nemo_gym.rollouts.rollout_recovery import applied_failure_class as _applied_class
 from nemo_gym.rollouts.rollout_recovery import failure_stage as _policy_stage
 
@@ -228,7 +230,9 @@ def _observed_trial_operations(
     Recovered grading attempts are reported separately and do not count toward the trial-health threshold;
     every failed attempt must join the same completed, result-bound grading dependency. A policy request retried
     inside one completed operation is recovered the same way (``policy_recovery`` receives its counts): each failed
-    attempt is an event of that operation and of the row, and the answer is the final attempt's.
+    attempt is an event of that operation and of the row, and the answer is the final attempt's. So is a policy
+    request refused for length and answered after an output-budget refit in the same call (``_refitted_refusal``),
+    though it is not counted in ``policy_recovery``.
     """
     classification = decision_classification(decision, classification)
     decision = _health_view(decision)
@@ -245,7 +249,10 @@ def _observed_trial_operations(
         != trial_population(decision)
     ):
         return False
-    rows = collected.results
+    excluded = set(decision.identities.get(IdentityState.EXCLUDED.value, []))
+    rows = (
+        [row for row in collected.results if _identity(row) not in excluded] if collected.results is not None else None
+    )
     expected = set(decision.identities.get(IdentityState.SCORED.value, []))
     if rows is None or len(rows) != len(expected) or {_identity(row) for row in rows} != expected:
         return False
@@ -704,6 +711,28 @@ def _observed_trial_operations(
             if valid_grade:
                 recovered["judge_recovered_attempts"] += len(used)
                 recovered["judge_recovered_operations"] += failed_operations
+            return True
+        refitted = None if judge or not _policy_call(row, call) else _refitted_refusal(call)
+        if refitted is not None:
+            # A policy request refused for length and answered after an output-budget refit in this same call.
+            identity = (meta["model_ref"]["type"], meta["model_ref"]["name"], meta["response_id"])
+            op_ids = {operation["operation_id"] for operation in operations}
+            attempt_ids = {operation["final_attempt_id"] for operation in operations}
+            if (
+                not all(nonempty(value) for value in (call["model_call_id"], *identity))
+                or call["model_call_id"] in populations[0]
+                or identity in populations[1]
+                or op_ids & populations[2]
+                or attempt_ids & populations[4]
+                or any(event_already_registered(key) for key in refitted[1])
+            ):
+                return False
+            populations[0].add(call["model_call_id"])
+            populations[1].add(identity)
+            populations[2].update(op_ids)
+            populations[4].update(attempt_ids)
+            recovered_events.update(refitted[1])
+            # Not a retry in one operation: the run's counters never count a refit (``output_budget_refits`` does).
             return True
         if len(operations) != 1:
             return False
@@ -1238,6 +1267,76 @@ def _policy_call(row: Mapping[str, Any], call: Any) -> bool:
     return not isinstance(policy, str) or (isinstance(model, dict) and model.get("name") == policy)
 
 
+def _refitted_refusal(call: Any) -> tuple[str, dict[str, dict]] | None:
+    """The context-length refusal a model call recovered by resending with a lower output budget, or None.
+
+    A model server may answer a request the engine refused for length (HTTP 400) by lowering its output budget to fit
+    and sending it again under the same model call (``output_budget_refit``), counting the prompt with one more
+    operation first when the refusal does not state it and once after the answer when its token IDs lack the prompt's.
+    The refusal is recovered only when the call records exactly that: its first operation failed once with its only
+    event, an HTTP 400 request error, every later operation completed in one attempt, the call answered, and the refit
+    lowered the budget below both the requested budget and the window. Returns the refused operation's id and its
+    event, keyed by event id.
+    """
+    meta = call.get("response_metadata") if isinstance(call, dict) else None
+    refit = meta.get("output_budget_refit") if isinstance(meta, dict) else None
+    if not isinstance(refit, dict):
+        return None
+    operations, report = meta.get("model_operations"), meta.get("failure_report")
+    events = report.get("events") if isinstance(report, dict) else None
+    numbers = [refit.get(key) for key in ("requested_max_tokens", "window", "applied_max_tokens")]
+    if (
+        any(type(number) is not int for number in numbers)
+        or not 0 < numbers[2] < min(numbers[:2])
+        or meta.get("status_code") != 200
+        or not (
+            meta.get("response_status") == "completed"
+            or (
+                meta.get("dialect") == "chat"
+                and meta.get("response_status") is None
+                and meta.get("finish_reason") == "stop"
+            )
+        )
+        or meta.get("error_category") is not None
+        or not isinstance(operations, list)
+        or len(operations) not in (2, 3, 4)
+        or not all(isinstance(operation, dict) for operation in operations)
+        or not isinstance(events, dict)
+        or len(events) != 1
+        or report.get("failure_id") is not None
+        or report.get("omitted") is not False
+    ):
+        return None
+    ((event_id, event),) = events.items()
+    first, later = operations[0], operations[1:]
+    ids = [operation.get(key) for key in ("operation_id", "final_attempt_id") for operation in operations]
+    expected = {
+        "event_id": event_id,
+        "boundary": "model",
+        "operation": "model_request",
+        "operation_id": first.get("operation_id"),
+        "attempt_id": first.get("final_attempt_id"),
+        "cause_id": None,
+        "failure_kind": MODEL_REQUEST_ERROR,
+        "http_status": 400,
+    }
+    if (
+        not all(isinstance(value, str) and value.strip() for value in (*ids, event_id))
+        or len(set(ids)) != len(ids)
+        or (first.get("outcome"), first.get("failure_id")) != ("failed", event_id)
+        or any((operation.get("outcome"), operation.get("failure_id")) != ("completed", None) for operation in later)
+        or any(
+            type(operation.get(key)) is not int or operation[key] != count
+            for operation in operations
+            for key, count in (("http_attempts", 1), ("transport_failures", 0))
+        )
+        or not isinstance(event, dict)
+        or any(event.get(key) != value for key, value in expected.items())
+    ):
+        return None
+    return first["operation_id"], {event_id: event}
+
+
 def _last_captured_call(calls: list) -> Any:
     """The call a rollout ended on, for an agent whose invocations reference none of its calls.
 
@@ -1442,6 +1541,7 @@ def _verification_owner(row: Mapping[str, Any], servers: Mapping[str, Any]) -> s
     The environment owns a session's verification. An agent reference on a compatibility result must agree with
     a declared primary agent; without one, its explicit reference retains its existing attribution.
     An agent that grades its own rollouts names itself when neither configuration binds a resources server.
+    A Harbor environment server binds none and runs the task's own verifier itself, so it names itself.
     """
     environment_name = row.get("_ng_environment_server")
     environment = servers.get(environment_name) if isinstance(environment_name, str) else None
@@ -1466,6 +1566,8 @@ def _verification_owner(row: Mapping[str, Any], servers: Mapping[str, Any]) -> s
         return None
     owner = environment.get("resources_server")
     if owner is None:
+        if environment.get("implementation") == HARBOR_ENVIRONMENT_SERVER:
+            return environment_name
         if reference is None:
             return None
         owner = agent.get("resources_server")
@@ -1479,8 +1581,9 @@ def _verifier_recorded(verifier: Any, row: Mapping[str, Any], resources_server: 
     """Whether the row's verifier saved its own grading record for it, in place of a recorded grading operation.
 
     The shared verify path records it only for a verify execution that completed without asking any model. It must
-    name the row's resources server (or the agent, for an agent that verifies its own rollouts), carry the saved score with a ``scored`` verdict and bind the saved response and
-    score. A verifier that recorded a grading operation or owns a model call is judged by those, never by the record.
+    name the row's resources server (or the agent, for an agent that verifies its own rollouts, or the Harbor
+    environment server, which runs the task's own verifier), carry the saved score with a ``scored`` verdict and
+    bind the saved response and score. A verifier that recorded a grading operation or owns a model call is judged by those, never by the record.
     """
     record = verifier.get("grading_record") if isinstance(verifier, dict) else None
     binding, reward = row.get("_ng_collected_grading_binding"), row.get("reward")
@@ -1560,8 +1663,12 @@ def _health_view(decision: RecoveryDecision) -> RecoveryDecision:
 
 def trial_population(decision: RecoveryDecision) -> int:
     """The trial denominator: every expected trial, including repeats, failed and missing ones, less the rows an
-    accepted partial stage omitted (no trial: reported separately, never in a numerator or denominator)."""
-    return decision.expected - decision.counts.get(IdentityState.OMITTED, 0)
+    accepted partial stage omitted and results explicitly excluded by benchmark policy. Both are reported separately."""
+    return (
+        decision.expected
+        - decision.counts.get(IdentityState.OMITTED, 0)
+        - decision.counts.get(IdentityState.EXCLUDED, 0)
+    )
 
 
 def trial_counts(
@@ -1719,16 +1826,29 @@ def _cut_off(row: Mapping[str, Any]) -> bool:
     )
 
 
+def _environment_verified(row: Mapping[str, Any], collected: CollectedEvidence) -> bool:
+    """Whether the row's verification owner (``_verification_owner``) is its own environment server: a Harbor
+    environment server, whose verifier is the task's test script run against the sandbox the agent left. It grades
+    that state whatever the final answer says, so an empty answer cut at the agent's time limit is graded too."""
+    provenance = (collected.quality or {}).get("provenance")
+    servers = provenance.get("servers") if isinstance(provenance, dict) else None
+    environment = row.get("_ng_environment_server")
+    return (
+        isinstance(servers, dict) and isinstance(environment, str) and _verification_owner(row, servers) == environment
+    )
+
+
 def _recorded_grade(row: Mapping[str, Any], collected: CollectedEvidence | None) -> bool:
     """Whether the row's reward came from a recorded grade: completed grading operations, the verifier's own grading
     record, or a saved grading artifact (``GRADING_ARTIFACTS``). The model's own failed answer is not one."""
     return (
         _graded(row)
         # A shared record also covers an early zero returned for an empty answer; unlike an explicit grading
-        # operation, its completion alone does not show that an incomplete, text-free answer was judged.
+        # operation, its completion alone does not show that an incomplete, text-free answer was judged. A record of
+        # the environment server's own verifier does (``_environment_verified``): it grades the sandbox, not the text.
         or (
             collected is not None
-            and not (_incomplete_answer(row) and _empty_answer(row))
+            and (not (_incomplete_answer(row) and _empty_answer(row)) or _environment_verified(row, collected))
             and _recorded_by_verifier(row, collected)
         )
         or grading_artifact(row) is not None
@@ -1932,10 +2052,12 @@ def _observed_incomplete_answer(row: Mapping[str, Any]) -> bool:
     )
 
 
-def _row_recovered_attempts(row: Mapping[str, Any]) -> list[tuple[str, dict[str, dict]]]:
+def _row_recovered_attempts(row: Mapping[str, Any], *, refits: bool = True) -> list[tuple[str, dict[str, dict]]]:
     """The row's recovered model attempts, by the completed operation that recovered them (``recovered_attempt_joins``).
 
-    Each entry is an operation id and its failure events, keyed by event id, from one answered call of the row.
+    Each entry is an operation id and its failure events, keyed by event id, from one answered call of the row. For a
+    policy call recovered by an output-budget refit (``_refitted_refusal``), it is the refused operation and its event;
+    ``refits=False`` leaves those out.
     """
 
     def nonempty(value: Any) -> bool:
@@ -1948,6 +2070,21 @@ def _row_recovered_attempts(row: Mapping[str, Any]) -> list[tuple[str, dict[str,
     found: list[tuple[str, dict[str, dict]]] = []
     seen: set[str] = set()
     for call in calls if isinstance(calls, list) else []:
+        refitted = _refitted_refusal(call) if _policy_call(row, call) else None
+        if refitted is not None:
+            op_id, owned = refitted
+            if op_id not in seen and all(
+                key not in saved
+                or (
+                    isinstance(saved[key], dict)
+                    and all(saved[key].get(name) == value for name, value in event.items())
+                )
+                for key, event in owned.items()
+            ):
+                seen.add(op_id)
+                if refits:
+                    found.append((op_id, owned))
+            continue
         meta = call.get("response_metadata") if isinstance(call, dict) else None
         report = meta.get("failure_report") if isinstance(meta, dict) else None
         events = report.get("events") if isinstance(report, dict) else None
@@ -1960,8 +2097,7 @@ def _row_recovered_attempts(row: Mapping[str, Any]) -> list[tuple[str, dict[str,
             or not isinstance(operations, list)
             or type(status) is not int
             or not 200 <= status < 400
-            or meta.get("error_category")
-            or meta.get("response_status") in ("failed", "error", "cancelled")
+            or _is_failed(meta | {"has_response": call.get("has_response")})
         ):
             continue
         for operation in operations:
@@ -2087,7 +2223,8 @@ def recovered_attempt_joins(decision: RecoveryDecision, collected: CollectedEvid
     for row in (collected.results or []) if collected is not None else []:
         if _identity(row) not in scored:
             continue
-        for op_id, owned in _row_recovered_attempts(row):
+        # The run's counters never count a refit, so none stands in for a recovered attempt they count.
+        for op_id, owned in _row_recovered_attempts(row, refits=False):
             ids = {event["attempt_id"] for event in owned.values()}
             if op_id in operations_seen or events_seen & set(owned) or attempts_seen & ids:
                 continue

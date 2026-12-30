@@ -35,6 +35,7 @@ hle_equivalence_llm_judge_simple_agent:
       datasets:
       - name: hle
         type: benchmark
+        taskset: hle
         jsonl_fpath: benchmarks/hle/data/hle_benchmark.jsonl
         prompt_config: benchmarks/hle/prompts/default.yaml
         prepare_script: benchmarks/hle/prepare.py

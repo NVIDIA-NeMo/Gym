@@ -67,6 +67,15 @@ and grades the final answer with an LLM judge:
 | `configs/browsecomp_opencode.yaml` | `browsecomp_opencode_agent`, an `opencode_agent` | `single_agent_turn_legacy` seeds the Resources Server, which starts the sandbox, stages the OpenCode plugins in it and lends it to the agent's session. After the session closes, `/verify` reads how the run ended from the plugins' log and stops the sandbox before grading; `/close_session` then fences the session, and releases the sandbox if verify did not run |
 | `configs/browsecomp_opencode_legacy_agent.yaml` | `opencode_sandboxed_search_agent`, the deprecated `opencode_sandboxed_agent` | A `legacy_agent` relay calls the agent's own `/run`, which seeds the Resources Server, runs OpenCode in the sandbox it gets back, and calls `/verify` |
 
+The session preset is a catalog entry of its own, `browsecomp/builtin_search`
+([`builtin_search/manifest.yaml`](builtin_search/manifest.yaml)), and files its results under that taskset. The
+environment grants it no tools: OpenCode searches with its built-in web search, and the `opencode_search` Resources
+Server's judge grades the answer. `browsecomp`'s research agent uses the BrowseComp Resources Server's search tools and
+judge instead, so the two are not one measurement. `gym list benchmarks` lists the preset as
+`browsecomp/builtin_search`; `--benchmark browsecomp/configs/browsecomp_opencode` still selects it. The deprecated relay
+preset runs the same questions, sandbox, search and grading, so both presets now report under
+`browsecomp/builtin_search`, not under `browsecomp`, whose own config uses another verifier, judge and search.
+
 `configs/browsecomp_opencode.yaml` was the relay preset until the session preset took its name. A launcher, overlay or
 training config that composes it for the relay must now name `configs/browsecomp_opencode_legacy_agent.yaml`, and a
 command that selects it with `--benchmark browsecomp/configs/browsecomp_opencode` must use

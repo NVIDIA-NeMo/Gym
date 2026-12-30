@@ -14,6 +14,8 @@ from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
+    AGENT_TIMEOUT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     PROVIDER_UNAVAILABLE,
@@ -257,6 +259,14 @@ def test_an_incomplete_acknowledgement_is_not_a_completed_submission(field):
         _response(status="incomplete", incomplete_details={"reason": "max_output_tokens"}),
         _response(status="failed", metadata={**_outcome(AGENT_LIMIT), "stop_reason": "max_turns"}),
         _response(status="failed", metadata={**_outcome(AGENT_LIMIT), "stop_reason": "wall_time"}),
+        # A failed response that names the time limit and carries no error is the agent's own limit as well.
+        _response(status="failed", metadata={**_outcome(AGENT_TIMEOUT), "stop_reason": "wall_time"}),
+        _response(status="incomplete", metadata={**_outcome(AGENT_TIMEOUT), "stop_reason": "wall_time"}),
+        _response(
+            status="incomplete",
+            metadata=_outcome(MODEL_OUTPUT_LIMIT),
+            incomplete_details={"reason": "max_output_tokens"},
+        ),
         _failed_compaction(),
     ],
 )
@@ -291,6 +301,13 @@ def test_content_filter_does_not_override_explicit_failure_metadata(metadata):
         _response(status="incomplete", metadata={"stop_reason": "wall_time"}, error={"code": "server_error"}),
         _response(status="failed"),
         _response(status="failed", metadata=_outcome(AGENT_LIMIT)),
+        # The time limit with an error, or without the stop reason, is not evidence of a no-answer.
+        _response(status="failed", metadata=_outcome(AGENT_TIMEOUT)),
+        _response(
+            status="failed",
+            metadata={**_outcome(AGENT_TIMEOUT), "stop_reason": "wall_time"},
+            error={"code": "server_error"},
+        ),
         _response(status="failed", metadata=_outcome(MODEL_TRANSPORT_ERROR)),
         _response(status="failed", metadata=_outcome(PROVIDER_UNAVAILABLE)),
         _response(status="failed", metadata=_outcome(MODEL_REQUEST_ERROR, status_code=400)),
