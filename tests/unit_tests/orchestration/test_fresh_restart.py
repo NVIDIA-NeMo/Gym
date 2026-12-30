@@ -267,3 +267,37 @@ def test_a_fresh_restart_with_unknown_accounting_is_still_refused(tmp_path, slur
         recover(*_handle(job_dir), max_walltime="08:00:00", walltime_reason="the node failed during startup")
     assert not (slurm_bin / "env").exists() and (job_dir / "job.sh").read_text() == script
     assert (job_dir / ".gym_chain_incomplete").read_text() == marker
+
+
+def test_a_refused_fresh_restart_puts_the_unknown_accounting_marker_back(tmp_path, slurm_bin):
+    from nemo_gym.orchestration.submit import recover
+
+    job_dir = _requeued_before_inventory(tmp_path, slurm_bin, first="100|NODE_FAIL|900|0\n")
+    raise_walltime = {"max_walltime": "08:00:00", "walltime_reason": "the node failed during startup"}
+    sbatch = (slurm_bin / "sbatch").read_text()
+    (slurm_bin / "sbatch").write_text("#!/bin/bash\necho 'sbatch: error: Batch job submission failed'; exit 1\n")
+    refused = recover(*_handle(job_dir), **raise_walltime)
+    assert (refused.ok, refused.job_id) == (False, None)
+    assert (job_dir / ".gym_chain_incomplete").read_text() == _REQUEUE_MARKER
+
+    # The next attempt checks the records again: without the first allocation's record it is refused.
+    (slurm_bin / "sbatch").write_text(sbatch)
+    complete = (slurm_bin / "accounting").read_text()
+    (slurm_bin / "accounting").write_text(complete.replace("100|NODE_FAIL|900|0\n", ""))
+    with pytest.raises(RuntimeError, match="allocation accounting is unknown"):
+        recover(*_handle(job_dir), **raise_walltime)
+    assert not (slurm_bin / "env").exists()
+
+    (slurm_bin / "accounting").write_text(complete)
+    out = recover(*_handle(job_dir), **raise_walltime)
+    assert (out.ok, out.dispatched) == (True, "fresh-restart"), out.decision.reason
+
+
+def test_a_refused_fresh_restart_leaves_no_marker_where_there_was_none(tmp_path, slurm_bin):
+    from nemo_gym.orchestration.submit import recover
+
+    job_dir = _cut_before_inventory(tmp_path, slurm_bin)
+    (slurm_bin / "sbatch").write_text("#!/bin/bash\necho 'sbatch: error: Batch job submission failed'; exit 1\n")
+    out = recover(*_handle(job_dir), max_walltime="08:00:00", walltime_reason="startup takes longer than 4 h")
+    assert (out.ok, out.job_id) == (False, None)
+    assert not (job_dir / ".gym_chain_incomplete").exists()

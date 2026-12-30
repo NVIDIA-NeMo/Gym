@@ -793,8 +793,15 @@ class ChainRecovery:
                 budget_update = [f"python3 -c {shlex.quote(update)} || fail 'cannot preserve accounted walltime'"]
             restart_note = (
                 [
+                    # The exit trap puts the marker back unless the job was queued: a refused restart must not leave
+                    # its note in place of an unknown-accounting marker, which a later attempt has to check again.
+                    "if [ -e .gym_chain_incomplete ]; then "
+                    "_gym_marker=$(cat .gym_chain_incomplete) || fail 'cannot read the chain marker'; "
+                    '_gym_restore_marker() { [[ "$_gym_submit_confirmed" == 1 ]] || '
+                    "printf '%s\\n' \"$_gym_marker\" > .gym_chain_incomplete; }; else "
+                    '_gym_restore_marker() { [[ "$_gym_submit_confirmed" == 1 ]] || rm -f .gym_chain_incomplete; }; fi',
                     f"printf '%s\\n' {shlex.quote(self._fresh_restart_note(config, record, max_walltime))} "
-                    "> .gym_chain_incomplete || fail 'cannot record the fresh restart'"
+                    "> .gym_chain_incomplete || fail 'cannot record the fresh restart'",
                 ]
                 if fresh_restart
                 else []
@@ -821,9 +828,9 @@ class ChainRecovery:
                         "> .gym_chain_incomplete || return; fi; "
                         f"rm -f {_RESUBMIT_LOCK}; }}",
                         "_gym_restore_repin() { :; }; _gym_restore_extension() { :; }; _gym_restore_operator() { :; }; "
-                        "_gym_restore_attempts() { :; }; _gym_restore_rerun_masked() { :; }",
+                        "_gym_restore_attempts() { :; }; _gym_restore_rerun_masked() { :; }; _gym_restore_marker() { :; }",
                         "trap '_gym_restore_operator; _gym_restore_extension; _gym_restore_attempts; "
-                        "_gym_restore_rerun_masked; _gym_restore_repin; "
+                        "_gym_restore_rerun_masked; _gym_restore_repin; _gym_restore_marker; "
                         "_gym_release_resubmit_lock' EXIT",
                         # --all: without it squeue does not list jobs, ours included, in a hidden partition.
                         "workdirs=$(squeue --me --all --noheader --format=%Z) || fail 'squeue failed'",
@@ -903,7 +910,7 @@ class ChainRecovery:
                                 f"printf '%s\\n' {shlex.quote(REQUEUE_RECONCILED_NOTE)} > .gym_chain_incomplete "
                                 "|| fail 'cannot record the reconciled accounting'"
                             ]
-                            if reconciled
+                            if reconciled and not fresh_restart
                             else []
                         ),
                         *operator_commands,
