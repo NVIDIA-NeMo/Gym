@@ -16,6 +16,7 @@
 import getpass
 import hashlib
 import json
+import logging
 import math
 import re
 import shlex
@@ -68,6 +69,8 @@ from nemo_gym.orchestration.jobs import (
 )
 from nemo_gym.utils.decorators import experimental
 
+
+_LOG = logging.getLogger(__name__)
 
 _EXECUTORS = {
     SlurmComputeConfig: SlurmExecutor,
@@ -424,6 +427,22 @@ def _with_requested(outcome: RecoveryOutcome, options: dict[str, Any]) -> Recove
     return outcome.model_copy(update={"decision": decision})
 
 
+def _job_script_blocker(refusal: str, record: SubmissionRecord, pinned: str | None, installed: str | None) -> str:
+    """One sentence on why the saved job.sh cannot be queued: the refusal, the three Gym commits involved and the
+    supported way on."""
+    text = (
+        f"the saved job.sh cannot be queued by this launcher: {refusal} (job.sh was rendered by Gym "
+        f"{record.gym_commit or '(commit not recorded)'}, the run is pinned at Gym {pinned or '(no pin)'}, this "
+        f"launcher is Gym {installed or '(commit unknown)'})"
+    )
+    if pinned is not None and installed is not None and re.fullmatch(r"[0-9a-f]{40}", installed):
+        return (
+            f"{text}; recover with --repin {installed} --repin-reason TEXT to render job.sh again with this "
+            "launcher and keep the spent budgets, or submit a new run"
+        )
+    return f"{text}; submit a new run"
+
+
 def _spinup_timeout_raise(seconds: int | None, reason: str | None) -> dict[str, Any]:
     """The executor keywords of a spin-up timeout raise, none without one, so executors that predate it work."""
     if seconds is None:
@@ -614,6 +633,17 @@ def _recover(
     # A run pinned at another commit is planned with the installed Gym's rules; its pin moves only when it must.
     pinned = executor.gym_pin(record) if repin is None else None
     installed = executor.installed_commit() if pinned is not None else None
+    # Metadata only, before the slow evidence read: the saved job.sh a resubmit would queue as it is. A repin or a
+    # walltime, unsafe-resume or spin-up raise renders job.sh again, and the resubmit checks the new one.
+    script_blocker = None
+    check_script = getattr(executor, "job_script_refusal", None)  # executors that predate the check skip it
+    if check_script is not None and all(
+        option is None for option in (repin, max_walltime, unsafe_resume_reason, server_spinup_timeout_seconds)
+    ):
+        refusal = check_script(record, benchmark, extend_retries=extend_retries)
+        if refusal is not None:
+            script_blocker = _job_script_blocker(refusal, record, pinned, executor.installed_commit())
+            _LOG.warning("%s", script_blocker)
     pin_plan: dict[str, Any] | None = None
     if (
         pinned is not None
@@ -664,6 +694,25 @@ def _recover(
             ok=False,
             dispatched=None,
             gate_task={**gate_task, "status": "FAILED", "errors": [*gate_task["errors"], pin_plan["reason"]]},
+            mlflow=mlflow,
+            pin_plan=pin_plan,
+        )
+    if script_blocker is not None and repin is None and decision.action == RecoveryAction.RESUBMIT:
+        if not inspect_only:
+            # Refused as the resubmit would refuse it, before its lock is taken.
+            raise RuntimeError(script_blocker)
+        # The plan cannot be queued with the saved job.sh, so inspect reports a stop.
+        refused = decision.model_copy(
+            update={
+                "action": RecoveryAction.STOP,
+                "reason": f"{script_blocker} (recovery would resubmit: {decision.reason})",
+            }
+        )
+        return RecoveryOutcome(
+            decision=refused,
+            ok=False,
+            dispatched=None,
+            gate_task={**gate_task, "status": "FAILED", "errors": [*gate_task["errors"], script_blocker]},
             mlflow=mlflow,
             pin_plan=pin_plan,
         )
