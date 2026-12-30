@@ -1435,6 +1435,7 @@ def _sandbox_error(error):
     return opensandbox_failure(operation="command status", sandbox_id="test", **details[error])
 
 
+@pytest.mark.parametrize("graded", [True, False])
 @pytest.mark.parametrize("cleanup_fails", [True, False])
 @pytest.mark.parametrize("retry", [False, True])
 @pytest.mark.parametrize(
@@ -1443,13 +1444,14 @@ def _sandbox_error(error):
     + [("working", error) for error in ("credentials", "protocol", "one_timeout", "untyped")],
 )
 async def test_a_trial_that_lost_its_sandbox_is_graded_as_left_unless_the_run_retries_it(
-    fixture, monkeypatch, tmp_path, agent, error, retry, cleanup_fails
+    fixture, monkeypatch, tmp_path, agent, error, retry, cleanup_fails, graded
 ):
-    """The agent's command is lost, and the verifier still grades what is in the sandbox.
+    """The agent's command is lost, and the verifier still grades what is in the sandbox, if it can.
 
     For an agent that was still working that grade is the result, unless the run asks for a retry. An agent that had
     ended (on a model-server error, say) or that may never have started leaves an infrastructure failure, and so does
-    a failed request that does not show the sandbox was lost.
+    a failed request that does not show the sandbox was lost. Without a grade, only the agent that was still working
+    runs again: an answer it had submitted is never replaced.
     """
     from nemo_gym.core import FailureReportRow
     from responses_api_agents.miniswe_sandboxed_agent.harness import MiniSWEHarness
@@ -1479,16 +1481,21 @@ async def test_a_trial_that_lost_its_sandbox_is_graded_as_left_unless_the_run_re
         return actual
 
     monkeypatch.setattr(module, "MiniSWEHarness", harness)
+    if not graded:
+        f.grade.side_effect = RuntimeError("the sandbox is gone")
     row = (await f.agent.run(f.request, f.body)).model_dump(mode="json")
     decision, store, _ = await persist_producer_result(tmp_path / "persisted", monkeypatch, row)
 
-    assert row["reward"] == 0.75 and row["termination"]["reason"] == "infrastructure_error"
+    assert row["evaluation_completed"] is (graded and not (retry and row.get("sandbox_lost_mid_run") is True))
+    assert row["reward"] == (0.75 if graded else 0.0) and row["termination"]["reason"] == "infrastructure_error"
     operations = {event["operation"] for event in row[FailureReportRow.EVENTS].values()}
     assert "harness.run" in operations, "the lost sandbox stays on the row"
     if agent != "working" or error != "lost":
         assert "sandbox_lost_mid_run" not in row and row["_ng_failure_class"] == "infrastructure_error"
         assert row[FailureReportRow.FAILURE_ID] in row[FailureReportRow.EVENTS]
-        assert decision.action.value == "stop" and len(store.failures()) == 1
+        # Only an ungraded agent that left no trajectory has no answer to keep.
+        no_answer = agent == "unknown" and not graded
+        assert decision.action.value == ("resubmit" if no_answer else "stop") and len(store.failures()) == 1
         assert "scored" not in decision.counts and store.selected("success") == []
         return
     assert row["sandbox_lost_mid_run"] is True
@@ -1497,6 +1504,9 @@ async def test_a_trial_that_lost_its_sandbox_is_graded_as_left_unless_the_run_re
         assert "failed while the agent was working" in row["failure_reason"]
         assert decision.action.value == "resubmit" and len(store.pending()) == 1
         assert store.failures()[0]["_ng_attempt_index"] == 0, "each failed attempt is saved with its number"
+        return
+    if not graded:
+        assert decision.action.value == "resubmit" and len(store.pending()) == 1
         return
     assert row["evaluation_completed"] is True and row["mask_sample"] is False
     assert row["infrastructure_error"] is None and "_ng_failure_class" not in row

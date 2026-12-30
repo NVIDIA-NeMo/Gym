@@ -29,6 +29,7 @@ driver step, cancels both when the job finished the run.
 
 import logging
 
+from nemo_gym.artifacts.run_files import JOB_ALLOCATIONS_NAME, JOB_CHAIN_NAME
 from nemo_gym.core.failure_kinds import (
     COLLECTION_RESUME_REFUSED,
     DRIVER_INSTALL_FAILED,
@@ -68,7 +69,6 @@ logger = logging.getLogger(__name__)
 _JOB_SCRIPT_NAME = "job.sh"
 # The first line of the prologue, so a resubmit can tell a resumable job.sh from one without the chain.
 PROLOGUE_MARKER = "# --- Auto-resume chain ---"
-JOB_CHAIN_NAME = ".gym_job_chain"
 # Written by a segment that restarted the run fresh after a server failed to start before any rollout was saved,
 # named by that segment's job id: the next segment restarts it no more, so one such restart is the bound.
 FRESH_RESTART_MARKER_NAME = ".gym_fresh_restart"
@@ -101,11 +101,10 @@ REQUEUE_SETTLE_BOUND_S = 300
 ADMISSION_PROGRESS_INTERVAL_S = 300
 # The sacct fields of every incarnation of every allocation of a chain (see recovery.chain_accounting).
 CHAIN_ACCOUNTING_FORMAT = "JobIDRaw,State,ElapsedRaw,Restarts"
-# Appended in the job dir: one JSON row per allocation incarnation of the run's jobs (chain segments, follow-ups and
+# Appended to JOB_ALLOCATIONS_NAME: one JSON row per allocation incarnation of the run's jobs (segments, follow-ups and
 # sentinels), from sacct, for GPU-hour accounting. Each job records every incarnation that has ended, and a job that
 # ends without a successor to record it (a stop, a complete run, an idle sentinel) also records its own as of its exit
 # (``"ended": false``).
-JOB_ALLOCATIONS_NAME = "job-allocations.jsonl"
 # Read with SLURM_TIME_FORMAT=%s, so Start and End are Unix seconds.
 JOB_ALLOCATIONS_FORMAT = "JobIDRaw,State,Start,End,ElapsedRaw,NNodes,NodeList,AllocTRES,Restarts"
 # Recording is best-effort: its sacct queries and the waits between them end within this many seconds.

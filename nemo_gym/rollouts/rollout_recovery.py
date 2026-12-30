@@ -78,6 +78,20 @@ from nemo_gym.utils.path_utils import (
 )
 
 
+def _lost_sandbox_ungraded(row: Mapping[str, Any]) -> bool:
+    """Whether the sandbox was lost while the agent was still working and nothing graded what the agent left.
+
+    The response saved with that failure is then only the transcript up to the loss: the files it produced were in the
+    sandbox. The agent server sets ``sandbox_lost_mid_run`` only when the agent recorded no exit status, so an agent
+    that had already submitted keeps its answer, even when its grading failed too.
+    """
+    return (
+        row.get("sandbox_lost_mid_run") is True
+        and row.get("evaluation_completed") is False
+        and failure_stage(row) == "agent"
+    )
+
+
 def has_saved_generation(row: Mapping[str, Any]) -> bool:
     """Recognize retained response data, including a completed response with empty output.
 
@@ -85,6 +99,7 @@ def has_saved_generation(row: Mapping[str, Any]) -> bool:
     one output item or a status: a producer finished it, even with no assistant text. A response object with no
     output and no status is a placeholder, for example from an agent that never ran. So is a response an agent
     marked with ``NG_NO_GENERATION_METADATA``: its empty assistant message was built without any generation.
+    So is the failed attempt's response when ``_lost_sandbox_ungraded``.
     """
     record = row.get("_ng_failure_record")
     failure = record.get("failure") if isinstance(record, Mapping) else None
@@ -98,6 +113,8 @@ def has_saved_generation(row: Mapping[str, Any]) -> bool:
         if stage == "agent" and answer.get("status") == "failed":
             continue
         if is_no_generation_placeholder(answer):
+            continue
+        if key == "_ng_failure_response" and _lost_sandbox_ungraded(row):
             continue
         output = answer.get("output")
         if not isinstance(output, list):
@@ -266,7 +283,7 @@ def saved_failure_classification(output: Path) -> FailureClassificationConfig:
         config = OmegaConf.to_container(OmegaConf.load(resolved), resolve=False)
         benchmark = config["driver"]["benchmarks"][job.name]
         resumable = benchmark.get("resumable")
-        if resumable is None:
+        if resumable is None or isinstance(resumable, bool):
             resumable = {}
         if not isinstance(resumable, Mapping):
             raise ValueError("resumable must be a mapping")
@@ -1249,6 +1266,27 @@ def _null_default_digests(identity: dict) -> dict[str, tuple[str, ...]]:
     return digests
 
 
+def _without_images_digests(value: Any) -> Any:
+    """``value`` without the ``images_digest`` of any taskset."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                {
+                    name: {k: v for k, v in taskset.items() if k != "images_digest"}
+                    if isinstance(taskset, dict)
+                    else taskset
+                    for name, taskset in item.items()
+                }
+                if key == "tasksets" and isinstance(item, dict)
+                else _without_images_digests(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_without_images_digests(item) for item in value]
+    return value
+
+
 # The normalized identity behind each configuration digest this process recorded (deterministic: digest of identity).
 _CONFIG_IDENTITIES: dict[str, dict] = {}
 
@@ -1353,18 +1391,22 @@ def _is_semantic(key: str) -> bool:
     return not _OPERATIONAL_SETTING.search(segments[-1])
 
 
-def _differing_keys(saved: Any, current: Any, prefix: str = "") -> list[str]:
-    """Dotted keys whose values differ between two identities; a list is one value."""
+def _differing_paths(saved: Any, current: Any, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
+    """Paths of the values that differ between two identities; a list is one value."""
     if isinstance(saved, dict) and isinstance(current, dict):
-        keys = []
+        paths = []
         for key in sorted(set(saved) | set(current), key=str):
-            dotted = f"{prefix}.{key}" if prefix else str(key)
+            path = (*prefix, str(key))
             if key not in saved or key not in current:
-                keys.append(dotted)
+                paths.append(path)
             else:
-                keys.extend(_differing_keys(saved[key], current[key], dotted))
-        return keys
-    return [] if saved == current else [prefix or "<root>"]
+                paths.extend(_differing_paths(saved[key], current[key], path))
+        return paths
+    return [] if saved == current else [prefix]
+
+
+def _dotted(path: tuple[str, ...]) -> str:
+    return ".".join(path) or "<root>"
 
 
 def _configuration_drift(
@@ -1381,8 +1423,49 @@ def _configuration_drift(
     if current.config_digest not in _CONFIG_IDENTITIES or _digest(identity) != saved.config_digest:
         return None
     # An identity an earlier Gym saved may hold credentials: compare on its credential-safe form.
-    keys = _differing_keys(_credential_safe(identity), _CONFIG_IDENTITIES[current.config_digest])
-    return [key for key in keys if _is_semantic(key)], [key for key in keys if not _is_semantic(key)]
+    saved_identity = _credential_safe(identity)
+    current_identity = _CONFIG_IDENTITIES[current.config_digest]
+    paths = _differing_paths(saved_identity, current_identity)
+
+    def semantic(path: tuple[str, ...]) -> bool:
+        # The images digest is compared only for a moved folder; an unmoved folder resumes as before.
+        if _is_taskset_field(path, "images_digest"):
+            return False
+        return _is_semantic(_dotted(path)) and not _is_moved_taskset_folder(path, saved_identity, current_identity)
+
+    return [_dotted(p) for p in paths if semantic(p)], [_dotted(p) for p in paths if not semantic(p)]
+
+
+def _is_taskset_field(path: tuple[str, ...], field: str) -> bool:
+    return len(path) >= 3 and path[-1] == field and path[-3] == "tasksets"
+
+
+def _is_moved_taskset_folder(path: tuple[str, ...], saved: Any, current: Any) -> bool:
+    """Whether ``path`` is a task-folder taskset's ``folder`` that moved while what it served stayed.
+
+    The folder is where the tasks were read, for example a per-job temporary Gym checkout. The digest of each task
+    and the digest of the pinned images the run starts pin what was served; a taskset without both keeps its folder
+    semantic.
+    """
+    if not _is_taskset_field(path, "folder"):
+        return False
+
+    def taskset(identity: Any) -> dict:
+        node = identity
+        for key in path[:-1]:
+            node = node.get(key) if isinstance(node, dict) else None
+        return node if isinstance(node, dict) else {}
+
+    before, after = taskset(saved), taskset(current)
+    digests, images = before.get("tasks"), before.get("images_digest")
+    return (
+        isinstance(digests, dict)
+        and bool(digests)
+        and all(isinstance(digest, str) and digest for digest in digests.values())
+        and digests == after.get("tasks")
+        and isinstance(images, str)
+        and images == after.get("images_digest")
+    )
 
 
 def _record_resume_drift(path: Path, saved: "RunManifest", current: "RunManifest", keys: list[str]) -> None:
@@ -1490,6 +1573,13 @@ class RunManifest(BaseModel):
             earlier = None
         if earlier is not None:
             legacy = {_digest(_without_null_defaults(earlier)): ()} | _legacy_config_digests(earlier, config) | legacy
+        for form in (identity, earlier):
+            # A run saved before tasksets recorded their images digest resumes as before when nothing else changed.
+            stripped = _without_images_digests(form)
+            if stripped != form:
+                legacy = (
+                    {_digest(_without_null_defaults(stripped)): ()} | _legacy_config_digests(stripped, config) | legacy
+                )
         _LEGACY_CONFIG_DIGESTS[config_digest] = _LEGACY_CONFIG_DIGESTS.get(config_digest, {}) | legacy
         manifest = cls(
             max_rollout_attempts=_get_max_rollout_attempts(),

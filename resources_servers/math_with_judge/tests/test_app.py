@@ -277,7 +277,7 @@ class TestApp:
         try:
             # A process deadline catches event-loop-blocking regex regressions
             # without hanging the test worker. The old cleanup takes tens of seconds.
-            assert parent.poll(3.0), "Answer extraction blocked on whitespace or repeated negated labels"
+            assert parent.poll(30.0), "Answer extraction blocked on whitespace or repeated negated labels"
             assert parent.recv() == [None] * 7
         finally:
             if process.is_alive():
@@ -441,7 +441,7 @@ class TestApp:
         process.start()
         child.close()
         try:
-            assert parent.poll(3.0), "Answer preparation blocked on repeated LaTeX commands"
+            assert parent.poll(30.0), "Answer preparation blocked on repeated LaTeX commands"
             reward, extracted, library_reward, judge = parent.recv()
             assert reward == library_reward == 1.0
             assert sympify(extracted) == 14

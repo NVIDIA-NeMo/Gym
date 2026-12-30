@@ -318,6 +318,7 @@ raise SystemExit(status)
         "model": "policy_model",
         "provider": "auto",
         "tools": {"tool_search": {"enabled": "off"}},
+        "plugins": {"enabled": ["gym-observer"]},
         "auxiliary": {
             "compression": {
                 "provider": "custom",
@@ -1019,6 +1020,7 @@ def test_delegated_child_records_the_delegate_task_call_that_spawned_it(tmp_path
         if invocation.get("parent_invocation_id") == "root"
     ]
     assert [child["spawned_by_tool_call_id"] for child in children] == ["call-delegate"]
+    assert output["observations"]["tools"][0].get("response_id") == "chatcmpl-parent-1"
 
 
 def test_worker_sends_gzip_to_model_server(tmp_path):

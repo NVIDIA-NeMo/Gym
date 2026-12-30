@@ -436,6 +436,19 @@ def test_log_sources_survive_the_manifest_bytes():
     assert restored.benchmarks[0].log_sources[1].instance == "node-1"
 
 
+def test_a_record_written_before_the_directory_fields_existed_still_loads_without_them():
+    names = ("bench_dir", "artifacts_dir", "otel_dir", "model_calls_dir", "exports_dir")
+    payload = json.loads(_record().dumps())
+    for benchmark in payload["benchmarks"]:
+        for name in names:
+            del benchmark[name]
+
+    restored = SubmissionRecord.load(payload)
+
+    assert restored.schema_version == SCHEMA_VERSION == 1
+    assert [getattr(restored.benchmarks[0], name) for name in names] == [None] * 5
+
+
 def test_a_record_written_before_log_sources_existed_still_loads_with_none():
     payload = json.loads(_with_log_sources(_record()).dumps())
     for benchmark in payload["benchmarks"]:
