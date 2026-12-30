@@ -46,7 +46,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Type, TypeVar
 
-from aiohttp import ClientConnectionError, ClientResponseError, ClientTimeout
+from aiohttp import ClientConnectionError, ClientPayloadError, ClientResponseError, ClientTimeout
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -253,7 +253,7 @@ def _is_retryable_judge_error(error: BaseException) -> bool:
     status = _judge_http_status(error)
     if status is not None:
         return status in _RETRYABLE_JUDGE_STATUSES or status >= 500
-    return isinstance(error, (TimeoutError, ClientConnectionError, ConnectionError))
+    return isinstance(error, (TimeoutError, ClientConnectionError, ClientPayloadError, ConnectionError))
 
 
 def _judge_retry_wait_s(attempt: int) -> float:
