@@ -108,7 +108,7 @@ A judge game without a verdict (output cut at its token cap, blocked by the prov
 
 `lmarena_v3` keeps the judge score when `0.5 < response length / reference length < 1.75`; otherwise it assigns zero. The reference length is the median length from reference models. For short references (at most 100 tokens), responses from 0 to 175 tokens are accepted.
 
-A response over that length limit that also has more than `judge_max_answer_tokens` tokens (200,000 for `lmarena_v3`, unset elsewhere) is not sent to the judge, which may not be able to read it. It scores zero in `win_rate`, as any response over the limit does, and also in `win_rate_no_SC` and `mean/reward`. The row is marked `answer_too_long_for_judge`.
+A response over that length limit that also has more than `judge_max_answer_tokens` tokens (200,000 for `lmarena_v3` and `lmarena_v4`, unset elsewhere) is not sent to the judge, which may not be able to read it. It scores zero in `win_rate`, as any response over the limit does, and also in `win_rate_no_SC` and `mean/reward`. The row is marked `answer_too_long_for_judge`.
 
 `lmarena_v2` instead uses fixed Bradley-Terry style coefficients and excludes `[[BB]]` from its `win_rate*` metrics.
 

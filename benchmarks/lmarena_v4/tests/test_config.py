@@ -70,6 +70,7 @@ def test_config_and_manifest_use_v4_dataset() -> None:
     assert list(arena.style_length_ratio_range) == [0.0, 1.75]
     assert arena.style_short_reference_max_tokens == 100
     assert arena.style_short_response_max_tokens == 175
+    assert arena.judge_max_answer_tokens == 200_000
     assert arena.judge_concurrency == 32
     assert "judge_verdict_format" not in arena
     assert "[[A>>B]]" in arena.judge_system_message

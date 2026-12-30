@@ -713,13 +713,14 @@ class TestArenaResourcesServer:
         )
         return ArenaResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
 
+    @mark.parametrize("category", ["lmarena_v3", "lmarena_v4"])
     @mark.parametrize("reference_tokens", [10, 500])
     async def test_an_answer_too_long_for_the_judge_scores_zero_and_is_not_a_failure(
-        self, config: ArenaResourcesServerConfig, reference_tokens
+        self, config: ArenaResourcesServerConfig, category, reference_tokens
     ):
         server = self._reference_length_server(config)
         request = self._make_verify_request("word " * 2000)
-        request.category = "lmarena_v3"
+        request.category = category
         request.style_reference_token_count = reference_tokens
 
         result = await server.verify(request)
@@ -730,7 +731,7 @@ class TestArenaResourcesServer:
         row = result.model_dump(mode="json")
         assert is_failed_rollout(row) is False
 
-        win = self._rollout("[[A>B]]", "[[B>A]]", reward=1.0, category="lmarena_v3")
+        win = self._rollout("[[A>B]]", "[[B>A]]", reward=1.0, category=category)
         win["style_reference_token_count"] = 10
         metrics = server.compute_metrics([[win], [row]])
         assert metrics["answer_too_long_for_judge_rate"] == approx(0.5)
