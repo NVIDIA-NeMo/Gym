@@ -32,7 +32,8 @@ The dataset is in preparation and the example data can be found in `data/example
 The sandbox runs each test in a fresh process with a per-test timer, 4 GiB `RLIMIT_DATA` and `RLIMIT_STACK`,
 and disabled destructive builtins.
 The stack limit cannot exceed the provider's hard limit. The overall deadline is
-`(time_limit + 1) * num_tests + 5` seconds, plus one time limit for compilation when the task sets `time_limit_s`.
+`(2 * time_limit + 1) * num_tests + 5` seconds. Each test gets one time limit for initialization and another for
+execution because both steps repeat for each input.
 With the server setting `unit_test_timeout_secs: 0`, the per-case timer is disabled and the overall deadline still
 applies. The response then reports `limits.time_limit_s` as null. An explicit task time limit must be positive.
 
@@ -42,6 +43,13 @@ mismatched tests and records `failure_kind: verifier_error`.
 The sandbox receives the submitted code and inputs. The resources server keeps the expected outputs and compares
 them with the program's printed text or, for `fn_name` tasks, its return values. Each test compiles and runs the
 code with just that test's input. State such as a `Solution` instance does not carry over between calls.
+
+The resources server starts a separate trusted process for each submission. This process reads the sandbox
+report and compares each returned value. Reading the report and each comparison get separate timers using the
+test time limit. With the per-test timer disabled, the whole comparison has `num_tests + 5` seconds. On Linux,
+the grader can allocate `memory_limit_mb` above its own baseline (4 GiB by default). A grading timeout or
+memory failure counts as a failed submission. A malformed report from a test process also counts as a failure.
+If the grader cannot start or the sandbox runner itself fails, the server excludes the sample.
 
 For function calls, `plain_values.py` encodes supported values as JSON with type information. This preserves
 tuples, integer dictionary keys, NumPy arrays and other values that JSON alone cannot describe. The server

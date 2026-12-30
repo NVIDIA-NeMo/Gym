@@ -29,7 +29,7 @@ import threading
 import time
 from multiprocessing.connection import wait
 
-from sandbox_limits import address_space_bytes, limit_address_space
+from sandbox_limits import MEMORY_POLICY, address_space_bytes, limit_address_space, task_deadline_s
 
 from lcb_integration.testing_util import PRELUDE_MODULES, run_one_test
 
@@ -74,22 +74,35 @@ def _text(value):
     return value.encode("utf-8", errors="replace").decode("utf-8") if isinstance(value, str) else value
 
 
+def _valid_memory(value: object) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, dict) or len(value) != 3 or value.get("memory_policy") != MEMORY_POLICY:
+        return False
+    baseline = value.get("baseline_address_space_bytes")
+    limit = value.get("effective_address_space_limit_bytes")
+    return type(baseline) is int and type(limit) is int and 0 <= baseline <= limit < 2**63
+
+
 def _outcome(message: bytes, max_output_bytes: int) -> dict:
     """Check a test's report; the candidate controls its process, so anything malformed is the candidate's failure."""
-    header, _, output = message.partition(b"\0")
+    header, separator, output = message.partition(b"\0")
     try:
-        fields = json.loads(header) if len(header) <= _MAX_REPORT_HEADER_BYTES else None
-    except ValueError:
+        fields = json.loads(header) if separator and len(header) <= _MAX_REPORT_HEADER_BYTES else None
+    except (ValueError, RecursionError):
         fields = None
     if (
         not isinstance(fields, dict)
-        or fields.get("status") not in _REPORTED_STATUSES
+        or not isinstance(fields.get("status"), str)
+        or fields["status"] not in _REPORTED_STATUSES
+        or not _valid_memory(fields.get("memory"))
         or fields.get("stage") not in (None, "compilation", "preparation", "test")
         or any(
             key not in _REPORT_FIELDS
             or (value is not None and (isinstance(value, bool) or not isinstance(value, _REPORT_FIELDS[key])))
             for key, value in fields.items()
         )
+        or (fields.get("execution_time") is not None and not 0 <= fields["execution_time"] < 2**63)
     ):
         return {"status": "runtime_error", "error": "Malformed test report"}
     if len(output) > max_output_bytes:
@@ -176,14 +189,14 @@ def run_tests(
     Each outcome is what one test's process reported: ``ok`` with the candidate's stdout, or with its return value
     as JSON when *fn_name* is set; or a failure. Without the expected outputs a wrong answer cannot be told from a
     right one here, so running continues past ``ok`` and stops after the first failure. *timeout* limits compilation
-    and each test; *deadline_s*, by default ``(timeout + 1) * len(inputs) + 5``, limits the whole run, and a test
-    still running then ends as ``deadline``. *memory_limit_mb* adds an address-space cap above each test process's
+    and each test. The overall deadline *deadline_s* defaults to ``task_deadline_s(timeout, len(inputs))``.
+    A test still running then ends as ``deadline``. *memory_limit_mb* adds an address-space cap above each test process's
     baseline.
     """
     if memory_limit_mb is not None:
         # Fails here, in the runner, so a sandbox that cannot measure memory masks the sample.
         address_space_bytes()
-    deadline = time.monotonic() + (deadline_s if deadline_s is not None else (timeout + 1) * len(inputs) + 5)
+    deadline = time.monotonic() + (deadline_s if deadline_s is not None else task_deadline_s(timeout, len(inputs)))
     outcomes: list[dict] = []
     memory = None
     output_budget = MAX_TOTAL_OUTPUT_BYTES

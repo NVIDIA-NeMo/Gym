@@ -15,20 +15,23 @@
 
 """Grade a candidate's unit-test outcomes against the expected outputs.
 
-Runs only in the Resources Server and is never uploaded to the sandbox. The sandbox runs the candidate on each test's
+Runs in a trusted process outside the sandbox. The sandbox runs the candidate on each test's
 input and returns what it printed or returned (``correctness.run_tests``); the expected outputs stay here, so the
 candidate's code can neither read them nor change how they are compared. The comparisons are the harness's own
 (``testing_util``).
 """
 
 import json
+import signal
 import sys
 import traceback
+from collections.abc import Iterable, Iterator
 from typing import Any, Literal
 
 import numpy as np
 from plain_values import decode_value
 from pydantic import BaseModel, ConfigDict, StrictFloat, StrictInt
+from sandbox_limits import limit_address_space
 
 from lcb_integration.testing_util import (
     convert_line_to_decimals,
@@ -76,10 +79,11 @@ class UnitTestRun(BaseModel):
     memory: dict[str, Any] | None = None
 
 
-def parse_unit_test_run(text: str, *, num_tests: int) -> UnitTestRun:
+def parse_unit_test_run(text: str | bytes, *, num_tests: int) -> UnitTestRun:
     """Parse the runner's result, raising ``ValueError`` unless it is a run of *num_tests* tests the runner can
     produce: every test passed in order, or the run stopped at its first failure."""
-    run = UnitTestRun.model_validate_json(text)
+    # Decode under the worker's memory cap using Python allocations, which can report MemoryError.
+    run = UnitTestRun.model_validate(json.loads(text))
     outcomes = run.outcomes
     stopped = bool(outcomes) and outcomes[-1].status != "ok"
     if (
@@ -138,7 +142,7 @@ def _before_test(outcome: CaseOutcome) -> bool:
 
 
 def _grade_stdio(
-    all_inputs: list, all_outputs: list, outcomes: list[CaseOutcome]
+    all_inputs: list, all_outputs: list, outcomes: Iterable[CaseOutcome]
 ) -> tuple[list[bool | int], dict[str, Any]]:
     all_results = []
     total_execution_time = 0
@@ -229,7 +233,7 @@ def _verdict(result: Any) -> bool:
 
 
 def _grade_call_based(
-    all_inputs: list, all_outputs: list, outcomes: list[CaseOutcome]
+    all_inputs: list, all_outputs: list, outcomes: Iterable[CaseOutcome]
 ) -> tuple[list[bool | int], dict[str, Any]]:
     total_execution = 0
     all_results = []
@@ -301,7 +305,7 @@ def _grade_call_based(
 
 
 def grade_outcomes(
-    in_outs: dict[str, Any], outcomes: list[CaseOutcome], *, memory: dict[str, Any] | None = None
+    in_outs: dict[str, Any], outcomes: Iterable[CaseOutcome], *, memory: dict[str, Any] | None = None
 ) -> tuple[list[bool | int], dict[str, Any]]:
     """Grade the outcomes of running a candidate on ``in_outs["inputs"]`` against ``in_outs["outputs"]``.
 
@@ -324,3 +328,34 @@ def grade_outcomes(
     if memory is not None and metadata.get("stage") not in ("grading", "worker"):
         metadata = {**metadata, "memory": memory}
     return results, metadata
+
+
+def _timed_outcomes(run: UnitTestRun, timeout: float) -> Iterator[CaseOutcome]:
+    for outcome in run.outcomes:
+        if timeout:
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+        yield outcome
+
+
+def _main(timeout: float, memory_limit_mb: int) -> None:
+    # Only the first line is trusted task data. Limit the worker before it reads any sandbox output.
+    in_outs = json.loads(sys.stdin.buffer.readline())
+    if sys.platform.startswith("linux"):
+        limit_address_space(memory_limit_mb)
+    # The default disposition terminates even a comparison stuck in native code.
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.setitimer(signal.ITIMER_REAL, timeout or len(in_outs["inputs"]) + 5)
+    try:
+        run = parse_unit_test_run(sys.stdin.buffer.read(), num_tests=len(in_outs["inputs"]))
+    except ValueError:
+        # A malformed outer result means the runner failed to report what ran.
+        sys.exit("Invalid sandbox runner result")
+    result = grade_outcomes(in_outs, _timed_outcomes(run, timeout), memory=run.memory)
+    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode("utf-8", errors="replace"))
+
+
+if __name__ == "__main__":
+    try:
+        _main(float(sys.argv[1]), int(sys.argv[2]))
+    except MemoryError:
+        print('[[-4], {"error_code": -4, "error_message": "Grading memory limit exceeded", "stage": "grading"}]')

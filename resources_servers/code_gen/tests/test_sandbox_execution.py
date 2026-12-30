@@ -14,6 +14,7 @@
 # limitations under the License.
 """Tests for grading code_gen candidates in a provider sandbox."""
 
+import asyncio
 import json
 import os
 import resource
@@ -130,8 +131,8 @@ class TestSandboxLifecycle:
             f"/tmp/code_gen_verify/{call_dir}/sandbox_limits.py",
             f"/tmp/code_gen_verify/{call_dir}/request.json",
         }
-        # run_tests allows (timeout + 1) * num_tests + 5 seconds; the runner gets that plus overhead.
-        assert provider.grading_timeout == exec_timeout_s(3, 2) == (3 + 1) * 2 + 5 + 60
+        # Each input gets a fresh process with separate timeouts for initialization and execution.
+        assert provider.grading_timeout == exec_timeout_s(3, 2) == (2 * 3 + 1) * 2 + 5 + 60
         assert provider.closed == 1
 
     async def test_task_limits_reach_the_runner(self) -> None:
@@ -140,7 +141,7 @@ class TestSandboxLifecycle:
         await _grade(provider, config=config, memory_limit_mb=512, deadline_s=task_deadline_s(3, 2))
 
         request = json.loads(next(text for path, text in provider.files.items() if path.endswith("/request.json")))
-        assert (request["memory_limit_mb"], request["deadline_s"]) == (512, 3 + (3 + 1) * 2 + 5)
+        assert (request["memory_limit_mb"], request["deadline_s"]) == (512, (2 * 3 + 1) * 2 + 5)
         # The sandbox gets the candidate and the inputs, never the expected outputs.
         assert request == {
             "generation": _SQUARE,
@@ -149,9 +150,51 @@ class TestSandboxLifecycle:
             "timeout": 3,
             "debug": False,
             "memory_limit_mb": 512,
-            "deadline_s": 3 + (3 + 1) * 2 + 5,
+            "deadline_s": (2 * 3 + 1) * 2 + 5,
         }
         assert provider.grading_timeout == request["deadline_s"] + 60
+
+    async def test_expensive_return_value_hits_grading_deadline(self) -> None:
+        # Distinct integers that all hash to zero. Rebuilding this small set takes quadratic work.
+        encoded = json.dumps({"set": [i * sys.hash_info.modulus for i in range(32_000)]})
+        provider = _FakeProvider(result_json=json.dumps({"outcomes": [{"status": "ok", "output": encoded}]}))
+        config = SandboxVerificationConfig(image="unused")
+        sample = {"input_output": json.dumps({"inputs": ["1"], "outputs": ["1"], "fn_name": "f"})}
+        async with _held(provider, config) as sandbox:
+            result, metadata = await check_correctness_in_sandbox(
+                sample, "def f(x): return x", 0.5, False, num_tests=1, config=config, sandbox=sandbox
+            )
+        assert result == [-3]
+        assert metadata["stage"] == "grading" and metadata["error_code"] == -3
+        assert (await _grade(_FakeProvider()))[0] == [True, True]
+
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="address space limits require Linux")
+    async def test_report_is_read_under_the_grading_memory_limit(self) -> None:
+        report = {"outcomes": [{"status": "ok", "output": "x" * (8 * 1024**2)}] * 2}
+        provider = _FakeProvider(result_json=json.dumps(report))
+        result, metadata = await _grade(provider, memory_limit_mb=8)
+        assert result == [-4]
+        assert metadata["stage"] == "grading" and "memory" in metadata["error_message"]
+
+    async def test_cancelling_grading_reaps_the_process(self, monkeypatch) -> None:
+        started = asyncio.Event()
+        spawn = asyncio.create_subprocess_exec
+        children = []
+
+        async def start(*args, **kwargs):
+            process = await spawn(sys.executable, "-c", "import time; time.sleep(60)", **kwargs)
+            children.append(process)
+            started.set()
+            return process
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+        task = asyncio.create_task(_grade(_FakeProvider()))
+        await asyncio.wait_for(started.wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        [child] = children
+        assert child.returncode is not None
 
     async def test_assertion_tests_reach_the_runner(self) -> None:
         provider = _FakeProvider(result_json='{"result": [true], "metadata": null}')
@@ -279,7 +322,7 @@ class TestLocalProvider:
     @pytest.mark.parametrize(
         "deadline_s, expected",
         # The task deadline leaves 8 s beyond the 2 s of work; a 1 s deadline stops it, where run_tests's
-        # own (2 + 1) * 1 + 5 = 8 s would not.
+        # own (2 * 2 + 1) * 1 + 5 = 10 s would not.
         [(task_deadline_s(2, 1), [True]), (1.0, [-3])],
     )
     async def test_a_task_deadline_covers_compilation_and_every_test(

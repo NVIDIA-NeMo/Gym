@@ -381,6 +381,33 @@ class TestApp:
         assert (res.metadata or {}).get("error_message", "").startswith(error_message or "")
         assert (error_message is None) == ("error_message" not in (res.metadata or {}))
 
+    @pytest.mark.parametrize(
+        "header",
+        [
+            b'{"status":[]}',
+            b'{"status":{}}',
+            b'{"status":"ok","memory":{"nested":"\\ud800"}}',
+        ],
+    )
+    async def test_malformed_candidate_report_counts_as_failure(
+        self, code_gen_resources_server_client: TestClient, header: bytes
+    ) -> None:
+        message = header + b"\0" + b"9"
+        request = _verify_request(
+            "import gc\n"
+            "from multiprocessing.connection import Connection\n"
+            "pipe = next(o for o in gc.get_objects() if isinstance(o, Connection) and o.writable)\n"
+            f"pipe.send_bytes({message!r})"
+        )
+        response = code_gen_resources_server_client.post(
+            "/verify", json=request.model_dump() | {NG_SANDBOX_ACCESS_KEY: _ACCESS}
+        )
+        assert response.status_code == 200, response.text
+        res = CompCodingVerifyResponse.model_validate(response.json())
+        assert res.reward == 0 and res.result == [-4]
+        assert res.mask_sample is False and res.failure_kind is None
+        assert res.metadata["error"] == "Malformed test report"
+
 
 def _make_server(**config_overrides):
     config_overrides = {
@@ -466,9 +493,9 @@ class TestSandboxVerify:
         [
             (None, 10, None, None),
             ({}, 10, None, None),
-            ({"time_limit_s": 1.5}, 1.5, None, 1.5 + (1.5 + 1) * 2 + 5),
+            ({"time_limit_s": 1.5}, 1.5, None, (2 * 1.5 + 1) * 2 + 5),
             ({"memory_limit_mb": 256}, 10, 256, None),
-            ({"time_limit_s": 1.5, "memory_limit_mb": 256}, 1.5, 256, 1.5 + (1.5 + 1) * 2 + 5),
+            ({"time_limit_s": 1.5, "memory_limit_mb": 256}, 1.5, 256, (2 * 1.5 + 1) * 2 + 5),
         ],
     )
     async def test_task_limits_apply_independently(

@@ -36,6 +36,23 @@ def _wait_until_gone(pid: int, seconds: float) -> bool:
     return False
 
 
+def test_deadline_covers_initialization_for_every_input(monkeypatch) -> None:
+    # Sixteen 1.8 s initializations and 1.8 s calls exceed the former 55 s combined deadline.
+    now = 0.0
+
+    def run_case(*args, deadline, **kwargs):
+        nonlocal now
+        now += 1.8 + 1.8
+        if now > deadline:
+            return {"status": "deadline"}
+        return {"status": "ok", "output": "1"}
+
+    monkeypatch.setattr(correctness.time, "monotonic", lambda: now)
+    monkeypatch.setattr(correctness, "_run_test", run_case)
+    run = run_tests("def f(x): return x", ["1"] * 16, "f", timeout=2)
+    assert [o["status"] for o in run["outcomes"]] == ["ok"] * 16
+
+
 def test_a_wrong_answer_runs_every_test() -> None:
     # The sandbox has no expected outputs, so it cannot stop at a wrong answer; the server grades the first one.
     run, result, metadata = _grade("input()\nprint('nope')", ["1\n", "2\n", "3\n"], ["1\n", "2\n", "3\n"])
@@ -192,6 +209,10 @@ def test_a_report_the_candidate_forges_is_checked() -> None:
     "header",
     [
         pytest.param(b"not json", id="not-json"),
+        pytest.param(b'{"status":"ok","execution_time":1e999}', id="infinite-time"),
+        pytest.param(b'{"status":"ok","execution_time":NaN}', id="invalid-time"),
+        pytest.param(b'{"status":"ok","memory":{"memory_policy":"\\ud800"}}', id="invalid-memory"),
+        pytest.param(b'{"status":' + b"[" * 2000 + b"]" * 2000 + b"}", id="excessive-depth"),
         pytest.param(b"[]", id="not-an-object"),
         pytest.param(b'{"status": "passed"}', id="unknown-status"),
         pytest.param(b'{"status": "deadline"}', id="status-only-the-runner-reports"),

@@ -21,14 +21,17 @@ results. A sandbox or runner failure raises ``SandboxVerificationError`` so the 
 """
 
 import asyncio
-import functools
 import json
+import os
+import signal
+import sys
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, TypeVar
 
-from lcb_integration.grading import grade_outcomes, parse_unit_test_run
 from pydantic import BaseModel, StrictBool, StrictInt
+from sandbox_limits import task_deadline_s
 
 from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.sandbox import AsyncSandbox, cpu_cap_env
@@ -67,13 +70,8 @@ class _AssertionResult(BaseModel):
 
 def exec_timeout_s(timeout: float, num_tests: int, *, deadline_s: float | None = None) -> float:
     """The deadline ``run_tests`` enforces on the tests (its own, or *deadline_s*), plus runner overhead."""
-    grading_deadline_s = deadline_s if deadline_s is not None else (timeout + 1) * num_tests + 5
+    grading_deadline_s = deadline_s if deadline_s is not None else task_deadline_s(timeout, num_tests)
     return grading_deadline_s + _EXEC_OVERHEAD_S
-
-
-def task_deadline_s(time_limit_s: float, num_tests: int) -> float:
-    """The grading deadline for a task's own time limit: compilation, then every test case."""
-    return time_limit_s + (time_limit_s + 1) * num_tests + 5
 
 
 def _runner_files() -> dict[str, str]:
@@ -81,6 +79,52 @@ def _runner_files() -> dict[str, str]:
         RUNNER_FILE: _RUNNER.read_text(encoding="utf-8"),
         **{name: (_CODE_GEN_DIR / name).read_text(encoding="utf-8") for name in _HARNESS_FILES},
     }
+
+
+# Each grader imports NumPy and holds a copy of the report. Bound simultaneous workers across sandbox loans.
+_GRADERS = asyncio.Semaphore(min(os.process_cpu_count() or 1, 8))
+
+
+async def _grade_report(
+    in_outs: dict[str, Any], report: str, *, timeout: float, memory_limit_mb: int | None
+) -> tuple[list[bool | int], dict[str, Any]]:
+    """Decode and compare in a disposable trusted process, never in the submission or server process."""
+    async with _GRADERS:
+        try:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "lcb_integration.grading",
+                str(timeout),
+                str(memory_limit_mb or 4096),
+                cwd=_CODE_GEN_DIR,
+                env=os.environ | cpu_cap_env(1),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+            )
+        except OSError as error:
+            raise SandboxVerificationError(VERIFIER_ERROR, f"Could not start grader: {error}") from error
+        try:
+            # The child times each comparison. This outer deadline also bounds startup and pipe I/O.
+            async with asyncio.timeout(exec_timeout_s(timeout, len(in_outs["inputs"]))):
+                data = json.dumps(in_outs).encode() + b"\n" + report.encode()
+                output, _ = await process.communicate(data)
+        except TimeoutError as error:
+            raise SandboxVerificationError(VERIFIER_ERROR, "Grader did not respond") from error
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.communicate()
+    if process.returncode == -signal.SIGALRM:
+        return [-3], {"stage": "grading", "error_code": -3, "error_message": "Time Limit Exceeded"}
+    if process.returncode:
+        raise SandboxVerificationError(VERIFIER_ERROR, f"Grader failed (exit={process.returncode})")
+    try:
+        results, metadata = json.loads(output)
+    except ValueError as error:
+        raise SandboxVerificationError(VERIFIER_ERROR, "Invalid grader response") from error
+    return results, metadata
 
 
 async def check_correctness_in_sandbox(
@@ -115,16 +159,15 @@ async def check_correctness_in_sandbox(
         request["memory_limit_mb"] = memory_limit_mb
     if deadline_s is not None:
         request["deadline_s"] = deadline_s
-    run = await _run(
+    report = await _run(
         request,
-        parse_result=functools.partial(parse_unit_test_run, num_tests=len(in_outs["inputs"])),
+        parse_result=str,
         exec_timeout=exec_timeout_s(timeout, num_tests, deadline_s=deadline_s),
         config=config,
         sandbox=sandbox,
         work_dir=work_dir,
     )
-    # Large outputs take a while to compare; keep the event loop serving other requests meanwhile.
-    return await asyncio.to_thread(grade_outcomes, in_outs, run.outcomes, memory=run.memory)
+    return await _grade_report(in_outs, report, timeout=timeout, memory_limit_mb=memory_limit_mb)
 
 
 async def check_assertions_in_sandbox(
