@@ -853,6 +853,36 @@ class TestValidateSamplesAndAggregateMetrics:
 
         assert metrics_fpath.read_bytes() == original_bytes
 
+    def test_validate_samples_and_aggregate_metrics_explains_edited_dataset(self, tmp_path: Path, capsys) -> None:
+        rows = [{"responses_create_params": {"input": q}} for q in ("first", "second")]
+        entry = _dataset(tmp_path, "tasks", rows) | {"type": "benchmark"}
+        agent = _make_agent_instance_config("agent", [entry])
+        processor = TrainDataProcessor()
+        processor.validate_samples_and_aggregate_metrics([agent], overwrite_metrics_conflicts=False)
+        sidecar = tmp_path / "tasks_metrics.json"
+        original = sidecar.read_bytes()
+
+        rows[1]["responses_create_params"]["input"] = "Which train arrives in Boston first?"
+        _dataset(tmp_path, "tasks", rows)
+        with raises(ValueError, match="Found conflicting aggregate metrics") as error:
+            processor.validate_samples_and_aggregate_metrics([agent], overwrite_metrics_conflicts=False)
+
+        conflict = tmp_path / "tasks_metrics_conflict.json"
+        assert sidecar.read_bytes() == original
+        assert conflict.is_file()
+        message = str(error.value)
+        assert str(conflict) in message and str(sidecar) in message
+        assert "dataset contents" in message and "how metrics are calculated" in message
+        assert "delete only the saved metrics files" in message
+
+        capsys.readouterr()
+        processor.validate_samples_and_aggregate_metrics([agent], overwrite_metrics_conflicts=True)
+        output = capsys.readouterr().out
+        assert "delete only the saved metrics files" not in output
+        assert "Updated saved metrics" in output and str(sidecar) in output
+        assert sidecar.read_bytes() == conflict.read_bytes() != original
+        processor.validate_samples_and_aggregate_metrics([agent], overwrite_metrics_conflicts=False)
+
     def test_validate_samples_and_aggregate_metrics_conflict_raises_ValueError(self, monkeypatch: MonkeyPatch) -> None:
         mock_write_file = mock_open()
         write_filenames = []
@@ -1634,7 +1664,7 @@ class TestCollateSamples:
         with raises(
             ValueError,
             match="Found conflicting aggregate metrics that need to be corrected:",
-        ):
+        ) as error:
             processor.collate_samples(
                 config=config,
                 server_instance_configs=[
@@ -1668,6 +1698,9 @@ class TestCollateSamples:
                 },
             )
 
+        assert "dataset contents" in str(error.value)
+        assert "example_metrics_conflict.json" in str(error.value)
+        assert "example_metrics.json" in str(error.value)
         assert list(write_filenames_to_mock.keys()) == [
             Path("example_metrics_conflict.json"),
         ]
