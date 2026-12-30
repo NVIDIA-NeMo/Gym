@@ -359,3 +359,6 @@ if __name__ == "__main__":
         _main(float(sys.argv[1]), int(sys.argv[2]))
     except MemoryError:
         print('[[-4], {"error_code": -4, "error_message": "Grading memory limit exceeded", "stage": "grading"}]')
+    finally:
+        # Interpreter shutdown can take longer than a short test limit, even after writing a correct grade.
+        signal.setitimer(signal.ITIMER_REAL, 0)

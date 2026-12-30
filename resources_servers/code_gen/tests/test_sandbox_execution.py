@@ -19,6 +19,7 @@ import json
 import os
 import resource
 import shutil
+import subprocess
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -153,6 +154,27 @@ class TestSandboxLifecycle:
             "deadline_s": (2 * 3 + 1) * 2 + 5,
         }
         assert provider.grading_timeout == request["deadline_s"] + 60
+
+    def test_grading_timer_stops_before_interpreter_shutdown(self) -> None:
+        # Check the timer in the real grading process, without relying on how quickly Python exits.
+        worker = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import runpy, signal; runpy.run_module('lcb_integration.grading', run_name='__main__'); "
+                "assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)",
+                "2",
+                "256",
+            ],
+            cwd=Path(__file__).resolve().parents[1],
+            input=_SAMPLE["input_output"] + "\n" + _SQUARE_RUN,
+            text=True,
+            errors="replace",
+            capture_output=True,
+            timeout=30,
+        )
+        assert worker.returncode == 0, worker.stderr
+        assert json.loads(worker.stdout)[0] == [True, True]
 
     async def test_expensive_return_value_hits_grading_deadline(self) -> None:
         # Distinct integers that all hash to zero. Rebuilding this small set takes quadratic work.
