@@ -1376,6 +1376,8 @@ class OpenSandboxProvider:
     ) -> None:
         self._connection = _coerce_config(connection, OpenSandboxConnectionConfig)
         bundle = self._connection.ca_bundle_path
+        if bundle is not None and (not isinstance(bundle, str) or not bundle.strip()):
+            raise ValueError("connection.ca_bundle_path must be a non-empty PEM file path")
         self._tls: ssl.SSLContext | bool = (
             ssl.create_default_context(cafile=bundle) if bundle is not None else self._connection.tls_verify
         )

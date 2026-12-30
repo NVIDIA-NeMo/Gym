@@ -36,6 +36,9 @@ sandbox:
       # transport and PTY sockets). Off by default; set true for endpoints whose
       # certificate the client can verify.
       tls_verify: false
+      # For private HTTPS endpoints, supply a PEM bundle readable by the client.
+      # This enables verification for this provider even with tls_verify: false.
+      # ca_bundle_path: /etc/certs/sandbox-ca.pem
     create:
       # Capped at the spec's ready_timeout_s per create: the request blocks while
       # the pod is allocated, so an unplaceable pod fails within one ready timeout.
@@ -146,9 +149,8 @@ sandbox:
     # from NEMO_GYM_TEAM / NEMO_GYM_USER / NEMO_GYM_WORKLOAD, then Slurm job env vars
     # (SLURM_JOB_ACCOUNT / SLURM_JOB_USER / SLURM_JOB_NAME), then the OS login name for
     # `user` ("root" is ignored) and the gym CLI's NEMO_GYM_CONFIG_PATH server instance
-    # name for `workload`; unresolvable fields are omitted. `run` scopes sandboxes to one
-    # launch of the creating process (NEMO_GYM_RUN_ID, else generated per process and
-    # logged) so an interrupted run's sandboxes can be listed and cleaned up exactly.
+    # name for `workload`; unresolvable fields are omitted. `run` defaults to
+    # NEMO_GYM_RUN_ID, then SLURM_JOB_ID, then an ID generated per process.
     # Explicit sandbox_spec.metadata and default_metadata keys always win over
     # attribution keys.
     attribution:

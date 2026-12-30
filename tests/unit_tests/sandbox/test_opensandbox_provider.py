@@ -5130,6 +5130,11 @@ async def test_ca_bundle_enables_verified_http_and_pty_only_for_its_provider(fak
     assert opensandbox_provider.OpenSandboxProvider()._build_transport().verify is False
 
 
+def test_empty_ca_bundle_path_does_not_fall_back_to_default_trust() -> None:
+    with pytest.raises(ValueError, match="ca_bundle_path"):
+        opensandbox_provider.OpenSandboxProvider(connection={"ca_bundle_path": ""})
+
+
 def test_split_domain_scheme() -> None:
     split = opensandbox_provider.split_domain_scheme
     assert split("sandbox.example") == ("sandbox.example", None)
