@@ -40,6 +40,8 @@ from nemo_gym.verification import SandboxVerificationConfig, SandboxVerification
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SAMPLE = {"input_output": json.dumps({"inputs": ["3\n", "5\n"], "outputs": ["9\n", "25\n"], "fn_name": None})}
 _SQUARE = "n=int(input())\nprint(n*n)"
+# What the runner returns for _SQUARE on _SAMPLE: each test's output, for the server to grade.
+_SQUARE_RUN = json.dumps({"outcomes": [{"status": "ok", "output": "9\n"}, {"status": "ok", "output": "25\n"}]})
 
 
 class _FakeProvider:
@@ -47,7 +49,7 @@ class _FakeProvider:
 
     name = "fake"
 
-    def __init__(self, *, result_json: str = '{"result": [true, true], "metadata": null}') -> None:
+    def __init__(self, *, result_json: str = _SQUARE_RUN) -> None:
         self._result_json = result_json
         self.specs = []
         self.uploads = []
@@ -111,7 +113,7 @@ class TestSandboxLifecycle:
         provider = _FakeProvider()
         result, metadata = await _grade(provider)
 
-        assert (result, metadata) == ([True, True], None)
+        assert (result, metadata) == ([True, True], {"execution time": 0})
         (spec,) = provider.specs
         assert spec.image == "code-gen-verifier:test"
         assert spec.resources.cpu == 1
@@ -124,10 +126,11 @@ class TestSandboxLifecycle:
             f"/tmp/code_gen_verify/{call_dir}/lcb_integration/testing_util.py",
             f"/tmp/code_gen_verify/{call_dir}/assertion_harness/__init__.py",
             f"/tmp/code_gen_verify/{call_dir}/assertion_harness/check.py",
+            f"/tmp/code_gen_verify/{call_dir}/plain_values.py",
             f"/tmp/code_gen_verify/{call_dir}/sandbox_limits.py",
             f"/tmp/code_gen_verify/{call_dir}/request.json",
         }
-        # check_correctness allows (timeout + 1) * num_tests + 5 seconds; the runner gets that plus overhead.
+        # run_tests allows (timeout + 1) * num_tests + 5 seconds; the runner gets that plus overhead.
         assert provider.grading_timeout == exec_timeout_s(3, 2) == (3 + 1) * 2 + 5 + 60
         assert provider.closed == 1
 
@@ -138,6 +141,16 @@ class TestSandboxLifecycle:
 
         request = json.loads(next(text for path, text in provider.files.items() if path.endswith("/request.json")))
         assert (request["memory_limit_mb"], request["deadline_s"]) == (512, 3 + (3 + 1) * 2 + 5)
+        # The sandbox gets the candidate and the inputs, never the expected outputs.
+        assert request == {
+            "generation": _SQUARE,
+            "inputs": ["3\n", "5\n"],
+            "fn_name": None,
+            "timeout": 3,
+            "debug": False,
+            "memory_limit_mb": 512,
+            "deadline_s": 3 + (3 + 1) * 2 + 5,
+        }
         assert provider.grading_timeout == request["deadline_s"] + 60
 
     async def test_assertion_tests_reach_the_runner(self) -> None:
@@ -165,12 +178,39 @@ class TestSandboxLifecycle:
         }
         assert provider.grading_timeout == request["deadline_s"] + 60
 
-    async def test_malformed_result_is_verifier_error(self) -> None:
-        provider = _FakeProvider(result_json='{"result": "not a list"}')
+    @pytest.mark.parametrize(
+        "result_json",
+        [
+            '{"outcomes": "not a list"}',
+            # A result must account for every test: all passed, or the run stopped at a failure.
+            '{"outcomes": [{"status": "ok", "output": "9\\n"}]}',
+            '{"outcomes": []}',
+            '{"outcomes": [{"status": "timeout", "stage": "test"}, {"status": "ok", "output": "25\\n"}]}',
+        ],
+        ids=["not-a-list", "missing-test", "no-tests", "ok-after-failure"],
+    )
+    async def test_malformed_result_is_verifier_error(self, result_json: str) -> None:
+        provider = _FakeProvider(result_json=result_json)
         with pytest.raises(SandboxVerificationError) as info:
             await _grade(provider)
         assert info.value.failure_kind == VERIFIER_ERROR
         assert provider.closed == 1
+
+    async def test_invalid_input_output_does_not_run_the_candidate(self) -> None:
+        provider = _FakeProvider()
+        config = SandboxVerificationConfig(image="code-gen-verifier:test")
+        async with _held(provider, config) as sandbox:
+            result, metadata = await check_correctness_in_sandbox(
+                {"input_output": "not-json"},
+                _SQUARE,
+                3,
+                False,
+                num_tests=2,
+                sandbox=sandbox,
+                config=config,
+            )
+        assert (result, metadata) == ([-1], None)
+        assert provider.uploads == [] and provider.execs == []
 
 
 class TestHeldSandbox:
@@ -238,7 +278,7 @@ class TestLocalProvider:
 
     @pytest.mark.parametrize(
         "deadline_s, expected",
-        # The task deadline leaves 8 s beyond the 2 s of work; a 1 s deadline stops it, where check_correctness's
+        # The task deadline leaves 8 s beyond the 2 s of work; a 1 s deadline stops it, where run_tests's
         # own (2 + 1) * 1 + 5 = 8 s would not.
         [(task_deadline_s(2, 1), [True]), (1.0, [-3])],
     )

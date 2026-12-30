@@ -330,6 +330,57 @@ class TestApp:
         res = CompCodingVerifyResponse.model_validate(response.json())
         assert res.reward == 0.0 and res.metadata["error_message"] == "Runtime Error"
 
+    @pytest.mark.parametrize(
+        "code, unit_tests, reward, error_message",
+        [
+            # An int key and a str key of the same text are two entries, so this is not the expected dict.
+            (
+                "def f(x):\n    return {1: 0, '1': 2}",
+                {"inputs": ["1"], "outputs": ['{"1": 2}'], "fn_name": "f"},
+                0.0,
+                "Wrong Answer",
+            ),
+            (
+                "import numpy as np\ndef f(x):\n    return np.array([1])",
+                {"inputs": ["1"], "outputs": ["[1]"], "fn_name": "f"},
+                1.0,
+                None,
+            ),
+            # Printed numbers that the decimal comparison cannot handle fail the test, as an error during testing.
+            ("print('1e1000000')", {"inputs": ["\n"], "outputs": ["1\n"]}, 0.0, "Error during testing: "),
+            ("print('sNaN')", {"inputs": ["\n"], "outputs": ["1\n"]}, 0.0, "Error during testing: "),
+            # A masked value is missing, so it equals nothing, whatever number is stored under it.
+            (
+                "import numpy as np\ndef f(x):\n    return np.ma.masked",
+                {"inputs": ["1"], "outputs": ["0"], "fn_name": "f"},
+                0.0,
+                "Wrong Answer",
+            ),
+            # A value that cannot be displayed still gets a grade.
+            (
+                "import numpy as np\ndef f(x):\n    return np.array([0x110000], dtype=np.uint32).view('U1')",
+                {"inputs": ["1"], "outputs": ['["a"]'], "fn_name": "f"},
+                0.0,
+                "Error during testing: ",
+            ),
+        ],
+    )
+    async def test_returned_and_printed_values_are_graded(
+        self, code_gen_resources_server_client: TestClient, code, unit_tests, reward, error_message
+    ) -> None:
+        request = _verify_request(code)
+        request.verifier_metadata["unit_tests"] = unit_tests
+        response = code_gen_resources_server_client.post(
+            url="/verify", json=request.model_dump() | {NG_SANDBOX_ACCESS_KEY: _ACCESS}
+        )
+        assert response.status_code == 200, response.text
+        res = CompCodingVerifyResponse.model_validate(response.json())
+        assert res.reward == reward
+        # A wrong answer is the candidate's failure, so the sample still counts.
+        assert res.mask_sample is False and res.failure_kind is None
+        assert (res.metadata or {}).get("error_message", "").startswith(error_message or "")
+        assert (error_message is None) == ("error_message" not in (res.metadata or {}))
+
 
 def _make_server(**config_overrides):
     config_overrides = {
@@ -381,6 +432,19 @@ class TestSandboxVerify:
     def test_verifier_requires_image(self) -> None:
         with pytest.raises(ValidationError, match="sandbox_config.image is required"):
             _make_server(sandbox_config={})
+
+    @pytest.mark.parametrize(
+        "inputs, outputs",
+        [([], []), (["3"], []), (["3", "4"], ["9"]), (["3"], ["9", "16"])],
+    )
+    async def test_incomplete_unit_tests_cannot_earn_credit(self, inputs, outputs) -> None:
+        request = _verify_request("print(9)")
+        request.verifier_metadata["unit_tests"] = {"inputs": inputs, "outputs": outputs}
+        response = await _grade_request(_make_server(), request)
+
+        assert response.mask_sample and response.failure_kind == VERIFIER_ERROR
+        assert response.reward == 0.0 and response.result is None
+        assert "one output per input" in response.failure_reason
 
     async def test_sandbox_results_are_scored(self, monkeypatch) -> None:
         calls = []

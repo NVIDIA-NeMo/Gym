@@ -343,8 +343,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
         memory_limit_mb: int | None,
         task_limits: ResourceLimits,
     ) -> Callable[..., Awaitable[GradeResult]]:
-        """How to grade ``code`` against ``tests`` under the task's limits; call it with the sandbox to grade in
-        (``sandbox=``) or the provider of a fresh one (``provider=``, ``metadata=``)."""
+        """Prepare a grader for the sandbox lent to this attempt."""
         if isinstance(tests, AssertionTests):
             return functools.partial(
                 check_assertions_in_sandbox,
@@ -354,7 +353,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
                 memory_limit_mb=memory_limit_mb,
                 config=self.config.sandbox_config,
             )
-        # A task's own time limit also bounds compilation; otherwise check_correctness keeps its deadline.
+        # A task's own time limit also bounds compilation; otherwise run_tests keeps its deadline.
         deadline_s = task_deadline_s(timeout, len(tests.inputs)) if task_limits.time_limit_s is not None else None
         return functools.partial(
             check_correctness_in_sandbox,

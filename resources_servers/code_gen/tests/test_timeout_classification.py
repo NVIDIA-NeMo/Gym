@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from lcb_integration import testing_util
+from lcb_integration.grading import grade_outcomes, parse_unit_test_run
 
 
 _CODE_GEN = Path(__file__).resolve().parents[1]
@@ -61,19 +62,13 @@ def test_runner_failure_classification(
     request = tmp_path / "request.json"
     result = tmp_path / "result.json"
     (tmp_path / "slow_import.py").write_text("import time\ntime.sleep(10)\n")
+    in_outs = {"inputs": ["3", "5"], "outputs": ["9", "25"], "fn_name": fn_name}
     request.write_text(
         json.dumps(
             {
-                "sample": {
-                    "input_output": json.dumps(
-                        {
-                            "inputs": ["3", "5"],
-                            "outputs": ["9", "25"],
-                            "fn_name": fn_name,
-                        }
-                    )
-                },
                 "generation": generation,
+                "inputs": in_outs["inputs"],
+                "fn_name": fn_name,
                 "timeout": timeout,
                 "debug": False,
                 "deadline_s": deadline,
@@ -89,9 +84,9 @@ def test_runner_failure_classification(
         timeout=45,
     )
     assert execution.returncode == 0, execution.stderr
-    payload = json.loads(result.read_text())
-    assert payload["result"] == expected, payload
-    metadata = payload["metadata"]
+    run = parse_unit_test_run(result.read_text(), num_tests=2)
+    graded, metadata = grade_outcomes(in_outs, run.outcomes, memory=run.memory)
+    assert graded == expected, (graded, metadata)
     assert metadata.get("stage") == stage, metadata
     if stage in {"compilation", "test", "grading"}:
         assert metadata["error_code"] == -3
@@ -105,22 +100,22 @@ def test_runner_failure_classification(
         assert "execution time" in metadata
 
 
-@pytest.mark.parametrize("fn_name, grader", [("square", "grade_call_based"), (None, "grade_stdio")])
-def test_preparation_timeout(fn_name: str | None, grader: str, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("fn_name, runner", [("square", "run_call_based"), (None, "run_stdio")])
+def test_preparation_timeout(fn_name: str | None, runner: str, monkeypatch: pytest.MonkeyPatch) -> None:
     # Keep the guard from changing the pytest process; inject the timer exception at the preparation boundary.
     monkeypatch.setattr(testing_util, "reliability_guard", lambda **kwargs: None)
 
     def timeout_during_preparation(**kwargs):
         raise testing_util.TimeoutException
 
-    monkeypatch.setattr(testing_util, grader, timeout_during_preparation)
+    monkeypatch.setattr(testing_util, runner, timeout_during_preparation)
     previous_handler = signal.getsignal(signal.SIGALRM)
     try:
-        result, metadata = testing_util.run_test(
-            {"inputs": ["3"], "outputs": ["9"], "fn_name": fn_name}, test="pass", timeout=10
-        )
+        outcome = testing_util.run_one_test("pass", "3", fn_name, timeout=10)
     finally:
         signal.signal(signal.SIGALRM, previous_handler)
+    run = parse_unit_test_run(json.dumps({"outcomes": [outcome]}), num_tests=1)
+    result, metadata = grade_outcomes({"inputs": ["3"], "outputs": ["9"], "fn_name": fn_name}, run.outcomes)
     assert result == [-3]
     assert metadata["error_code"] == -3
     assert metadata["stage"] == "preparation"

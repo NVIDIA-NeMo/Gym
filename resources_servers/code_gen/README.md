@@ -26,23 +26,46 @@ The dataset is in preparation and the example data can be found in `data/example
 - Failed test cases result in a reward of 0.0 with detailed error information
 
 ### Test execution
-Every candidate runs in a sandbox using the LiveCodeBench harness: a per-test
-timer of the time limit, 4 GiB `RLIMIT_DATA` and `RLIMIT_STACK`, and disabled destructive builtins.
+
+#### Printed outputs and function calls
+
+The sandbox runs each test in a fresh process with a per-test timer, 4 GiB `RLIMIT_DATA` and `RLIMIT_STACK`,
+and disabled destructive builtins.
 The stack limit cannot exceed the provider's hard limit. The overall deadline is
 `(time_limit + 1) * num_tests + 5` seconds, plus one time limit for compilation when the task sets `time_limit_s`.
 With the server setting `unit_test_timeout_secs: 0`, the per-case timer is disabled and the overall deadline still
 applies. The response then reports `limits.time_limit_s` as null. An explicit task time limit must be positive.
 
-A task's `memory_limit_mb` also caps address space (`RLIMIT_AS`) at the grading process's size before grading
-(harness, NumPy and test inputs) plus `memory_limit_mb`. The harness's per-test stdin copies, about 11 times the
+Each task needs at least one input and one expected output per input. The server excludes a task with empty or
+mismatched tests and records `failure_kind: verifier_error`.
+
+The sandbox receives the submitted code and inputs. The resources server keeps the expected outputs and compares
+them with the program's printed text or, for `fn_name` tasks, its return values. Each test compiles and runs the
+code with just that test's input. State such as a `Solution` instance does not carry over between calls.
+
+For function calls, `plain_values.py` encodes supported values as JSON with type information. This preserves
+tuples, integer dictionary keys, NumPy arrays and other values that JSON alone cannot describe. The server
+compares these values without running user-defined comparison methods. For example, a NumPy array containing
+a single 1 can match `[1]`. A comparison that raises an exception gives a runtime error (`-4`).
+
+The sandbox cannot stop at the first wrong answer because only the server knows which outputs are correct.
+It continues until all tests have run or a test fails to produce an output. The server reports the first failure.
+Output above 32 MiB per test or 256 MiB for all tests counts as a wrong answer.
+
+A task's `memory_limit_mb` also caps address space (`RLIMIT_AS`) in each test's process at its size before the
+test (harness, NumPy and that test's input) plus `memory_limit_mb`. The harness's stdin copies, about 11 times the
 input, count against it. `metadata.memory` records the baseline and cap; without Linux's `/proc` the sample is masked.
-A fresh sandbox of this server's own gets the task's `memory_limit_mb` plus 2 GiB; the verifier's group the
-Environment Server lends has the memory its pairing's `verifier_sandbox.resources` sets, so set it above the largest
-task's.
+The Environment Server sets the group's memory from `verifier_sandbox.resources`. Allow enough for the largest
+task plus the runner and test harness.
 
 Confirmed timeouts return `-3`. `metadata.stage` identifies `compilation` (including module initialization),
-`test`, `preparation`, or the overall `grading` deadline. A worker that exits early without a result returns
-`-1` with stage `worker` and its `exit_code`; it is not reported as a timeout.
+`test`, `preparation`, or the overall `grading` deadline. A test's process that exits without a result returns
+`-1` for every test with stage `worker` and its `exit_code`; it is not reported as a timeout.
+
+#### Assertion tests
+
+The separation above applies only to printed outputs and function calls. Assertion tests still run in the same
+Python process as the submission and can be affected by its changes to that process.
 
 All assertion statements are compiled before measuring the worker's memory baseline and held in an immutable
 tuple, so fixture compilation does not consume the candidate's memory allowance. Invalid task syntax or a worker
@@ -86,9 +109,11 @@ Where each part runs:
 | Files | Where they run |
 |---|---|
 | `sandbox/sandbox_runner.py` | Only in the sandbox; uploaded with every verification. |
-| `lcb_integration/__init__.py`, `correctness.py`, `testing_util.py` | The grading harness, uploaded next to the runner in each sandbox. |
+| `lcb_integration/__init__.py`, `correctness.py`, `testing_util.py` | The unit-test harness, uploaded next to the runner in each sandbox. |
+| `lcb_integration/grading.py` | The resources server compares returned outputs with the expected answers using `testing_util.py`. |
 | `assertion_harness/__init__.py`, `check.py` | The assertion harness, uploaded the same way. |
 | `sandbox_limits.py` | Task memory limits for both harnesses, uploaded the same way. |
+| `plain_values.py` | Encodes returned values in the sandbox and decodes them on the server for function calls. |
 | `sandbox/Dockerfile` | Builds the sandbox image; not uploaded. |
 | Everything else, including the server entrypoints and `sandbox_execution.py` (which does the upload) | Only in the Gym server. |
 
