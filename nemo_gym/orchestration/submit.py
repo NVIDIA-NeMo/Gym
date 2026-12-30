@@ -809,6 +809,11 @@ def _recover(
                 benchmark,
                 fresh_restart=True,
                 accounting_snapshot=collected.accounting_snapshot if collected is not None else None,
+                **(
+                    {"accounting_reconciled": True}
+                    if collected is not None and collected.accounting_reconciled
+                    else {}
+                ),
                 max_walltime=max_walltime,
                 walltime_reason=walltime_reason,
                 **_spinup_timeout_raise(server_spinup_timeout_seconds, spinup_timeout_reason),

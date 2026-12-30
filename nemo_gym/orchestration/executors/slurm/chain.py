@@ -644,8 +644,9 @@ class ChainRecovery:
         a job.sh rendered before that option would reset them, so it is refused. ``accounting_snapshot`` is the
         collected evidence's ``accounting_snapshot``; it is required with ``keep_budget`` and rechecked under the
         resubmit lock before anything in the job dir changes, so a decision made on stale accounting is refused.
-        ``accounting_reconciled`` (with ``keep_budget``) admits the requeue marker that the collected evidence
-        reconciled from terminal scheduler records; it is replaced by a note just before the job is queued.
+        ``accounting_reconciled`` (with ``keep_budget`` or ``fresh_restart``) admits the requeue marker that the
+        collected evidence reconciled from terminal scheduler records; it is replaced by a note just before the job is
+        queued.
         ``repin`` (with ``keep_budget`` and ``repin_reason``) continues the run on that full Gym commit, which must be
         this launcher's: under the lock, after the live-job and snapshot checks, job.sh and resolved-config.yaml are
         rendered again with the new ref (and the MLflow pin tags that named the old one), the old files are kept
@@ -741,7 +742,10 @@ class ChainRecovery:
                     f"then {write_collector_config(True)}; else {write_collector_config(False)}; fi"
                 ]
             snapshot_check = []
-            reconciled = keep_budget and accounting_reconciled and accounted_walltime_s is not None
+            # A fresh restart starts a fresh budget, so only a kept one needs the accounted walltime itself.
+            reconciled = accounting_reconciled and (
+                fresh_restart or (keep_budget and accounted_walltime_s is not None)
+            )
             if keep_budget or fresh_restart:
                 stale = "run accounting changed since the recovery evidence was collected; collect it again"
                 if accounting_snapshot is None:
