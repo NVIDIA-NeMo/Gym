@@ -19,14 +19,17 @@ import json
 import os
 import resource
 import shutil
-import subprocess
+import signal
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
+import sandbox_execution
 import yaml
 from assertion_harness.check import _checked
+from lcb_integration.grading import grade_request
 from sandbox_execution import (
     check_assertions_in_sandbox,
     check_correctness_in_sandbox,
@@ -110,6 +113,15 @@ async def _grade(provider, config=None, generation=_SQUARE, **kwargs):
         )
 
 
+def _sleep_instead_of_grading(*args):
+    time.sleep(60)
+
+
+def _check_timer(reader, writer):
+    grade_request(reader, writer, 2, 256)
+    assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)
+
+
 class TestSandboxLifecycle:
     async def test_request_spec_and_deadline(self) -> None:
         provider = _FakeProvider()
@@ -156,25 +168,38 @@ class TestSandboxLifecycle:
         assert provider.grading_timeout == request["deadline_s"] + 60
 
     def test_grading_timer_stops_before_interpreter_shutdown(self) -> None:
-        # Check the timer in the real grading process, without relying on how quickly Python exits.
-        worker = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import runpy, signal; runpy.run_module('lcb_integration.grading', run_name='__main__'); "
-                "assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)",
-                "2",
-                "256",
-            ],
-            cwd=Path(__file__).resolve().parents[1],
-            input=_SAMPLE["input_output"] + "\n" + _SQUARE_RUN,
-            text=True,
-            errors="replace",
-            capture_output=True,
-            timeout=30,
-        )
-        assert worker.returncode == 0, worker.stderr
-        assert json.loads(worker.stdout)[0] == [True, True]
+        # Exercise the worker entry point in a separate process so its resource limits stay local.
+        context = sandbox_execution._GRADER_CONTEXT
+        reader, request = context.Pipe(duplex=False)
+        response, writer = context.Pipe(duplex=False)
+        with reader, request, response, writer:
+            request.send_bytes(_SAMPLE["input_output"].encode())
+            request.send_bytes(_SQUARE_RUN.encode())
+            process = context.Process(target=_check_timer, args=(reader, writer))
+            process.start()
+            process.join(15)
+            if process.is_alive():
+                process.kill()
+                process.join()
+            assert process.exitcode == 0
+            assert json.loads(response.recv_bytes())[0] == [True, True]
+
+    async def test_grading_uses_a_fresh_process_per_submission(self, monkeypatch) -> None:
+        context = sandbox_execution._GRADER_CONTEXT
+        start = context.Process.start
+        pids = []
+
+        def record_start(process):
+            start(process)
+            pids.append(process.pid)
+
+        monkeypatch.setattr(context.Process, "start", record_start)
+        wrong = _FakeProvider(result_json=_SQUARE_RUN.replace("25", "24"))
+        right_result, wrong_result = await asyncio.gather(_grade(_FakeProvider()), _grade(wrong))
+        assert right_result[0] == [True, True]
+        assert wrong_result[0] == [True, -2]
+        assert (await _grade(_FakeProvider()))[0] == [True, True]
+        assert len(set(pids)) == 3
 
     async def test_expensive_return_value_hits_grading_deadline(self) -> None:
         # Distinct integers that all hash to zero. Rebuilding this small set takes quadratic work.
@@ -198,25 +223,46 @@ class TestSandboxLifecycle:
         assert result == [-4]
         assert metadata["stage"] == "grading" and "memory" in metadata["error_message"]
 
-    async def test_cancelling_grading_reaps_the_process(self, monkeypatch) -> None:
+    @pytest.mark.parametrize("during_start", [True, False], ids=["startup", "reading-report"])
+    async def test_cancelling_grading_reaps_the_process(self, monkeypatch, during_start) -> None:
         started = asyncio.Event()
-        spawn = asyncio.create_subprocess_exec
-        children = []
+        context = sandbox_execution._GRADER_CONTEXT
+        start = context.Process.start
+        loop = asyncio.get_running_loop()
+        pids = []
 
-        async def start(*args, **kwargs):
-            process = await spawn(sys.executable, "-c", "import time; time.sleep(60)", **kwargs)
-            children.append(process)
-            started.set()
-            return process
+        exchange = sandbox_execution._exchange
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+        def record_start(process):
+            start(process)
+            pids.append(process.pid)
+            if during_start:
+                loop.call_soon_threadsafe(started.set)
+
+        def record_exchange(*args):
+            if not during_start:
+                loop.call_soon_threadsafe(started.set)
+            return exchange(*args)
+
+        monkeypatch.setattr(context.Process, "start", record_start)
+        monkeypatch.setattr(sandbox_execution, "_exchange", record_exchange)
+        monkeypatch.setattr(sandbox_execution, "_grade_in_child", _sleep_instead_of_grading)
         task = asyncio.create_task(_grade(_FakeProvider()))
         await asyncio.wait_for(started.wait(), timeout=10)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
-        [child] = children
-        assert child.returncode is not None
+            await asyncio.wait_for(task, timeout=5)
+        [pid] = pids
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    async def test_grader_start_failure_is_a_verifier_error(self, monkeypatch) -> None:
+        def fail_start(process):
+            raise OSError("out of resources")
+
+        monkeypatch.setattr(sandbox_execution._GRADER_CONTEXT.Process, "start", fail_start)
+        with pytest.raises(SandboxVerificationError, match="out of resources"):
+            await _grade(_FakeProvider())
 
     async def test_assertion_tests_reach_the_runner(self) -> None:
         provider = _FakeProvider(result_json='{"result": [true], "metadata": null}')

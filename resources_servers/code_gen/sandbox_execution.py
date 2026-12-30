@@ -22,11 +22,14 @@ results. A sandbox or runner failure raises ``SandboxVerificationError`` so the 
 
 import asyncio
 import json
+import multiprocessing
 import os
 import signal
-import sys
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from multiprocessing.connection import Connection, wait
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -81,45 +84,84 @@ def _runner_files() -> dict[str, str]:
     }
 
 
-# Each grader imports NumPy and holds a copy of the report. Bound simultaneous workers across sandbox loans.
+# Fork only from a clean interpreter, never from the multithreaded resources server.
+# Each submission still gets its own process, memory cap, timer and pair of one-way pipes.
+_GRADER_CONTEXT = multiprocessing.get_context("forkserver")
+_GRADER_CONTEXT.set_forkserver_preload(
+    ["lcb_integration.grader_preload", "lcb_integration.grading", __name__, "__main__"]
+)
 _GRADERS = asyncio.Semaphore(min(os.process_cpu_count() or 1, 8))
+# Process.start() also polls previous children. Serialize it with join() so two threads never
+# consume the same forkserver exit status. Grading and pipe I/O still run concurrently.
+_GRADER_LIFECYCLE = ThreadPoolExecutor(max_workers=1)
+
+
+def _grade_in_child(request: Connection, response: Connection, timeout: float, memory_limit_mb: int) -> None:
+    from lcb_integration.grading import grade_request
+
+    grade_request(request, response, timeout, memory_limit_mb)
+
+
+def _exchange(request: Connection, response: Connection, sentinel: int, in_outs: dict[str, Any], report: str) -> bytes:
+    # A memory limit or timeout can terminate the reader partway through a large report.
+    with suppress(BrokenPipeError):
+        request.send_bytes(json.dumps(in_outs).encode())
+        request.send_bytes(report.encode())
+    try:
+        output = response.recv_bytes()
+    except EOFError:
+        output = b""
+    # Wait for exit without consuming the status or blocking other graders from starting.
+    wait([sentinel])
+    return output
+
+
+def _reap_grader(process: BaseProcess) -> int | None:
+    if process.pid is None:
+        return None
+    if process.is_alive():
+        process.kill()
+    process.join()
+    return process.exitcode
 
 
 async def _grade_report(
     in_outs: dict[str, Any], report: str, *, timeout: float, memory_limit_mb: int | None
 ) -> tuple[list[bool | int], dict[str, Any]]:
     """Decode and compare in a disposable trusted process, never in the submission or server process."""
-    async with _GRADERS:
-        try:
-            process = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-m",
-                "lcb_integration.grading",
-                str(timeout),
-                str(memory_limit_mb or 4096),
-                cwd=_CODE_GEN_DIR,
-                env=os.environ | cpu_cap_env(1),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-            )
-        except OSError as error:
-            raise SandboxVerificationError(VERIFIER_ERROR, f"Could not start grader: {error}") from error
-        try:
-            # The child times each comparison. This outer deadline also bounds startup and pipe I/O.
-            async with asyncio.timeout(exec_timeout_s(timeout, len(in_outs["inputs"]))):
-                data = json.dumps(in_outs).encode() + b"\n" + report.encode()
-                output, _ = await process.communicate(data)
-        except TimeoutError as error:
-            raise SandboxVerificationError(VERIFIER_ERROR, "Grader did not respond") from error
-        finally:
-            if process.returncode is None:
-                with suppress(ProcessLookupError):
-                    process.kill()
-                await process.communicate()
-    if process.returncode == -signal.SIGALRM:
+    loop = asyncio.get_running_loop()
+    try:
+        async with _GRADERS, asyncio.timeout(exec_timeout_s(timeout, len(in_outs["inputs"]))):
+            reader, request = _GRADER_CONTEXT.Pipe(duplex=False)
+            response, writer = _GRADER_CONTEXT.Pipe(duplex=False)
+            with reader, request, response, writer:
+                process = _GRADER_CONTEXT.Process(
+                    target=_grade_in_child, args=(reader, writer, timeout, memory_limit_mb or 4096)
+                )
+                exchange = None
+                try:
+                    await loop.run_in_executor(_GRADER_LIFECYCLE, process.start)
+                    reader.close()
+                    writer.close()
+                    exchange = loop.run_in_executor(
+                        None, _exchange, request, response, process.sentinel, in_outs, report
+                    )
+                    output = await asyncio.shield(exchange)
+                finally:
+                    # Queue cleanup behind start even when cancellation interrupts startup. Killing the
+                    # child releases any blocked pipe I/O before we close our end of the pipes.
+                    exitcode = await loop.run_in_executor(_GRADER_LIFECYCLE, _reap_grader, process)
+                    if exchange is not None and not exchange.done():
+                        await exchange
+                    process.close()
+    except TimeoutError as error:
+        raise SandboxVerificationError(VERIFIER_ERROR, "Grader did not respond") from error
+    except (OSError, EOFError) as error:
+        raise SandboxVerificationError(VERIFIER_ERROR, f"Grader communication failed: {error}") from error
+    if exitcode == -signal.SIGALRM:
         return [-3], {"stage": "grading", "error_code": -3, "error_message": "Time Limit Exceeded"}
-    if process.returncode:
-        raise SandboxVerificationError(VERIFIER_ERROR, f"Grader failed (exit={process.returncode})")
+    if exitcode:
+        raise SandboxVerificationError(VERIFIER_ERROR, f"Grader failed (exit={exitcode})")
     try:
         results, metadata = json.loads(output)
     except ValueError as error:

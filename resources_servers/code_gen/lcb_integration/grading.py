@@ -26,6 +26,7 @@ import signal
 import sys
 import traceback
 from collections.abc import Iterable, Iterator
+from multiprocessing.connection import Connection
 from typing import Any, Literal
 
 import numpy as np
@@ -337,28 +338,33 @@ def _timed_outcomes(run: UnitTestRun, timeout: float) -> Iterator[CaseOutcome]:
         yield outcome
 
 
-def _main(timeout: float, memory_limit_mb: int) -> None:
-    # Only the first line is trusted task data. Limit the worker before it reads any sandbox output.
-    in_outs = json.loads(sys.stdin.buffer.readline())
+def _grade_request(request: Connection, timeout: float, memory_limit_mb: int) -> bytes:
+    # The first message is trusted task data. Limit the worker before receiving any sandbox output.
+    in_outs = json.loads(request.recv_bytes())
     if sys.platform.startswith("linux"):
         limit_address_space(memory_limit_mb)
     # The default disposition terminates even a comparison stuck in native code.
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.setitimer(signal.ITIMER_REAL, timeout or len(in_outs["inputs"]) + 5)
     try:
-        run = parse_unit_test_run(sys.stdin.buffer.read(), num_tests=len(in_outs["inputs"]))
+        run = parse_unit_test_run(request.recv_bytes(), num_tests=len(in_outs["inputs"]))
     except ValueError:
         # A malformed outer result means the runner failed to report what ran.
         sys.exit("Invalid sandbox runner result")
     result = grade_outcomes(in_outs, _timed_outcomes(run, timeout), memory=run.memory)
-    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode("utf-8", errors="replace"))
+    return json.dumps(result, ensure_ascii=False).encode("utf-8", errors="replace")
 
 
-if __name__ == "__main__":
-    try:
-        _main(float(sys.argv[1]), int(sys.argv[2]))
-    except MemoryError:
-        print('[[-4], {"error_code": -4, "error_message": "Grading memory limit exceeded", "stage": "grading"}]')
-    finally:
-        # Interpreter shutdown can take longer than a short test limit, even after writing a correct grade.
-        signal.setitimer(signal.ITIMER_REAL, 0)
+def grade_request(request: Connection, response: Connection, timeout: float, memory_limit_mb: int) -> None:
+    """Grade exactly one report in a fresh child. Only JSON bytes cross the pipes."""
+    with request, response:
+        try:
+            output = _grade_request(request, timeout, memory_limit_mb)
+        except MemoryError:
+            output = (
+                b'[[-4], {"error_code": -4, "error_message": "Grading memory limit exceeded", "stage": "grading"}]'
+            )
+        finally:
+            # A slow reader or interpreter shutdown must not turn a completed comparison into a timeout.
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        response.send_bytes(output)
