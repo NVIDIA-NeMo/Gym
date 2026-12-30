@@ -930,6 +930,50 @@ async def test_upload_falls_back_to_cp_when_the_file_cannot_be_renamed_over(
     assert [path.name for path in target.parent.iterdir()] == ["hosts"]
 
 
+@requires_sh
+@pytest.mark.parametrize("ended_by", ["cancellation", "timeout"])
+async def test_upload_killed_while_copying_leaves_no_partial_copy(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ended_by: str
+) -> None:
+    tools, staging, shared = tmp_path / "bin", tmp_path / "staging", tmp_path / "shared"
+    for folder in (tools, staging, shared):
+        folder.mkdir()
+    partial_seen = tmp_path / "partial-seen"
+    # Runs the command that follows the instance name, as `apptainer exec` does.
+    (tools / "apptainer").write_text(
+        '#!/bin/sh\nwhile case "$1" in instance://*) false;; esac; do shift; done\nshift\nexec "$@"\n'
+    )
+    # A copy that has written the partial file and is still running when the upload ends.
+    (tools / "cp").write_text(
+        f'#!/bin/sh\nfor last; do :; done\necho part > "$last"\nls {shared} > {partial_seen}\nsleep 60\n'
+    )
+    for tool in tools.iterdir():
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools), prepend=":")
+    provider = apptainer_provider.ApptainerProvider(exec={"default_timeout_s": 1 if ended_by == "timeout" else 30})
+    monkeypatch.setattr(provider, "_binary", str(tools / "apptainer"))
+    source = tmp_path / "source"
+    source.write_bytes(b"payload")
+    upload = partial(
+        provider.upload_file, _make_handle(staging, mount=str(staging)), source, str(shared / "runner.py")
+    )
+
+    if ended_by == "timeout":
+        with pytest.raises(RuntimeError, match="timed out"):
+            await upload()
+    else:
+        with anyio.fail_after(20):
+            async with anyio.create_task_group() as group:
+                group.start_soon(upload)
+                while not (partial_seen.exists() and partial_seen.read_text()):
+                    await anyio.sleep(0.01)
+                group.cancel_scope.cancel()
+
+    assert partial_seen.read_text().startswith("runner.py.")
+    assert list(shared.iterdir()) == []
+    assert list(staging.iterdir()) == []
+
+
 async def test_download_fast_path(fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     staging = tmp_path / "staging"
     (staging / "out").mkdir(parents=True)
