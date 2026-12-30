@@ -165,7 +165,7 @@ def served_judge(tmp_path: Path, **overrides) -> SubmitConfig:
                 "node_pool": "judge",
             },
         },
-        extra_args={"qos": "gpu_normal", "nodes": "2", "comment": "xstest"},
+        extra_args={"qos": "gpu_normal", "reservation": "gpu_nodes", "nodes": "2", "comment": "xstest"},
         **overrides,
     )
 
@@ -179,9 +179,9 @@ def test_a_judge_served_beside_the_policy_takes_the_served_judge_profile(tmp_pat
     assert profile.partition == "batch" and "'judge'" in profile.partition_source
     # The saved judge pool in its saved shape; the policy pool is gone.
     assert profile.compute.node_pools == {"judge": config.compute["cluster"].node_pools["judge"]}
-    # A GPU job like the run: the run's job-level QOS stays; the original allocation's size does not.
+    # A GPU job like the run: the run's job-level QOS and reservation stay; the original allocation's size does not.
     assert profile.qos == "gpu_normal" and profile.qos_source == "the run's job-level QOS"
-    assert profile.compute.extra_args == {"qos": "gpu_normal", "comment": "xstest"}
+    assert profile.compute.extra_args == {"qos": "gpu_normal", "reservation": "gpu_nodes", "comment": "xstest"}
     assert profile.walltime == "02:00:00" and profile.compute.walltime == "02:00:00"
     assert profile.compute.account == "a"
     report = profile.report()
@@ -293,7 +293,10 @@ def test_the_walltime_is_the_segment_walltime_bounded_by_the_partition_max_time(
 
 
 def test_the_judge_job_runs_the_reverify_command_on_one_cpu_node_without_any_service(tmp_path) -> None:
-    config = model_served(tmp_path, extra_args={"qos": "normal", "gres": "gpu:8", "comment": "campaign"})
+    config = model_served(
+        tmp_path,
+        extra_args={"qos": "normal", "gres": "gpu:8", "reservation": "gpu_nodes", "comment": "campaign"},
+    )
     profile = judge_execution_profile(
         config, "cluster", "cpu", "--judge-partition", {"max_time": "8:00:00", "max_time_s": 28800, "error": None}
     )
@@ -308,12 +311,12 @@ def test_the_judge_job_runs_the_reverify_command_on_one_cpu_node_without_any_ser
     assert job.driver.env == config.driver.env and job.driver.gym_install == config.driver.gym_install
     assert job.driver.container == config.driver.container
     compute = job.compute["cluster"]
-    # GPU resources, node-shape directives and the QOS of the original allocation do not follow; the rest does.
+    # GPU resources, node-shape directives, the QOS and the reservation of the original allocation do not follow.
     assert compute.extra_args == {"comment": "campaign"}
     script = build_sbatch_script(job, "bench", bench, compute, Path("/jobs/bench"))
     assert "#SBATCH --partition=cpu" in script and "#SBATCH --nodes=1" in script
     assert "#SBATCH --gpus-per-node=0" in script and "#SBATCH --time=04:00:00" in script
-    assert "--qos" not in script and "--gres" not in script
+    assert "--qos" not in script and "--gres" not in script and "--reservation" not in script
     assert "vllm serve" not in script and "gym eval run" not in script and "afternotok" not in script
     assert command in script
 
