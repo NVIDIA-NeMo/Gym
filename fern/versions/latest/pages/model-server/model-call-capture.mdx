@@ -350,6 +350,9 @@ the training-token records (ledger rows, manifest records and failures, receipts
 an unnamed agent, so a single-agent record keeps its earlier shape. `ModelCallRecord` always has both and
 sets them to `null`. Read an absent field and `null` as the same thing: the agent is unnamed.
 
+Hermes and OpenClaw name one agent instance per agent session, such as `hermes.<hash of the session ID>`. They leave
+the name out when training token capture is on, because capture builds one training sample per agent instance.
+
 A call that a Gym server made while handling a rollout, such as a judge call from a resources server's
 `/verify`, also carries `caller_server`: the top-level config name of the server that made it, read from its
 `NEMO_GYM_CONFIG_PATH`. The field is

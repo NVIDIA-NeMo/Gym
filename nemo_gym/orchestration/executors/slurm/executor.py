@@ -33,7 +33,7 @@ from typing import Any
 import yaml
 
 from nemo_gym import __version__
-from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME
+from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME, JOB_SCRIPT_FILENAME
 from nemo_gym.eval.recovery.evidence import (
     CollectedEvidence,
 )
@@ -78,6 +78,7 @@ from nemo_gym.orchestration.executors.slurm.scheduler import (
 from nemo_gym.orchestration.executors.slurm.script import (
     _resolve_env,
     build_sbatch_script,
+    planned_directories,
     planned_log_sources,
 )
 from nemo_gym.orchestration.executors.slurm_control import parse_terminate_output, render_terminate_script
@@ -202,7 +203,14 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
             return None
 
         record = self._pending_record(
-            cluster, compute, gym_job_id, now, remote_run_dir, benchmark_names, planned_log_sources(config, compute)
+            cluster,
+            compute,
+            gym_job_id,
+            now,
+            remote_run_dir,
+            benchmark_names,
+            planned_log_sources(config, compute),
+            config,
         )
         record.environment = self.submission_environment(
             config,
@@ -221,7 +229,9 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                 # happens to this process or its connection.
                 write_record = partial(_write_run_record, conn)
                 self.persist_pending(record, config, write_record)
-                submits = _submit_commands({name: remote_run_dir / name / "job.sh" for name in benchmark_names})
+                submits = _submit_commands(
+                    {name: remote_run_dir / name / JOB_SCRIPT_FILENAME for name in benchmark_names}
+                )
                 # Said now, because a command killed while Slurm is asked cannot say it later.
                 print(f"Submitting {gym_job_id}; its record is in {remote_run_dir}", file=sys.stderr)
                 try:
@@ -379,10 +389,16 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         remote_run_dir: Path,
         benchmark_names: list[str],
         log_sources: list[LogSource],
+        config: SubmitConfig,
     ) -> SubmissionRecord:
         """The submission before Slurm is asked: its jobs have neither an id nor an error yet."""
         benchmarks = [
-            BenchmarkJob(benchmark=name, job_dir=str(remote_run_dir / name), log_sources=log_sources)
+            BenchmarkJob(
+                benchmark=name,
+                job_dir=str(remote_run_dir / name),
+                log_sources=log_sources,
+                **planned_directories(config, name, remote_run_dir / name),
+            )
             for name in benchmark_names
         ]
         return SubmissionRecord(
@@ -437,7 +453,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
             for directory in (bench_dir, bench_dir / LOGS_DIRNAME, bench_dir / ARTIFACTS_DIRNAME):
                 directory.chmod(0o755)
             script = build_sbatch_script(config, name, benchmark, compute, remote_run_dir / name)
-            job_script = bench_dir / "job.sh"
+            job_script = bench_dir / JOB_SCRIPT_FILENAME
             job_script.write_text(script)
             job_script.chmod(0o600)
             if otel_active(config):

@@ -216,6 +216,8 @@ def test_the_record_is_complete_before_slurm_is_asked(
     assert (seen["gym_job_id"], seen["run_dir"]) == (final["gym_job_id"], final["run_dir"])
     assert [(job["job_id"], job["error"]) for job in seen["benchmarks"]] == [(None, None)]
     assert SubmissionRecord.load(seen).failed == []
+    # Where the job writes is known by then too.
+    assert seen["benchmarks"][0]["artifacts_dir"] == final["benchmarks"][0]["artifacts_dir"] is not None
 
 
 def test_nothing_is_queued_when_the_record_cannot_be_written(
