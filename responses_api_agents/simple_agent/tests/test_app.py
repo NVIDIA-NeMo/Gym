@@ -4748,3 +4748,47 @@ class TestContinuationSessions:
             "call-resp-1",
             "call-resp-3",
         ]
+
+
+@pytest.mark.parametrize("context_refusal", [True, False])
+def test_a_context_window_refusal_ends_the_turn_on_the_context_limit(context_refusal: bool) -> None:
+    """The model server answers a request over the context window with an empty length cutoff and marks it in the
+    metadata. Only that marker makes the outcome ``model_context_limit``; a generated cutoff states no outcome."""
+    marker = (
+        {"nemo_gym_request_refusal_reason": "context_length_exceeded", "nemo_gym_context_window_exceeded": "true"}
+        if context_refusal
+        else None
+    )
+    server, server_client = _make_agent(False)
+    server_client.post = AsyncMock(
+        return_value=_mock_response(
+            {
+                "id": "resp-1",
+                "created_at": 1.0,
+                "model": "model",
+                "object": "response",
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output": [],
+                "metadata": marker,
+            }
+        )
+    )
+
+    response = TestClient(server.setup_webserver()).post("/v1/responses", json={"input": "synthetic"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "incomplete"
+    assert body["error"] is None
+    assert server_client.post.await_count == 1
+    if context_refusal:
+        assert AgentOutcome.model_validate_json(body["metadata"][AGENT_OUTCOME_METADATA_KEY]) == AgentOutcome(
+            failure_kind="model_context_limit"
+        )
+        assert body["metadata"]["nemo_gym_context_window_exceeded"] == "true"
+    else:
+        assert AGENT_OUTCOME_METADATA_KEY not in (body["metadata"] or {})
