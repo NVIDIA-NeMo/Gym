@@ -172,6 +172,15 @@ class HostWorkerLauncher:
             )
 
 
+def eval_call_id(sample_id: int | str) -> str:
+    """The id one Inspect eval call knows a sample by: its text, so the integer 1 and the string "1" are one id.
+
+    Gym keeps such ids apart as two samples. A batched worker is one eval call and takes each of these ids once,
+    so two samples whose ids are alike as text run in different workers.
+    """
+    return str(sample_id)
+
+
 class Worker:
     """One started worker and the episodes it is running."""
 
@@ -189,8 +198,8 @@ class Worker:
         self.capacity = capacity
         self.info: dict[str, Any] = {}
         self.failure: WorkerFailed | None = None
-        # Sample ids this worker has been given. Inspect runs a sample id once per eval call, and a batched
-        # worker is one call, so a repeat of a sample goes to another worker.
+        # Sample ids this worker has been given, as ``eval_call_id`` names them. Inspect runs a sample id once per
+        # eval call, and a batched worker is one call, so a repeat of a sample goes to another worker.
         self.seen: set[str] = set()
         # Places held for episodes whose command is not sent yet, samples it has finished, and whether it takes
         # no more.
@@ -200,6 +209,10 @@ class Worker:
         self._channel = channel
         self._on_message = on_message
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        # Episodes whose sample the worker was given and has not reported on. An episode that stopped waiting (it
+        # timed out, say) leaves ``_pending`` at once, but its sample runs on, and can call a model, until its
+        # result arrives or the worker ends.
+        self.running: set[str] = set()
         self._reader: asyncio.Task[None] | None = None
         # While starting: whether the worker is waiting for another worker's load of its task to end, whether
         # its own load is running, and the failure it starts with when the load it waited for never ended.
@@ -273,6 +286,7 @@ class Worker:
                     return
                 kind = message.get("type")
                 if kind == "result":
+                    self.running.discard(message.get("episode", ""))
                     future = self._pending.pop(message.get("episode", ""), None)
                     if future is not None and not future.done():
                         future.set_result(message)
@@ -296,6 +310,7 @@ class Worker:
             if not future.done():
                 future.set_exception(failure)
         self._pending.clear()
+        self.running.clear()
 
     async def run(self, episode: str, sample_id: int | str, sample_hash: str) -> dict[str, Any]:
         """Run one sample and return the worker's result message for it."""
@@ -303,7 +318,8 @@ class Worker:
             raise self.failure
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[episode] = future
-        self.seen.add(json.dumps(sample_id))
+        self.running.add(episode)
+        self.seen.add(eval_call_id(sample_id))
         try:
             await self._channel.send(
                 {"cmd": "run", "episode": episode, "sample_id": sample_id, "sample_hash": sample_hash}
@@ -373,6 +389,10 @@ class WorkerPool:
     @property
     def batched(self) -> bool:
         return self._capacity > 1
+
+    def running(self, worker_id: str) -> set[str]:
+        """The episodes whose samples are running in a worker, those that stopped waiting for a result included."""
+        return next((set(worker.running) for worker in self._workers if worker.worker_id == worker_id), set())
 
     async def _start(self, settings: Mapping[str, Any]) -> Worker:
         self._count += 1
@@ -444,7 +464,7 @@ class WorkerPool:
         self, group: str, settings: Mapping[str, Any], *, episode: str, sample_id: int | str, sample_hash: str
     ) -> dict[str, Any]:
         """Run one sample; raises ``WorkerFailed`` when no result came back."""
-        worker = await self._worker(group, settings, json.dumps(sample_id))
+        worker = await self._worker(group, settings, eval_call_id(sample_id))
         held = True
         try:
             if self._cancelled():

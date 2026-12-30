@@ -157,6 +157,23 @@ async def test_a_cancelled_episode_retires_its_worker_and_the_next_episode_gets_
     assert all(channel.stopped for channel in launcher.channels)
 
 
+async def test_a_batched_worker_takes_an_id_once_as_inspect_reads_ids_and_the_ids_stay_typed():
+    launcher = ScriptedLauncher(lambda command: OK)
+    pool = make_pool(launcher, samples_per_worker=4, max_workers=2)
+
+    # The integer 1 and the string "1" are one id to a running Inspect eval call, so they cannot share a worker.
+    await run(pool, "e1", 1)
+    await run(pool, "e2", "1")
+    # Another id shares the first worker, and a repeat of an id both workers have run gets a fresh worker.
+    await run(pool, "e3", 2)
+    await run(pool, "e4", 1)
+
+    given = [[command["sample_id"] for command in channel.commands] for channel in launcher.channels]
+    assert given == [[1, 2], ["1"], [1]]
+    assert [type(sample_id) for sample_id in given[0] + given[1]] == [int, int, str]
+    await pool.close()
+
+
 async def test_an_idle_worker_of_another_task_makes_room_when_the_pool_is_full():
     launcher = ScriptedLauncher(lambda command: OK)
     pool = make_pool(launcher, samples_per_worker=4)
