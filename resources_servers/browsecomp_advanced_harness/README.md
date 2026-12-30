@@ -36,10 +36,12 @@ tool error. `0` spends attempts from the first rate limit. `provider_request_tim
 total time of one HTTP attempt, and a dropped connection is retried at most three times within an attempt.
 
 A rejected account stops the server instead of failing the call, because every later search would fail too: a 401, a 403
-that does not refuse one request's content, and from Exa a 402, which means no credits or a spent budget. `gym eval run`
-then stops the run with `provider_credentials_rejected`: it starts no more rollouts, keeps the finished ones, and a
-Slurm chain does not continue by itself. Fix the account, then run `gym eval resubmit --recover`. Any other Exa error,
-such as a 400, fails its call, and the agent sees a tool error. It is never shown as a search without results.
+that does not refuse one request's content, and an account without credits or over its limit (402 from Exa, 432 or 433
+from Tavily). `gym eval run` then stops the run with `provider_credentials_rejected`: it starts no more rollouts, keeps
+the finished ones, and a Slurm chain does not continue by itself. Fix the account, then run
+`gym eval resubmit --recover`. This needs `num_workers: 1`, the default: with more workers, uvicorn replaces the worker
+that stopped and the run goes on. Any other Exa error, such as a 400, fails its call, and the agent sees a tool error.
+It is never shown as a search without results.
 
 ## Workspace sandbox
 

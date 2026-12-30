@@ -201,7 +201,10 @@ def test_a_credentials_stop_names_the_fix_then_the_recovery_as_gyms_own_stop_tex
     decision.evidence = _terminal("provider_credentials_rejected", 10)
     verdict = operator_verdict(_failed_task(), decision)
     assert verdict["state"] == "needs_action"
-    assert verdict["action"] == "fix the credentials, then run `gym eval resubmit GYM_JOB_ID BENCHMARK --recover`"
+    assert (
+        verdict["action"]
+        == "fix the provider account (its key or its credits), then run `gym eval resubmit GYM_JOB_ID BENCHMARK --recover`"
+    )
 
 
 def test_a_refused_sandbox_request_names_the_fix_then_the_recovery():
@@ -396,7 +399,9 @@ def test_non_budget_stops_keep_their_typed_remedy():
         RecoveryAction.STOP, "10 failure(s) typed provider_credentials_rejected", {IdentityState.TERMINAL: 10}
     )
     decision.evidence = _terminal("provider_credentials_rejected", 10)
-    assert operator_verdict(_failed_task(), decision)["action"].startswith("fix the credentials, then")
+    assert operator_verdict(_failed_task(), decision)["action"].startswith(
+        "fix the provider account (its key or its credits), then"
+    )
 
 
 def _refused_outcome(refusal):

@@ -516,7 +516,10 @@ def test_a_missing_results_file_is_no_budget_continuation(tmp_path, slurm_bin):
 @pytest.mark.parametrize(
     ("reason", "action"),
     [
-        ("CREDENTIALS_REJECTED_REASON", "fix the credentials, then run `gym eval resubmit gym-job-x gsm8k --recover`"),
+        (
+            "CREDENTIALS_REJECTED_REASON",
+            "fix the provider account (its key or its credits), then run `gym eval resubmit gym-job-x gsm8k --recover`",
+        ),
         (
             "SPINUP_TIMEOUT_REASON",
             "raise the server start-up limit above the recorded one with `gym eval resubmit gym-job-x gsm8k --recover "

@@ -524,7 +524,7 @@ def _is_content_refusal(body: str) -> bool:
 
 
 def _check_auth_failure(provider: str, status: int, body: str) -> None:
-    """A 401, 402 or 403: raise SearchProviderRefusal for a content refusal, otherwise abort the benchmark."""
+    """A status that refuses the account: raise SearchProviderRefusal for a content refusal, otherwise abort."""
     if status == 403 and _is_content_refusal(body):
         print(f"[browsecomp][tool_fail][{provider}_refused] HTTP {status}: {body[:300]}", flush=True)
         raise SearchProviderRefusal(f"{provider} refused this request: {body[:200]}")
@@ -532,12 +532,12 @@ def _check_auth_failure(provider: str, status: int, body: str) -> None:
 
 
 def _abort_on_rejected_account(provider: str, status: int, body: str) -> None:
-    """A 401, or a 403 that is not a content refusal, means the API key is bad. A 402 means the account has no
-    credits left or is over its budget. Every search in the run would silently degrade, so exit with the code that
-    makes the run stop instead of producing a garbage score."""
+    """A 401, or a 403 that is not a content refusal, means the API key is bad. Exa's 402 and Tavily's 432 and 433
+    mean the account has no credits left or is over its limit. Every search in the run would silently degrade, so
+    exit with the code that makes the run stop instead of producing a garbage score."""
     tag, problem = (
-        ("payment_required", "account is out of credits or over its budget")
-        if status == 402
+        ("payment_required", "account is out of credits or over its limit")
+        if status in (402, 432, 433)
         else ("invalid_api_key", "API key rejected")
     )
     print(
@@ -585,7 +585,7 @@ class TavilySearchAIOHTTPClient(BaseModel):
             tries += 1
             response = await request(**request_kwargs)
 
-            if response.status in (401, 403):
+            if response.status in (401, 403, 432, 433):
                 _check_auth_failure("tavily", response.status, (await response.content.read()).decode())
 
             if response.status in RETRY_ERROR_CODES:

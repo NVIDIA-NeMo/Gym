@@ -886,7 +886,8 @@ def _collect_and_rejudge(
     saved run is complete afterwards, by the rule ``check_completion`` applies. Whether a rejected run is retried is
     then read from the settled run (``_settled_rejection``). A non-strict run, a terminated run, a run stopped
     because its sandbox deployment takes no creates up (``provider_create_unrecorded``: the pass cannot complete it)
-    and a run stopped because a server exited (the pass needs the servers) keep the error as raised. A custom ``rollout_collection_driver`` runs neither this pass nor this check.
+    and a run stopped because a server exited (the pass needs the servers) keep the error as raised. A custom
+    ``rollout_collection_driver`` runs neither this pass nor this check.
 
     A resumed run grades its saved answers again first, while its servers are up, and only then runs its policy
     work: a recovery that resumes a run with both re-verifies the saved answers before the missing and retryable

@@ -128,8 +128,8 @@ SPINUP_TIMEOUT_REASON = (
     "the chain does not retry it; raise the limit with gym eval resubmit --recover --server-spinup-timeout-seconds N --spinup-timeout-reason TEXT"
 )
 CREDENTIALS_REJECTED_REASON = (
-    f"{PROVIDER_CREDENTIALS_REJECTED}: the provider refused the credentials; the chain does not retry it; "
-    "fix the credentials, then continue with gym eval resubmit --recover"
+    f"{PROVIDER_CREDENTIALS_REJECTED}: the provider refused the account; the chain does not retry it; "
+    "fix the provider account (its key or its credits), then continue with gym eval resubmit --recover"
 )
 PREPARE_FAILED_REASON = (
     f"{ENVIRONMENT_PREPARE_FAILED}: EVAL STOPPED: data preparation failed; the chain does not retry it; "

@@ -1440,7 +1440,7 @@ _NO_KNOWN_COMMAND = "read the stop reason; no recovery command is known for it"
 
 # The fix each typed stop needs before the recovery, as Gym's own stop texts give it, and the options it adds to it.
 _TYPED_REMEDIES: dict[str, tuple[str, tuple[str, ...]]] = {
-    PROVIDER_CREDENTIALS_REJECTED: ("fix the credentials, then run", ()),
+    PROVIDER_CREDENTIALS_REJECTED: ("fix the provider account (its key or its credits), then run", ()),
     PROVIDER_REQUEST_REJECTED: ("fix the sandbox request (for example its network policy), then run", ()),
     DRIVER_INSTALL_FAILED: (
         "fix the driver install (the ref, the network or the image; logs/driver-<job id>.log has the installer's "

@@ -217,7 +217,8 @@ PROVIDER_QUOTA_EXHAUSTED = "provider_quota_exhausted"
 # current user container; an unattributed lifecycle OOMKilled reason alone is insufficient.
 # Exit 137, message text, historical container state and sidecar OOMs are insufficient.
 PROVIDER_OOM_KILLED = "provider_oom_killed"
-# The provider answered HTTP 401 or 403: the credentials were refused (a sandbox provider's, or the grading API's).
+# The provider refused the account (a sandbox provider's, a search provider's or the grading API's): an HTTP 401 or
+# 403, or a search account without credits or over its limit.
 PROVIDER_CREDENTIALS_REJECTED = "provider_credentials_rejected"
 # The exit code of a Gym server that stops itself because a provider refused its account, so that the run ends with
 # ``PROVIDER_CREDENTIALS_REJECTED``. It is ``EX_NOPERM`` of sysexits.h, beside the driver's own 75 and 76.

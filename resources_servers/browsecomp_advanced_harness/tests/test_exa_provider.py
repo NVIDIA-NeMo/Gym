@@ -268,6 +268,9 @@ class TestExaProvider:
             # A 402 is about the account, whatever its tag: no credits, or a key or team over its budget.
             ("exa", 402, {"requestId": "r", "error": "No credits remaining.", "tag": "NO_MORE_CREDITS"}),
             ("exa", 402, {"requestId": "r", "error": "Budget exceeded.", "tag": "API_KEY_BUDGET_EXCEEDED"}),
+            # Tavily's own statuses for a spent plan and for a spent pay-as-you-go limit.
+            ("tavily", 432, {"detail": {"error": "This request exceeds your plan's set usage limit."}}),
+            ("tavily", 433, {"detail": {"error": "This request exceeds the pay-as-you-go limit."}}),
             # Only a 403 can be a refusal; a 401 is always a bad key.
             ("exa", 401, _EXA_REFUSAL),
             ("tavily", 401, {"detail": {"error": "Sorry, we've detected unsafe content."}}),
