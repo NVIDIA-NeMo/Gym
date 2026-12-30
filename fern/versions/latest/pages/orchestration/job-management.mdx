@@ -124,6 +124,8 @@ ruler: cancel requested; still RUNNING (the scheduler can take a moment to repor
 
 `--all` stops every live benchmark of the submission. Cancelling a whole submission by accident costs more than typing its id, so it lists the live jobs and asks you to type the submission's id. `--confirm ID` supplies it for scripts; there is no `--yes`. Without a terminal and without `--confirm` it fails and cancels nothing, and a wrong id cancels nothing. A benchmark the scheduler refuses to stop (another user's job, say) is reported on its own, the others still proceed, and the exit code is 1.
 
+`cancel` also exits with 1 when Slurm never confirmed the job and has nothing queued or running for it, because nothing was stopped and the job may still appear. Check its status again.
+
 ## Read a log
 
 ```bash

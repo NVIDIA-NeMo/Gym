@@ -75,16 +75,17 @@ def render_status_script(refs: Iterable[JobRef]) -> list[str]:
         "squeue_out=$(squeue --me --all --noheader --format='%i|%T|%Z' 2>&1); squeue_rc=$?",
         f'if [ "$squeue_rc" -ne 0 ]; then echo "{_MARK}{_SEP}{_KIND_SQUEUE_ERROR}{_SEP}$(echo "$squeue_out" | tr "\\n" " ")"; squeue_out=""; fi',
         'ids=""',
-        # What sbatch answered in $dir: the ids of the accepted jobs, and the newest answer. An accepted job's id is the
-        # last word, before the cluster name a federated sbatch adds. In plain bash, because a status can cover hundreds
-        # of jobs and each program started per job adds up.
+        # What sbatch answered in $dir: the id of the job it accepted last, and the newest answer. Only the last id,
+        # because Slurm's ids can start over, and the highest one is taken for the newest job. The id is the last word,
+        # before the cluster name a federated sbatch adds. In plain bash, because a status can cover hundreds of jobs
+        # and each program started per job adds up.
         "_gym_read_answers() {",
         '  submitted=""; answer=""',
         '  while IFS= read -r _line || [ -n "$_line" ]; do',
         '    answer=$_line; _id=""',
         '    case $_line in *:0) _id=${_line%:0}; _id=${_id%"${_id##*[![:space:]]}"}; _id=${_id##*[[:space:]]}; '
         "_id=${_id%%;*} ;; esac",
-        '    case $_id in ""|*[!0-9]*) ;; *) submitted="$submitted,$_id" ;; esac',
+        '    case $_id in ""|*[!0-9]*) ;; *) submitted=$_id ;; esac',
         f'  done 2>/dev/null < "$dir/{SUBMITTED_JOB_NAME}"',
         "}",
     ]
@@ -216,6 +217,8 @@ def _observe(
     recorded = [ref.job.job_id] if ref.job.job_id and ref.job.job_id.isdigit() else []
     job_ids = sorted({*chain, *recorded, *(job_id for job_id, _ in active)}, key=int)
     common = {"job_ids": job_ids, "files": files}
+    # With an unknown state too: an id that only the saved answers have is shown nowhere else.
+    newest = job_ids[-1] if job_ids else None
 
     running = [job_id for job_id, state in active if state not in _PENDING_STATES]
     if running or active:
@@ -226,7 +229,7 @@ def _observe(
 
     if squeue_error:
         # A failed queue query cannot show that no newer job is active, so an old completion proves nothing.
-        return ObservedStatus(state=JobState.UNKNOWN, detail=f"squeue failed: {squeue_error}", **common)
+        return ObservedStatus(state=JobState.UNKNOWN, detail=f"squeue failed: {squeue_error}", job_id=newest, **common)
 
     # Nothing of this run is queued or running, so its newest job says how it ended; an older job's outcome
     # is never borrowed, because accounting can lag behind the newest one.
@@ -240,7 +243,7 @@ def _observe(
             )
 
     if acct_error:
-        return ObservedStatus(state=JobState.UNKNOWN, detail=f"sacct failed: {acct_error}", **common)
+        return ObservedStatus(state=JobState.UNKNOWN, detail=f"sacct failed: {acct_error}", job_id=newest, **common)
     said = None
     if ref.job.job_id is None and ref.job.error:
         if not is_sbatch_unanswered(ref.job.error):
@@ -256,7 +259,7 @@ def _observe(
         return ObservedStatus(
             state=JobState.UNKNOWN, detail=f"sbatch did not say whether it queued the job: {said}", **common
         )
-    return ObservedStatus(state=JobState.UNKNOWN, detail="Slurm has no record of this job", **common)
+    return ObservedStatus(state=JobState.UNKNOWN, detail="Slurm has no record of this job", job_id=newest, **common)
 
 
 def state_from_sacct(native: str) -> JobState:

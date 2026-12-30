@@ -216,7 +216,8 @@ class SubmissionRecord(BaseModel):
 
     @property
     def failed(self) -> list[BenchmarkJob]:
-        return [b for b in self.benchmarks if b.job_id is None]
+        # With neither an id nor an error, the scheduler has not answered: that job may be queued.
+        return [b for b in self.benchmarks if b.job_id is None and b.error is not None]
 
     def benchmark_job(self, benchmark: str) -> BenchmarkJob:
         """This record's entry for `benchmark`; an unknown name is an error that lists the known ones."""

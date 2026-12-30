@@ -115,7 +115,7 @@ _JOB_ID_RE = re.compile(r"^\d+(;\S+)?$")
 # sbatch's own words for a job it did not queue, and for a failure to hear from the controller, which says nothing
 # about the job: Slurm can queue a job and still time out answering.
 SBATCH_REFUSED = "Batch job submission failed"
-SBATCH_NO_ANSWER = "timed out|unable to contact|socket|zero bytes|connection"
+SBATCH_NO_ANSWER = "timed out|unable to contact|socket|zero bytes|connection|not connected|broken pipe"
 
 # Held by `gym eval resubmit` from its scheduler check to its sbatch, so two resubmits cannot both queue a job.
 _RESUBMIT_LOCK = RESUBMIT_LOCK_NAME

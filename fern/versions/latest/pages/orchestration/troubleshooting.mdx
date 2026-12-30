@@ -153,6 +153,8 @@ The copy to `job.output_path` failed. Check that the path is writable on the clu
 
 `sbatch` rejected that benchmark's job, typically for an invalid account, partition, or resource request. The message is Slurm's own. Other benchmarks in the same submission are queued as normal and the command exits with status 1. Fix the config and resubmit the failed benchmark; a new submit creates a new run directory.
 
+When `sbatch` could not hear from Slurm, for example after a timeout, the message is `unknown <benchmark>: <sbatch message>` instead, because Slurm may still queue the job. Check it as described in [Slurm's reply was lost](#slurms-reply-was-lost) before you submit again.
+
 A message of `sbatch produced no result for this benchmark` means the shell session ended before reaching it.
 
 ### Slurm's reply was lost

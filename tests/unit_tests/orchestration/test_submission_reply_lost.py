@@ -34,7 +34,13 @@ from nemo_gym.orchestration.api import SubmitConfig
 from nemo_gym.orchestration.executors.connection import LocalConnection
 from nemo_gym.orchestration.executors.slurm import executor as slurm_executor
 from nemo_gym.orchestration.executors.slurm.scheduler import _sbatch_command
-from nemo_gym.orchestration.jobs import FailureCategory, JobState, load_submission_record, restore_index_entry
+from nemo_gym.orchestration.jobs import (
+    FailureCategory,
+    JobState,
+    SubmissionRecord,
+    load_submission_record,
+    restore_index_entry,
+)
 
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash needed")
@@ -145,6 +151,21 @@ def test_a_job_that_finished_before_anyone_looked_is_still_found(
     assert [(job.state, job.job_id) for job in found.jobs] == [(JobState.SUCCEEDED, "4201")]
 
 
+@pytest.mark.parametrize(
+    "tool, script", [("sacct", ""), ("sacct", "echo down; exit 1"), ("squeue", "echo down; exit 1")]
+)
+def test_a_job_keeps_its_id_while_slurm_cannot_say_how_it_ended(
+    tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch, tool: str, script: str
+) -> None:
+    gym_job_id = _submit_and_lose_the_reply(tmp_path, monkeypatch, "gsm8k")
+    _finish(cluster)
+    (tmp_path / "bin" / tool).write_text(f"#!/bin/bash\n{script}\n")
+
+    (found,) = api.status([gym_job_id])
+
+    assert [(job.state, job.job_id) for job in found.jobs] == [(JobState.UNKNOWN, "4201")]
+
+
 def test_another_machine_can_restore_the_submission_from_its_run_directory(
     tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -194,6 +215,7 @@ def test_the_record_is_complete_before_slurm_is_asked(
     final = json.loads(record.dumps())
     assert (seen["gym_job_id"], seen["run_dir"]) == (final["gym_job_id"], final["run_dir"])
     assert [(job["job_id"], job["error"]) for job in seen["benchmarks"]] == [(None, None)]
+    assert SubmissionRecord.load(seen).failed == []
 
 
 def test_nothing_is_queued_when_the_record_cannot_be_written(
@@ -251,7 +273,11 @@ def test_a_refusal_whose_reply_was_lost_is_reported_with_slurms_own_error(
 
 @pytest.mark.parametrize(
     "variable, answer",
-    [("REFUSE", "Socket timed out on send/recv operation"), ("ODD_ANSWER", "4201 and then a warning")],
+    [
+        ("REFUSE", "Socket timed out on send/recv operation"),
+        ("REFUSE", "Transport endpoint is not connected"),
+        ("ODD_ANSWER", "4201 and then a warning"),
+    ],
 )
 def test_an_answer_that_does_not_settle_it_is_shown_but_never_called_a_failure(
     tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch, variable: str, answer: str
@@ -431,6 +457,22 @@ def test_a_resubmit_adds_its_answer_to_the_earlier_ones(
 
     for found in (after_accepted, after_refused):
         assert [(job.state, job.job_id) for job in found.jobs] == [(JobState.SUCCEEDED, "4201")]
+
+
+def test_a_resubmitted_job_with_a_lower_id_is_the_newest(
+    tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Slurm's ids start over at some point, so the highest one need not be the newest job."""
+    record = api.submit(_config(tmp_path, "gsm8k"))
+    cluster.write_text(cluster.read_text().replace("|RUNNING|", "|FAILED|"))
+    sbatch = tmp_path / "bin" / "sbatch"
+    sbatch.write_text(sbatch.read_text().replace("id=$((4200 +", "id=$((15 +"))
+
+    assert api.resubmit(record.gym_job_id, "gsm8k").job_id == "17"
+    _finish(cluster)
+
+    (found,) = api.status([record.gym_job_id])
+    assert [(job.state, job.job_id) for job in found.jobs] == [(JobState.SUCCEEDED, "17")]
 
 
 def test_a_job_id_only_the_local_index_has_is_used(

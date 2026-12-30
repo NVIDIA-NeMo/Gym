@@ -172,14 +172,15 @@ def test_ssh_connection_writes_a_readable_file_under_a_private_umask(monkeypatch
 @pytest.mark.parametrize("mode", [{}, {"readable": True}, {"private": True}])
 def test_ssh_connection_dropped_while_sending_leaves_the_earlier_file_whole(monkeypatch: MonkeyPatch, tmp_path, mode):
     # The remote bash runs whatever part of the script arrived, and ends a cut heredoc where the input ends.
+    # A relative path, so that a cut one cannot name a file outside this directory.
     target = tmp_path / "gym-job.json"
-    script = _script_for(monkeypatch, target, '{"job_id": "4201",\n "error": null}\n', **mode)
+    script = _script_for(monkeypatch, Path(target.name), '{"job_id": "4201",\n "error": null}\n', **mode)
     # Without the last line everything the write needs has arrived, so nothing shorter may write.
     complete = len(script.rstrip("\n"))
 
     for arrived in range(0, complete, 5):
         target.write_text("the earlier record\n")
-        subprocess.run(["bash", "-s"], input=script[:arrived], text=True, capture_output=True)
+        subprocess.run(["bash", "-s"], input=script[:arrived], text=True, capture_output=True, cwd=tmp_path)
         assert target.read_text() == "the earlier record\n", script[:arrived]
 
 
