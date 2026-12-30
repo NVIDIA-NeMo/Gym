@@ -2321,6 +2321,12 @@ Set the keys individually, in a config or as overrides, e.g.:
                     raise ConfigError(f"{dir_key_name} must be a non-empty path string, got {dir_value!r}.")
                 global_config_dict[dir_key_name] = str(Path(dir_value).expanduser().resolve())
 
+            # Servers that save files beside the rollouts must see the launcher's path, even after changing cwd.
+            # Keep symlinks intact so the collector can still check for misplaced companion files.
+            output = global_config_dict.get("output_jsonl_fpath")
+            if isinstance(output, str) and output and not Path(output).is_absolute():
+                global_config_dict["output_jsonl_fpath"] = str(Path(output).absolute())
+
             # UV related configuration
             # An explicit `uv_cache_dir` wins, then a UV_CACHE_DIR the user already exported, then a
             # local folder under the cache root.

@@ -20,7 +20,8 @@ def default_root(output: str | Path | None) -> Path:
     """Keep deliverables beside this run's rollouts. Standalone servers must supply a directory."""
     if not output:
         raise ValueError("Set persist_deliverables_dir when running GDPVal without output_jsonl_fpath")
-    return Path(output).absolute().parent / "gdpval" / "deliverables_cache"
+    path = Path(output).absolute()
+    return path.parent / "gdpval" / path.name / "deliverables_cache"
 
 
 def task_dir(root: Union[str, Path], task_id: str) -> Path:

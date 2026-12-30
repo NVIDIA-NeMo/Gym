@@ -78,7 +78,7 @@ def test_deliverables_follow_the_run_output(tmp_path, monkeypatch) -> None:
     output = tmp_path / "artifacts" / "rollouts.jsonl"
     monkeypatch.setattr(GDPValResourcesServer, "_global_config", lambda self: {"output_jsonl_fpath": str(output)})
     server = _server(persist_deliverables_dir=None)
-    assert server.config.persist_deliverables_dir == str(output.parent / "gdpval" / "deliverables_cache")
+    assert server.config.persist_deliverables_dir == str(output.parent / "gdpval" / output.name / "deliverables_cache")
 
 
 # A submission with no files: /verify needs a deliverables directory, and the empty one leaves the transcript to judge.

@@ -13,8 +13,10 @@ from unittest.mock import AsyncMock, MagicMock
 import anyio
 import pytest
 from fastapi.testclient import TestClient
+from omegaconf import OmegaConf
 
 from nemo_gym.client import ServerClient
+from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.core import SESSION_LOST, EpisodeId, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, TaskId
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult
 from nemo_gym.server_runtime import (
@@ -27,6 +29,7 @@ from nemo_gym.server_runtime import (
 from resources_servers.gdpval import app as gdpval_app
 from resources_servers.gdpval import persisted_layout, task_sandbox
 from resources_servers.gdpval.app import GDPValResourcesServer, GDPValResourcesServerConfig, GDPValVerifyRequest
+from resources_servers.gdpval.transport_assignment import make_assignment_repair
 
 
 REFERENCE = "reference_files/abc/brief.txt"
@@ -77,7 +80,7 @@ def _server(tmp_path: Path, **extra) -> GDPValResourcesServer:
         tavily_api_key="test-key",
         sandbox_provider="sandbox",
         sandbox_config={"image": "unused-by-the-local-provider"},
-        persist_deliverables_dir=str(tmp_path / "persist"),
+        persist_deliverables_dir=extra.pop("persist_deliverables_dir", str(tmp_path / "persist")),
         **extra,
     )
     return GDPValResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
@@ -180,6 +183,54 @@ def test_a_finished_task_is_persisted_with_its_files_and_references(server, root
     assert _verify(client)["deliverables_dir"] == str(task_dir)
     assert _files(task_dir) == persisted, "a repeated /verify rescores the persisted files without collecting again"
     assert len(stopped) == 1
+
+
+def _submit_report(tmp_path, root, output, text, monkeypatch) -> Path:
+    monkeypatch.setattr(GDPValResourcesServer, "_global_config", lambda self: {"output_jsonl_fpath": output})
+    server = _server(tmp_path, persist_deliverables_dir=None)
+    with TestClient(server.setup_webserver()) as client:
+        assert _post_seed(client, _seed(tmp_path, repeat=0)).status_code == 200
+        (root / "report.md").write_text(text)
+        assert client.post("/finish", json={"reason": "done", "paths": ["report.md"]}).status_code == 200
+        return Path(_verify(client)["deliverables_dir"])
+
+
+def test_outputs_in_one_directory_keep_separate_answers(root, tmp_path, monkeypatch):
+    first = _submit_report(tmp_path, root, tmp_path / "model-a.jsonl", "A", monkeypatch)
+    second = _submit_report(tmp_path, root, tmp_path / "model-b.jsonl", "B", monkeypatch)
+
+    assert (first / "report.md").read_text() == "A"
+    assert (second / "report.md").read_text() == "B"
+
+
+def test_relative_output_survives_the_server_working_directory_change(root, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=OmegaConf.create({"output_jsonl_fpath": "results/rollouts.jsonl"}),
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+        )
+    )
+    server_dir = tmp_path / "server"
+    server_dir.mkdir()
+    with monkeypatch.context() as child:
+        child.chdir(server_dir)
+        candidate = _submit_report(tmp_path, root, config.output_jsonl_fpath, "answer", child)
+
+    reference = tmp_path / "ref" / "task_task-1" / "repeat_0"
+    reference.mkdir(parents=True)
+    (reference / "finish_params.json").write_text("{}")
+    (reference / "report.md").write_text("reference")
+    gdpval = {"reference_models": {"ref": {"deliverables_dir": str(tmp_path / "ref")}}}
+    repair = make_assignment_repair(
+        {"output_jsonl_fpath": config.output_jsonl_fpath, "server": {"resources_servers": {"gdpval": gdpval}}}, {}
+    )
+    _, receipt = repair(0, ["ref"], {"task-1": "ref"})
+
+    assert receipt["unrepairable_tasks"] == []
+    assert candidate.is_relative_to(tmp_path / "results")
 
 
 def test_unjudged_deliverables_are_persisted_and_masked(server, root, tmp_path, monkeypatch):
