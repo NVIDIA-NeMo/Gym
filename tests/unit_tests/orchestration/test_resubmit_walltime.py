@@ -205,6 +205,39 @@ def test_recovery_preserves_the_other_benchmarks_pin_and_walltime(tmp_path, slur
     assert record.benchmark_job("other").job_id == "200"
 
 
+@pytest.mark.parametrize("change", ["pin", "remove", "create"])
+def test_resubmit_rechecks_the_benchmark_config_under_the_lock(
+    tmp_path, slurm_bin, launcher_at, monkeypatch, change
+) -> None:
+    from nemo_gym.orchestration.submit import recover
+
+    job_dir = _timed_run(tmp_path, sibling=True)
+    local = job_dir / "resolved-config.yaml"
+    if change != "create":
+        launcher_at(NEW)
+        assert recover(*_handle(job_dir), repin=NEW, repin_reason="fixed revision").dispatched == "resubmit"
+        (slurm_bin / "env").unlink()
+    record = SubmissionRecord.load(json.loads((job_dir.parent / "gym-job.json").read_text()))
+    executor = SlurmExecutor()
+    _, evidence = executor.recovery_evidence(record, "gsm8k")
+    original_run = LocalConnection.run
+
+    def change_before_lock(self, commands, *args, **kwargs):
+        if any(".gym_resubmit.lock" in command for command in commands):
+            if change == "create":
+                local.write_bytes((job_dir.parent / local.name).read_bytes())
+            elif change == "remove":
+                local.unlink()
+            else:
+                local.write_text(local.read_text().replace(NEW, OLD))
+        return original_run(self, commands, *args, **kwargs)
+
+    monkeypatch.setattr(LocalConnection, "run", change_before_lock)
+    with pytest.raises(RuntimeError, match="changed since the recovery evidence was collected"):
+        executor.resubmit(record, "gsm8k", keep_budget=True, accounting_snapshot=evidence.accounting_snapshot)
+    assert not (slurm_bin / "env").exists()
+
+
 def test_a_repin_and_a_walltime_raise_render_once_and_journal_both(tmp_path, slurm_bin, launcher_at):
     from nemo_gym.orchestration.submit import recover
 

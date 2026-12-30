@@ -51,7 +51,7 @@ class FakeExecutor:
     configured: bool | None = True
     tracking_required: bool | None = None
     export_state = "succeeded"
-    pending: list[str] = []
+    pending: dict[str, str] = {}
 
     walltime_plan = BaseExecutor.walltime_plan
     gym_pin = BaseExecutor.gym_pin
@@ -117,6 +117,72 @@ def test_recover_retries_only_unfinished_exports_without_live_tracking(fake, tmp
     assert fake.calls == ["decide", "evalrdl"]
     assert outcome.ok is (state == "succeeded")
     assert outcome.exports == [{"exporter": "evalrdl", "state": state}]
+
+
+@pytest.fixture
+def healthy_run(fake, monkeypatch):
+    fake.configured = False
+    fake.tracking_required = False
+    monkeypatch.setattr(
+        submit,
+        "gate_summary_from_collected",
+        lambda *args, **kwargs: {"status": "SUCCESS", "scored_samples": 1, "evaluation_health": {"status": "PASS"}},
+    )
+    return fake
+
+
+@pytest.mark.parametrize("state", ["pending", "failed"])
+def test_inspection_names_unfinished_exports_without_running_them(healthy_run, tmp_path, monkeypatch, state):
+    if state == "failed":
+        (tmp_path / "exports").mkdir()
+        (tmp_path / "exports/evalrdl.result.json").write_text('{"state":"failed"}')
+    monkeypatch.setattr(healthy_run, "pending", pending_exports(LocalConnection(), tmp_path, ["evalrdl"]))
+
+    out = submit.inspect_recovery("gym-job-a", "bench")
+
+    assert healthy_run.calls == ["decide"]
+    assert out.exports == [{"exporter": "evalrdl", "state": state}]
+    assert out.gate_task["status"] == "SUCCESS"
+    assert state in out.operator_verdict["reason"] and "nothing to recover" not in out.operator_verdict["reason"]
+    assert "evalrdl" in out.operator_verdict["action"] and "--recover" in out.operator_verdict["action"]
+
+
+def test_one_failed_export_does_not_block_the_remaining_exports(healthy_run, monkeypatch):
+    monkeypatch.setattr(healthy_run, "pending", dict.fromkeys(["mlflow", "atif", "evalrdl"], "pending"))
+
+    def export(self, record, benchmark, evidence, *, post_run):
+        self.calls.append(post_run)
+        return {"exporter": post_run, "state": "failed" if post_run == "mlflow" else "succeeded"}
+
+    monkeypatch.setattr(healthy_run, "export_tracking", export)
+    out = submit.recover("gym-job-a", "bench")
+
+    assert healthy_run.calls == ["decide", "mlflow", "atif", "evalrdl"]
+    assert not out.ok and out.dispatched == "export"
+    assert [result["state"] for result in out.exports] == ["failed", "succeeded", "succeeded"]
+    assert out.gate_task["status"] == "SUCCESS"
+    assert "failed" in out.operator_verdict["reason"]
+    action = out.operator_verdict["action"]
+    assert "mlflow" in action and "--recover" in action and "atif" not in action and "evalrdl" not in action
+
+
+def test_live_tracking_receipt_does_not_clear_an_independent_export_failure(fake, monkeypatch):
+    monkeypatch.setattr(fake, "pending", {"evalrdl": "pending"})
+    original = fake.export_tracking
+
+    def export(self, record, benchmark, evidence, *, post_run=None):
+        if post_run == "evalrdl":
+            self.calls.append(post_run)
+            return {"exporter": post_run, "state": "failed", "error": "delivery refused"}
+        return original(self, record, benchmark, evidence, post_run=post_run)
+
+    monkeypatch.setattr(fake, "export_tracking", export)
+    out = submit.recover("gym-job-a", "bench")
+
+    assert fake.calls == ["decide", "evalrdl", "export", "decide"]
+    assert not out.ok and out.mlflow["local"]["receipt"] == RECEIPT
+    assert out.exports == [{"exporter": "evalrdl", "state": "failed", "error": "delivery refused"}]
+    assert "evalrdl export failed" in out.decision.reason
 
 
 def test_recover_exports_a_complete_run_without_its_receipt_and_says_so(fake) -> None:

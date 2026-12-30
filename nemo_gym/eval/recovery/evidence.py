@@ -22,7 +22,7 @@ import hashlib
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -1019,8 +1019,10 @@ def followup_snapshot():
         return None
 initial_followups = followup_snapshot()
 source_snapshot = {name: sha256(os.path.join(a, name)) for name in source_files}
+# The absence of a benchmark-local config matters too: creating one switches the active pin from the shared file.
 accounting_files = (".gym_infra_retries", ".gym_accumulated_walltime", ".gym_job_chain", ".gym_infra_retry_extension",
-                    ".gym_chain_incomplete", "../resolved-config.yaml", "artifacts/rollouts_resubmit_offset")
+                    ".gym_chain_incomplete", "../resolved-config.yaml", "resolved-config.yaml",
+                    "artifacts/rollouts_resubmit_offset")
 accounting_snapshot = {name: sha256(os.path.join(d, name)) for name in accounting_files}
 try:
     chain = open(os.path.join(d, ".gym_job_chain")).read().split() if os.path.exists(os.path.join(d, ".gym_job_chain")) else []
@@ -1217,10 +1219,8 @@ stable_sources = (not changed_while_reading and source_snapshot == closing_snaps
                   and accounting_snapshot == {name: sha256(os.path.join(d, name)) for name in accounting_files}
                   and initial_followups is not None and initial_followups == followup_snapshot())
 collected["source_digests"] = source_snapshot if stable_sources else None
-# The scheduler accounting a resubmit must find unchanged under its lock: counters, chain, marker and claims.
-collected["accounting_snapshot"] = (
-    accounting_snapshot | initial_followups[1]
-) if stable_sources else None
+# Bind both config paths, counters, chain, marker and claims for the locked resubmit check on the run host.
+collected["accounting_snapshot"] = {**accounting_snapshot, **initial_followups[1]} if stable_sources else None
 # Do not upgrade a stale scheduler-state read into a fresh budget. The executor and generated job
 # recheck the durable unknown marker under the existing submission/admission boundary as well.
 unknown_reason = accounting_unknown_reason()
@@ -1414,7 +1414,7 @@ def _identity(row: Mapping[str, Any]) -> Identity | None:
 
 
 class CollectedEvidence(BaseModel):
-    pending_exports: list[str] = Field(default_factory=list)
+    pending_exports: dict[str, Literal["pending", "failed"]] = Field(default_factory=dict)
     materialized: list[dict[str, Any]] | None
     results: list[dict[str, Any]] | None
     failures: list[dict[str, Any]]
