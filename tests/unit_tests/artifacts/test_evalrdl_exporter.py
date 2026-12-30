@@ -836,13 +836,15 @@ class TestSubmittedJob:
         assert name in call["tree"]
 
     @pytest.mark.parametrize("rollouts_dir", [".", "artifacts"])
+    @pytest.mark.parametrize("scripts", [("answer.sh",), ("answer.sh", "job.sh")])
     def test_local_artifacts_and_logs_do_not_hide_task_scripts(
-        self, tmp_path: Path, fake_sdk: dict[str, Any], rollouts_dir: str
+        self, tmp_path: Path, fake_sdk: dict[str, Any], rollouts_dir: str, scripts: tuple[str, ...]
     ) -> None:
         results = tmp_path / "results"
         (results / "artifacts").mkdir(parents=True)
         (results / "logs").mkdir()
-        (results / "answer.sh").write_text(BATCH_SCRIPT)
+        for name in scripts:
+            (results / name).write_text(BATCH_SCRIPT)
         artifacts = _make_run(results / rollouts_dir)
 
         override = str(results) if rollouts_dir == "artifacts" else None
@@ -850,26 +852,47 @@ class TestSubmittedJob:
 
         assert result.state is ExportState.SUCCEEDED
         assert _sdk_call(fake_sdk)["path"] == str(results)
-        assert "answer.sh" in _sdk_call(fake_sdk)["tree"]
+        assert set(scripts) <= _sdk_call(fake_sdk)["tree"].keys()
 
-    def test_a_partial_copy_without_job_records_excludes_only_the_gym_script(
+    def test_a_local_job_script_does_not_expand_the_default_upload(
         self, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        (tmp_path / "logs").mkdir()
+        (tmp_path / "artifacts").mkdir()
+        (tmp_path / "job.sh").write_text(BATCH_SCRIPT)
+        (tmp_path / "unrelated.txt").write_text("outside the run")
+        artifacts = _make_run(tmp_path / "artifacts")
+
+        result = _exporter(artifacts, tmp_path).export(artifacts)
+
+        assert result.state is ExportState.SUCCEEDED
+        assert _sdk_call(fake_sdk)["path"] == str(artifacts.artifacts_dir)
+        assert "unrelated.txt" not in _sdk_call(fake_sdk)["tree"]
+
+    @pytest.mark.parametrize("script", ["job.sh", "logs/spooled"])
+    def test_a_gym_script_without_a_manifest_stays_out_of_the_upload(
+        self, tmp_path: Path, fake_sdk: dict[str, Any], script: str
     ) -> None:
         results = tmp_path / "copy"
         (results / "artifacts").mkdir(parents=True)
         (results / "logs").mkdir()
-        (results / "logs/spooled").write_text(
+        (results / script).write_text(
             "#!/bin/bash\n#SBATCH --job-name=gym-gpqa\n#SBATCH --account=test\n#SBATCH --chdir=/run/gpqa\n"
         )
-        (results / "answer.sh").write_text(BATCH_SCRIPT)
+        (results / "logs/driver.log").write_text("log")
+        if script != "job.sh":
+            (results / "answer.sh").write_text(BATCH_SCRIPT)
         artifacts = _make_run(results / "artifacts")
 
-        result = _exporter(artifacts, tmp_path, run_dir=str(results)).export(artifacts)
+        override = None if script == "job.sh" else str(results)
+        result = _exporter(artifacts, tmp_path, run_dir=override).export(artifacts)
 
         assert result.state is ExportState.SUCCEEDED
         tree = _sdk_call(fake_sdk)["tree"]
-        assert "logs/spooled" not in tree
-        assert "answer.sh" in tree
+        assert script not in tree
+        assert "logs/driver.log" in tree
+        if script != "job.sh":
+            assert "answer.sh" in tree
 
     def test_a_directory_without_scripts_is_uploaded_itself(
         self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]

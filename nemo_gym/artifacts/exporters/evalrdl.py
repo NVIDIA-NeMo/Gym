@@ -24,13 +24,12 @@ from pydantic import Field, field_validator
 
 from nemo_gym.artifacts.exporters.base import ExportResult, unexportable_reason
 from nemo_gym.artifacts.exporters.isolated import ExportPreparationError, IsolatedExporter
-from nemo_gym.artifacts.run_artifacts import RunArtifacts
+from nemo_gym.artifacts.run_artifacts import RunArtifacts, has_gym_job_script, is_slurm_script
 from nemo_gym.artifacts.run_files import (
     ARTIFACTS_DIRNAME,
     JOB_ALLOCATIONS_NAME,
     JOB_CHAIN_NAME,
     JOB_MANIFEST_FILENAME,
-    JOB_SCRIPT_FILENAME,
     LOGS_DIRNAME,
     MODEL_CALLS_DIRNAME,
 )
@@ -62,18 +61,10 @@ def _is_benchmark_dir(path: Path) -> bool:
     """Local runs can also have artifacts and logs. A copied job may retain only its Slurm records."""
     return (path / ARTIFACTS_DIRNAME).is_dir() and (
         (path.parent / JOB_MANIFEST_FILENAME).is_file()
-        or any((path / name).is_file() for name in (JOB_SCRIPT_FILENAME, JOB_CHAIN_NAME, JOB_ALLOCATIONS_NAME))
+        or (path / JOB_CHAIN_NAME).is_file()
+        or (path / JOB_ALLOCATIONS_NAME).is_file()
+        or has_gym_job_script(path)
     )
-
-
-def _is_slurm_script(path: Path, *, submitted: bool) -> bool:
-    """By content, because the copies of `job.sh` that a repin or an operator keeps can have any name."""
-    with path.open("rb") as stream:
-        head = stream.read(4096)
-    if not head.startswith(b"#!") or b"\n#SBATCH" not in head:
-        return False
-    # Without job records, only exclude scripts with the directives Gym renders for a benchmark.
-    return submitted or (b"\n#SBATCH --job-name=gym-" in head and b"\n#SBATCH --chdir=" in head)
 
 
 def _link_tree(source: Path, target: Path, left_out: list[str], outputs: tuple[Path, ...], *, submitted: bool) -> None:
@@ -96,7 +87,7 @@ def _link_tree(source: Path, target: Path, left_out: list[str], outputs: tuple[P
             elif entry.is_dir():
                 _link_tree(path, copy, left_out, outputs, submitted=submitted)
             elif entry.is_file():
-                if not any(map(path.is_relative_to, outputs)) and _is_slurm_script(path, submitted=submitted):
+                if not any(map(path.is_relative_to, outputs)) and is_slurm_script(path, gym_only=not submitted):
                     left_out.append(entry.path)
                     continue
                 try:

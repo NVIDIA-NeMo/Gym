@@ -63,6 +63,12 @@ def test_a_submitted_jobs_directory_is_found_where_its_manifest_is_not_mounted(t
     assert artifacts.bench_dir is None
 
     (bench_dir / "logs").mkdir()
+    (bench_dir / "job.sh").write_text("#!/bin/bash\n#SBATCH --job-name=answer\n")
+    assert artifacts.bench_dir is None
+
+    (bench_dir / "job.sh").write_text(
+        "#!/bin/bash\n#SBATCH --job-name=gym-gpqa\n#SBATCH --account=test\n#SBATCH --chdir=/run/gpqa\n"
+    )
 
     assert artifacts.bench_dir == bench_dir
 

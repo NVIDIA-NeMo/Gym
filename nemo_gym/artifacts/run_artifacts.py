@@ -51,6 +51,30 @@ def accepted_stage_omission(row: Mapping[str, object]) -> Optional[str]:
     return f"(stage_index {marker['stage_index']}{tolerate})"
 
 
+def is_slurm_script(path: Path, *, gym_only: bool) -> bool:
+    """Identify scripts by their header, even when a copy has a different name.
+
+    Without a submission record, require the job name and working directory directives Gym renders together.
+    """
+    with path.open("rb") as stream:
+        head = stream.read(4096)
+    if not head.startswith(b"#!") or b"\n#SBATCH" not in head:
+        return False
+    return not gym_only or (b"\n#SBATCH --job-name=gym-" in head and b"\n#SBATCH --chdir=" in head)
+
+
+def has_gym_job_script(bench_dir: Path) -> bool:
+    """A task may itself produce a file named job.sh. Its name alone cannot expand the upload directory."""
+    script = bench_dir / JOB_SCRIPT_FILENAME
+    if script.is_symlink() or not script.is_file():
+        return False
+    try:
+        return is_slurm_script(script, gym_only=True)
+    except PermissionError:
+        # The job's script is owner-only. Another reader needs the submission manifest.
+        return False
+
+
 @dataclass(frozen=True)
 class RunArtifacts:
     """The files `gym eval run` leaves for one run, all derived from the rollouts file's path.
@@ -71,14 +95,14 @@ class RunArtifacts:
         A submitted job keeps the rollouts in `<job>/<benchmark>/artifacts/`, and its telemetry, logs and exports beside
         that directory. A directory that is only named `artifacts` may sit in a folder with unrelated files, so the
         layout is identified by the submission's manifest or, where that is out of sight (the job's own container mounts
-        the benchmark's directory alone), by the job script and the logs directory that every submission creates.
+        the benchmark's directory alone), by Gym's generated Slurm script and the logs directory.
         """
         artifacts_dir = self.rollouts_jsonl_fpath.absolute().parent
         bench_dir = artifacts_dir.parent
         if artifacts_dir.name != ARTIFACTS_DIRNAME:
             return None
         is_job = (bench_dir.parent / JOB_MANIFEST_FILENAME).is_file() or (
-            (bench_dir / JOB_SCRIPT_FILENAME).is_file() and (bench_dir / LOGS_DIRNAME).is_dir()
+            (bench_dir / LOGS_DIRNAME).is_dir() and has_gym_job_script(bench_dir)
         )
         return bench_dir if is_job else None
 
