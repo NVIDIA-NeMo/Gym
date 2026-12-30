@@ -235,6 +235,24 @@ def test_a_failed_install_leaves_its_kind_and_the_guard_names_its_error_line(tmp
     assert not (job / "admission_ran").exists()
 
 
+def test_a_stop_names_the_error_that_ended_the_install_not_a_repeated_fetch(tmp_path):
+    job = tmp_path / "job"
+    _cut_run(job)
+    (job / ".gym_driver_failure.100").write_text("driver_install_failed\n")
+    (job / "logs").mkdir(exist_ok=True)
+    (job / "logs" / "driver-100.log").write_text(
+        "| error: RPC failed; curl 56 Recv failure: Connection reset by peer\n"
+        "| gym: could not fetch the Gym checkout (exit code 128); trying again in 15 s\n"
+        "Cloning into '/tmp/gym-install-x/gym'...\n"
+        "error: the lockfile needs to be updated\n"
+    )
+    _run_prologue(job, ResumeConfig(max_retries=2), "FAILED", admission_command=_ADMISSION_THAT_CONTINUES)
+    assert (job / ".gym_chain_incomplete").read_text() == (
+        "Previous job 100 ended FAILED: driver_install_failed: error: the lockfile needs to be updated; "
+        "the chain does not retry it; see logs/driver-100.log\n"
+    )
+
+
 def test_a_resumable_driver_step_names_its_failure_file_and_traps_only_its_own_install():
     config = SubmitConfig.model_validate(
         {

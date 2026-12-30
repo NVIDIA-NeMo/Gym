@@ -341,6 +341,7 @@ def test_a_failing_installed_runtime_names_its_first_error_and_stops(tmp_path):
     installer = tmp_path / "failing_installer.sh"
     installer.write_text(
         "#!/bin/bash\n"
+        "echo '| error: RPC failed; curl 56 Recv failure: Connection reset by peer' >&2\n"
         "echo 'Resolved 12 packages'\n"
         "echo '  x No solution found when resolving dependencies:' >&2\n"
         "echo 'error: your requirements are unsatisfiable' >&2\n"

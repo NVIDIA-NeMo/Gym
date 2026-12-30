@@ -825,36 +825,89 @@ def test_render_driver_entrypoint_with_gym_install():
     assert '"${GYM_CMD[@]}"' in out
 
 
-@pytest.mark.parametrize("failed_command", ["clone", "checkout"])
-def test_driver_checkout_failure_stops_before_environment_setup(tmp_path: Path, failed_command: str) -> None:
+# How the two Slurm callers render the install: the driver step, and the reader that decides whether a chain continues.
+_INSTALL_CALLERS = {
+    "driver": {"record_install_failure": True},
+    "continuation reader": {"private_uv": True, "cleanup": True},
+}
+
+
+def _run_checkout_entrypoint(
+    tmp_path: Path, caller: str, failed_command: str, failures: int
+) -> tuple[subprocess.CompletedProcess, Path, list[str]]:
+    """Run an install whose git `failed_command` exits 128 `failures` times.
+
+    Returns the finished process, a marker that exists once the environment setup was reached (uv then exits 9), and
+    the waits between attempts. Like git, the stub refuses to clone into a folder that exists.
+    """
     tools = tmp_path / "tools"
     tools.mkdir()
-    marker = tmp_path / "uv-was-run"
+    marker, count, waits = tmp_path / "uv-was-run", tmp_path / "failures", tmp_path / "waits"
+    count.write_text(str(failures))
+    waits.touch()
     scripts = {
-        "curl": "#!/bin/bash\nexit 0\n",
+        "curl": "exit 0\n",
+        "sleep": f'echo "$1" >> {shlex.quote(str(waits))}\n',
         "git": (
-            "#!/bin/bash\n"
-            f"if [[ $1 == {shlex.quote(failed_command)} ]]; then exit 73; fi\n"
-            'if [[ $1 == clone ]]; then mkdir -p "${@: -1}"; fi\n'
-            "exit 0\n"
+            'if [[ $1 == clone ]]; then\n    [[ ! -e "${@: -1}" ]] || { echo "fatal: destination exists" >&2; exit 74; }\n'
+            '    mkdir -p "${@: -1}"\nfi\n'
+            f"left=$(cat {shlex.quote(str(count))})\n"
+            f"if [[ $1 == {failed_command} ]] && (( left > 0 )); then\n"
+            f"    echo $((left - 1)) > {shlex.quote(str(count))}\n"
+            "    echo 'error: RPC failed; curl 56 Recv failure: Connection reset by peer' >&2\n    exit 128\nfi\n"
         ),
-        "uv": f"#!/bin/bash\ntouch {shlex.quote(str(marker))}\nexit 0\n",
+        "uv": (
+            f"[[ $1 != --version ]] || {{ echo 'uv 0.13.8'; exit 0; }}\ntouch {shlex.quote(str(marker))}\n"
+            "echo 'error: the lockfile needs to be updated' >&2\nexit 9\n"
+        ),
     }
     for name, content in scripts.items():
         path = tools / name
-        path.write_text(content)
+        path.write_text("#!/bin/bash\n" + content)
         path.chmod(0o755)
-    entrypoint = render_driver_entrypoint("https://example.invalid/gym", "pinned-ref", None, cleanup=True)
+    entrypoint = render_driver_entrypoint(
+        "https://example.invalid/gym", "pinned-ref", None, **_INSTALL_CALLERS[caller]
+    )
     result = subprocess.run(
         ["bash", "-c", "GYM_CMD=(true); " + entrypoint],
         cwd=tmp_path,
-        env={"HOME": str(tmp_path), "PATH": f"{tools}:/usr/bin:/bin"},
+        env={
+            "HOME": str(tmp_path),
+            "PATH": f"{tools}:/usr/bin:/bin",
+            "GYM_DRIVER_FAILURE_FILE": str(tmp_path / "driver-failure"),
+        },
         capture_output=True,
         text=True,
         timeout=30,
     )
-    assert result.returncode == 73, result.stderr
+    return result, marker, waits.read_text().split()
+
+
+@pytest.mark.parametrize("caller", _INSTALL_CALLERS)
+@pytest.mark.parametrize("failed_command", ["clone", "checkout"])
+def test_a_dropped_connection_during_the_checkout_is_repeated_in_the_same_job(
+    tmp_path: Path, caller: str, failed_command: str
+) -> None:
+    result, marker, waits = _run_checkout_entrypoint(tmp_path, caller, failed_command, failures=2)
+    assert marker.exists(), result.stderr
+    assert result.returncode == 9, result.stderr
+    assert waits == ["15", "30"]
+    # The repeated attempts stay in the log, marked so that they are not taken for the error that ended the install.
+    assert result.stderr.count("| error: RPC failed; curl 56 Recv failure: Connection reset by peer") == 2
+
+
+@pytest.mark.parametrize("caller", _INSTALL_CALLERS)
+@pytest.mark.parametrize("failed_command", ["clone", "checkout"])
+def test_driver_checkout_failure_stops_before_environment_setup(
+    tmp_path: Path, caller: str, failed_command: str
+) -> None:
+    result, marker, waits = _run_checkout_entrypoint(tmp_path, caller, failed_command, failures=100)
+    assert result.returncode == 128, result.stderr
     assert not marker.exists()
+    assert waits == ["15", "30", "60"]
+    assert result.stderr.endswith("\nerror: RPC failed; curl 56 Recv failure: Connection reset by peer\n")
+    if caller == "driver":
+        assert (tmp_path / "driver-failure").read_text() == "driver_install_failed\n"
 
 
 def test_render_driver_entrypoint_puts_uv_on_path_without_env_file():

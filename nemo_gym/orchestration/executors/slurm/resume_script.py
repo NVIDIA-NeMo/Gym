@@ -713,8 +713,9 @@ if [[ "$_prev_slurm_job_id" != "" ]]; then
             _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {spinup_timeout_reason}" ;;
         {driver_install_failed})
             # The install ran before Gym, so its output is all the driver log holds.
+            # Lines that start with '|' are fetch attempts the install repeated, not the error that ended it.
             _gym_driver_log="$OUTPUT_DIR/logs/driver-$_prev_slurm_job_id.log"
-            _gym_install_error=$(grep -m 1 -iE 'error|fatal' "$_gym_driver_log" 2>/dev/null || tail -n 1 "$_gym_driver_log" 2>/dev/null)
+            _gym_install_error=$(grep -m 1 -iE '^[^|]*(error|fatal)' "$_gym_driver_log" 2>/dev/null || tail -n 1 "$_gym_driver_log" 2>/dev/null)
             _gym_install_error=$(printf '%s' "$_gym_install_error" | tr -d '\\000-\\037')
             [[ -n "$_gym_install_error" ]] || _gym_install_error="the install printed nothing"
             _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {driver_install_failed}: ${{_gym_install_error:0:{install_error_max_chars}}}; the chain does not retry it; see logs/driver-$_prev_slurm_job_id.log" ;;
@@ -773,7 +774,7 @@ if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/ar
             kill "$_gym_admission_progress" 2>/dev/null
             cat "$_gym_admission_err" >&9 2>/dev/null
             local _gym_error
-            _gym_error=$(grep -m 1 -iE 'error|fatal' "$_gym_admission_err" 2>/dev/null || tail -n 1 "$_gym_admission_err" 2>/dev/null)
+            _gym_error=$(grep -m 1 -iE '^[^|]*(error|fatal)' "$_gym_admission_err" 2>/dev/null || tail -n 1 "$_gym_admission_err" 2>/dev/null)
             _gym_error=$(printf '%s' "$_gym_error" | tr -d '\\000-\\037')
             [[ -z "$_gym_error" ]] || printf ': %s' "${{_gym_error:0:{install_error_max_chars}}}"
             printf '; the chain does not retry it'
