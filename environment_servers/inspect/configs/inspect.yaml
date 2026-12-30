@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The top-level key names this instance; routes and server references use it.
+# The key under `environment_servers` names the implementation directory, environment_servers/inspect.
+inspect_environment_server:
+  environment_servers:
+    inspect:
+      entrypoint: app.py
+      # The Model Server of the model under test.
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      # The Model Server for judges an eval names itself. Unset, such a call stops the run.
+      judge_model_server: null
+      # Model Servers for an eval's model roles, by role name, for example {grader: {type: ..., name: ...}}.
+      model_roles: {}
+      # Only "host" is available: the eval's code then runs on this machine, as a debug setting.
+      worker_location: sandbox
+      # Required on the host for a package or file outside the curated suite (inspect_evals).
+      trust_unreviewed_packages: false
+      # Seed of the random number generators before a task is loaded, in prepare and in every worker.
+      load_seed: 0
+      max_workers: 8
+      # A worker is replaced after this many samples, and after any sample that went wrong.
+      worker_max_samples: 500
+      max_concurrent_episodes: null
+      queue_timeout_seconds: null
+      default_episode_timeout_seconds: 21600
+      cleanup_timeout_seconds: 60
