@@ -311,6 +311,7 @@ class GDPValResourcesServerConfig(BaseResourcesServerConfig):
     # ``reference_models`` is empty (treated as a single reference id
     # ``"reference"``).
     reference_models: Dict[str, ReferenceModelConfig] = {}
+    default_reference_ids: list[str] | None = None
 
     # Legacy single-reference fields. Prefer ``reference_models``.
     reference_deliverables_dir: Optional[str] = None
@@ -473,7 +474,7 @@ class GDPValResourcesServerConfig(BaseResourcesServerConfig):
     web_exclusions_fpath: Optional[str] = None
 
     # /verify writes each rollout's files to ``<persist_deliverables_dir>/task_<task_id>/repeat_<n>/``.
-    persist_deliverables_dir: str
+    persist_deliverables_dir: str | None = None
     # False persists the deliverables without judging them, e.g. to collect a reference set; the rows are masked
     # with failure_kind gdpval:judging_disabled.
     judge_deliverables: bool = True
@@ -744,6 +745,10 @@ class GDPValResourcesServer(SimpleResourcesServer):
     _sandbox_workdir: ClassVar[Optional[str]] = None
 
     def model_post_init(self, context: Any) -> None:
+        if self.config.persist_deliverables_dir is None:
+            self.config.persist_deliverables_dir = str(
+                persisted_layout.default_root(self._global_config().get("output_jsonl_fpath"))
+            )
         self._judge_prompt_fpath: str = self.config.judge_prompt_template_fpath or _DEFAULT_JUDGE_PROMPT_FPATH
         self._judge_telemetry = JudgeTelemetrySink(self.config.judge_telemetry_output_dir)
         self._tavily = TavilySearch(api_keys=self.config.tavily_api_key, max_sweeps=self.config.tavily_max_sweeps)
@@ -1513,8 +1518,9 @@ class GDPValResourcesServer(SimpleResourcesServer):
         # Optional per-request reference subset (multi-stage ELO). When set, only
         # the named references are judged this call; unknown ids are ignored.
         active_references = self._references
-        if body.reference_ids is not None:
-            requested = set(body.reference_ids)
+        reference_ids = body.reference_ids if body.reference_ids is not None else self.config.default_reference_ids
+        if reference_ids is not None:
+            requested = set(reference_ids)
             active_references = {rid: cfg for rid, cfg in self._references.items() if rid in requested}
 
         # Resolve, per reference model, the available (attempted) repeat dirs
