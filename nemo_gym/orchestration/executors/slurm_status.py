@@ -75,17 +75,16 @@ def render_status_script(refs: Iterable[JobRef]) -> list[str]:
         "squeue_out=$(squeue --me --all --noheader --format='%i|%T|%Z' 2>&1); squeue_rc=$?",
         f'if [ "$squeue_rc" -ne 0 ]; then echo "{_MARK}{_SEP}{_KIND_SQUEUE_ERROR}{_SEP}$(echo "$squeue_out" | tr "\\n" " ")"; squeue_out=""; fi',
         'ids=""',
-        # What sbatch answered in $dir: the id of the job it accepted last, and the newest answer. Only the last id,
-        # because Slurm's ids can start over, and the highest one is taken for the newest job. The id is the last word,
+        # Accepted ids in submission order and the newest answer. The id is the last word,
         # before the cluster name a federated sbatch adds. In plain bash, because a status can cover hundreds of jobs
         # and each program started per job adds up.
         "_gym_read_answers() {",
         '  submitted=""; answer=""',
         '  while IFS= read -r _line || [ -n "$_line" ]; do',
-        '    answer=$_line; _id=""',
-        '    case $_line in *:0) _id=${_line%:0}; _id=${_id%"${_id##*[![:space:]]}"}; _id=${_id##*[[:space:]]}; '
-        "_id=${_id%%;*} ;; esac",
-        '    case $_id in ""|*[!0-9]*) ;; *) submitted=$_id ;; esac',
+        "    answer=$_line",
+        "    [[ $_line == *:0 ]] || continue",
+        '    _id=${_line%:0}; _id=${_id%"${_id##*[![:space:]]}"}; _id=${_id##*[[:space:]]}',
+        '    if [[ $_id =~ ^([0-9]+)(\\;[^[:space:]]+)?$ ]]; then submitted="$submitted,${BASH_REMATCH[1]}"; fi',
         f'  done 2>/dev/null < "$dir/{SUBMITTED_JOB_NAME}"',
         "}",
     ]
@@ -100,9 +99,8 @@ def render_status_script(refs: Iterable[JobRef]) -> list[str]:
             # Only the newest answer can say why there is no job, and its end holds the error and the exit status.
             f'if [ -n "$answer" ] && [ -z "$submitted" ]; then echo "{_MARK}{_SEP}{_KIND_ANSWER}{_SEP}{tag}:'
             f'$(printf "%s" "$answer" | tail -c {_STATE_FILE_BYTES} | base64 | tr -d "\\n")"; fi',
-            'chain="$chain,$submitted"',
-            f'echo "{_MARK}{_SEP}{_KIND_CHAIN}{_SEP}{tag}:$chain"',
-            f'ids="$ids,$chain,{recorded}"',
+            f'echo "{_MARK}{_SEP}{_KIND_CHAIN}{_SEP}{tag}:$chain:$submitted"',
+            f'ids="$ids,$chain,$submitted,{recorded}"',
             # squeue's %Z is the --chdir path as given while the directory here may be the resolved one,
             # so the two are compared as the same file (-ef), never as strings.
             'while IFS="|" read -r _id _state _cwd; do',
@@ -130,6 +128,7 @@ def render_status_script(refs: Iterable[JobRef]) -> list[str]:
 def parse_status_output(output: str, refs: list[JobRef]) -> dict[JobKey, ObservedStatus]:
     """What `render_status_script` reported, as one `ObservedStatus` per job in `refs`."""
     chains: dict[str, list[str]] = {}
+    submissions: dict[str, list[str]] = {}
     answers: dict[str, str] = {}
     active: dict[str, list[tuple[str, str]]] = {}
     files: dict[str, dict[str, str]] = {}
@@ -146,7 +145,9 @@ def parse_status_output(output: str, refs: list[JobRef]) -> dict[JobKey, Observe
             acct_error = rest.strip()
         elif kind == _KIND_CHAIN:
             tag, _, ids = rest.partition(":")
-            chains[tag] = [job_id for job_id in ids.split(",") if job_id.isdigit()]
+            started, _, submitted = ids.partition(":")
+            chains[tag] = [job_id for job_id in started.split(",") if job_id.isdigit()]
+            submissions[tag] = [job_id for job_id in submitted.split(",") if job_id.isdigit()]
         elif kind == _KIND_ANSWER:
             tag, _, encoded = rest.partition(":")
             answers[tag] = base64.b64decode(encoded).decode("utf-8", errors="replace").strip()
@@ -168,6 +169,7 @@ def parse_status_output(output: str, refs: list[JobRef]) -> dict[JobKey, Observe
         ref.key: _observe(
             ref,
             chain=chains.get(f"r{index}", []),
+            submitted=submissions.get(f"r{index}", []),
             answer=answers.get(f"r{index}"),
             active=active.get(f"r{index}", []),
             files=files.get(f"r{index}", {}),
@@ -207,6 +209,7 @@ def _observe(
     ref: JobRef,
     *,
     chain: list[str],
+    submitted: list[str],
     answer: str | None,
     active: list[tuple[str, str]],
     files: dict[str, str],
@@ -214,8 +217,19 @@ def _observe(
     squeue_error: str | None,
     acct_error: str | None,
 ) -> ObservedStatus:
-    recorded = [ref.job.job_id] if ref.job.job_id and ref.job.job_id.isdigit() else []
-    job_ids = sorted({*chain, *recorded, *(job_id for job_id, _ in active)}, key=int)
+    # Slurm ids wrap. A submitted job already in the chain can have newer follow-ups. A new submission that
+    # has not started yet follows them, even if its reply never reached the manifest.
+    job_ids = list(dict.fromkeys(chain))
+    if submitted and submitted[-1] not in job_ids:
+        job_ids.append(submitted[-1])
+    recorded = ref.job.job_id
+    if recorded and recorded.isdigit() and recorded not in job_ids:
+        # The answer file is best effort. Keep the recorded id when writing the last answer failed.
+        if recorded in submitted:
+            job_ids.insert(0, recorded)
+        else:
+            job_ids.append(recorded)
+    job_ids.extend(job_id for job_id, _ in active if job_id not in job_ids)
     common = {"job_ids": job_ids, "files": files}
     # With an unknown state too: an id that only the saved answers have is shown nowhere else.
     newest = job_ids[-1] if job_ids else None

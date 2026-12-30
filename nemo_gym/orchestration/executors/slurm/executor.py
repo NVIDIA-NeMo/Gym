@@ -66,8 +66,10 @@ from nemo_gym.orchestration.executors.slurm.chain import (
 from nemo_gym.orchestration.executors.slurm.judge_job import (
     JudgeJobs,
 )
+from nemo_gym.orchestration.executors.slurm.resume_script import SUBMITTING_NAME
 from nemo_gym.orchestration.executors.slurm.scheduler import (
     _RESUBMIT_LOCK,
+    _UNCONFIRMED,
     _VALID_BENCHMARK_NAME,
     _chain_live_check,
     _parse_sbatch_results,
@@ -419,10 +421,8 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         results = _parse_sbatch_results(output)
         benchmarks = []
         for job in record.benchmarks:
-            # A benchmark absent from the output produced no marker line at all —
-            # the shell died before reaching it, or the transport truncated. That
-            # is a failure, not a success with a missing id.
-            job_id, error = results.get(job.benchmark, (None, "sbatch produced no result for this benchmark"))
+            # The connection may have dropped after Slurm accepted the job but before its marker arrived.
+            job_id, error = results.get(job.benchmark, (None, _UNCONFIRMED + "no result for this benchmark"))
             benchmarks.append(job.model_copy(update={"job_id": job_id, "error": error}))
         return record.model_copy(update={"benchmarks": benchmarks})
 
@@ -447,6 +447,8 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         for name, benchmark in config.driver.benchmarks.items():
             bench_dir = staging / name
             bench_dir.mkdir()
+            # A resubmit can see the pending record before the remote submit shell even starts.
+            (bench_dir / SUBMITTING_NAME).touch()
             (bench_dir / LOGS_DIRNAME).mkdir()
             (bench_dir / ARTIFACTS_DIRNAME).mkdir()
             # The caller's umask may be 077; these folders must stay readable like the run dir.

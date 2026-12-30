@@ -21,6 +21,7 @@ submit, status and cancel paths run for real over a local connection.
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -344,6 +345,58 @@ def test_a_refusal_that_only_mentions_a_socket_is_still_a_failure(
     assert found.jobs[0].state is JobState.FAILED
 
 
+@pytest.mark.parametrize("reason", ["Invalid account", "Socket timed out on send/recv operation"])
+def test_a_warning_before_the_refusal_does_not_decide_whether_it_is_safe_to_retry(
+    tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    sbatch = tmp_path / "bin" / "sbatch"
+    sbatch.write_text(sbatch.read_text().replace("#!/bin/bash\n", "#!/bin/bash\necho 'warning: /jobs/socket' >&2\n"))
+    monkeypatch.setenv("REFUSE", reason)
+    record = api.submit(_config(tmp_path, "gsm8k"))
+    (found,) = api.status([record.gym_job_id])
+    with pytest.raises(RuntimeError, match=reason):
+        api.resubmit(record.gym_job_id, "gsm8k")
+
+    monkeypatch.delenv("REFUSE")
+    if reason == "Invalid account":
+        assert found.jobs[0].state is JobState.FAILED
+        assert api.resubmit(record.gym_job_id, "gsm8k").job_id == "4201"
+    else:
+        assert found.jobs[0].state is JobState.UNKNOWN
+        with pytest.raises(RuntimeError, match="accounting is unknown"):
+            api.resubmit(record.gym_job_id, "gsm8k")
+        assert cluster.read_text() == ""
+
+
+@pytest.mark.parametrize("reply", ["echo '4201 and then a warning'", "kill -KILL $$", "echo '4201;'"])
+def test_an_unusable_answer_is_unknown_even_when_the_submitter_received_it(
+    tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch, reply: str
+) -> None:
+    (tmp_path / "bin" / "sbatch").write_text(f"#!/bin/bash\n{reply}\n")
+    record = api.submit(_config(tmp_path, "gsm8k"))
+
+    (found,) = api.status([record.gym_job_id])
+
+    assert (found.jobs[0].state, found.jobs[0].job_id) == (JobState.UNKNOWN, None)
+
+
+def test_resubmit_is_excluded_as_soon_as_the_record_is_visible(
+    tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class BeforeSubmit(LocalConnection):
+        def run(self, commands: list[str]) -> str:
+            if any("sbatch --parsable" in command for command in commands):
+                (run_dir,) = (tmp_path / "jobs").iterdir()
+                with pytest.raises(RuntimeError, match="still waits for sbatch"):
+                    api.resubmit(run_dir.name, "gsm8k")
+            return super().run(commands)
+
+    monkeypatch.setattr(slurm_executor, "get_connection", lambda hostname: BeforeSubmit())
+    api.submit(_config(tmp_path, "gsm8k"))
+
+    assert len(cluster.read_text().splitlines()) == 1
+
+
 def test_a_resubmit_cannot_queue_a_second_job_while_slurm_is_still_being_asked(
     tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -478,8 +531,9 @@ def test_a_recorded_refusal_does_not_describe_a_job_queued_later(
     assert [(job.state, job.job_id) for job in found.jobs] == [(JobState.UNKNOWN, "4201")]
 
 
+@pytest.mark.parametrize("lost_reply", [False, True])
 def test_a_resubmitted_job_with_a_lower_id_is_the_newest(
-    tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch, lost_reply: bool
 ) -> None:
     """Slurm's ids start over at some point, so the highest one need not be the newest job."""
     record = api.submit(_config(tmp_path, "gsm8k"))
@@ -487,11 +541,44 @@ def test_a_resubmitted_job_with_a_lower_id_is_the_newest(
     sbatch = tmp_path / "bin" / "sbatch"
     sbatch.write_text(sbatch.read_text().replace("id=$((4200 +", "id=$((15 +"))
 
-    assert api.resubmit(record.gym_job_id, "gsm8k").job_id == "17"
+    job_dir = Path(record.run_dir) / "gsm8k"
+    (job_dir / ".gym_job_chain").write_text("4201\n")
+    if lost_reply:
+        # Only the scheduler has the new answer. The index and manifest still name 4201.
+        LocalConnection().run([_sbatch_command("gsm8k", job_dir / "job.sh", keep_answer=True)])
+    else:
+        assert api.resubmit(record.gym_job_id, "gsm8k").job_id == "17"
     _finish(cluster)
 
     (found,) = api.status([record.gym_job_id])
+
     assert [(job.state, job.job_id) for job in found.jobs] == [(JobState.SUCCEEDED, "17")]
+
+
+def test_a_short_index_update_does_not_strand_a_queued_job(
+    tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    resource = pytest.importorskip("resource")
+    write_index = SubmissionRecord.write_local_index
+
+    def disk_fills_up(record: SubmissionRecord) -> Path | None:
+        if not record.benchmarks[0].job_id:
+            return write_index(record)
+        limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+        handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        try:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (4, limits[1]))
+            assert write_index(record) is None
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+            signal.signal(signal.SIGXFSZ, handler)
+
+    monkeypatch.setattr(SubmissionRecord, "write_local_index", disk_fills_up)
+    record = api.submit(_config(tmp_path, "gsm8k"))
+    assert "Could not write the local job index" in capsys.readouterr().err
+    (found,) = api.status([record.gym_job_id])
+
+    assert [(job.state, job.job_id) for job in found.jobs] == [(JobState.RUNNING, "4201")]
 
 
 def test_a_job_id_only_the_local_index_has_is_used(

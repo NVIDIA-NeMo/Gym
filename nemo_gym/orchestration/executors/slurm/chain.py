@@ -113,11 +113,10 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
 from nemo_gym.orchestration.executors.slurm.scheduler import (
     _JOB_ID_RE,
     _RESUBMIT_LOCK,
-    SBATCH_NO_ANSWER,
-    SBATCH_REFUSED,
     _parse_sbatch_results,
     _partition_time_limit,
     _sbatch_command,
+    _sbatch_refusal_check,
     _slurm_duration,
     _submission_exports,
 )
@@ -932,8 +931,7 @@ class ChainRecovery:
                         + ' "$out"; then _gym_submit_confirmed=1; fi',
                         # The scheduler's own refusal, not a lost reply, and the queue confirms nothing of this run is
                         # in it: no job was queued, so the chain's accounting stays known.
-                        f'if [[ $rc != 0 ]] && [[ $out == *"{SBATCH_REFUSED}"* ]] '
-                        f"&& ! grep -qiE '{SBATCH_NO_ANSWER}' <<< \"$out\" "
+                        f"if {_sbatch_refusal_check()} "
                         "&& _gym_after=$(squeue --me --all --noheader --format=%Z); then _gym_submit_refused=1; "
                         'for d in $_gym_after; do [ "$d" != "$PWD" ] || _gym_submit_refused=0; done; fi',
                         'echo "__GYM_SUBMIT_REFUSED:$_gym_submit_refused"',

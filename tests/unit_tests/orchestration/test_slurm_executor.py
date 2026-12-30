@@ -93,7 +93,9 @@ def test_parse_sbatch_results_treats_a_non_numeric_success_payload_as_a_failure(
     # adjustments) merges onto the same line via 2>&1. If it doesn't end in
     # something that looks like a job id, there is no id to trust.
     output = "__GYM_JOB:gsm8k:0:sbatch: Warning: blah "
-    assert _parse_sbatch_results(output) == {"gsm8k": (None, "sbatch: Warning: blah")}
+    assert _parse_sbatch_results(output) == {
+        "gsm8k": (None, "sbatch did not confirm submission: sbatch: Warning: blah")
+    }
 
 
 def test_parse_sbatch_results_takes_the_trailing_id_off_a_warning_line():

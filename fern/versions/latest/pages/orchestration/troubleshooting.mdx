@@ -155,13 +155,15 @@ The copy to `job.output_path` failed. Check that the path is writable on the clu
 
 When `sbatch` could not hear from Slurm, for example after a timeout, the message is `unknown <benchmark>: <sbatch message>` instead, because Slurm may still queue the job. Check it as described in [Slurm's reply was lost](#slurms-reply-was-lost) before you submit again.
 
-A message of `sbatch produced no result for this benchmark` means the shell session ended before reaching it.
+If `sbatch` was interrupted or returned no usable job ID, Gym also reports `unknown`. The job may already be in the queue.
 
 ### Slurm's reply was lost
 
 **Error:** `Slurm's reply to submission <gym_job_id> was lost, so its jobs may be queued or running`
 
 The connection ended after Gym asked Slurm to queue the jobs, so Gym cannot tell whether Slurm accepted them. Do not submit again yet. Run `gym job status <gym_job_id>`: a benchmark Slurm accepted shows its job, and one it clearly refused is `FAILED` with Slurm's error. `UNKNOWN` means that nothing Gym can read settles it: Slurm may not have been asked, or it may have queued the job without saying so, for example after a timeout. If it stays `UNKNOWN`, look on the cluster before you submit again: `squeue --me --all -o "%i %j %T %Z"` and `sacct -S <the day you submitted> --format=JobID,JobName%60,State` list the job as `gym-<benchmark>` if Slurm has it. Stop a job you do not want with `gym job cancel <gym_job_id> <benchmark>`.
+
+Gym places `.gym_submitting` in each benchmark directory before publishing the job record. Resubmission is blocked while this file exists. If the remote shell could not clean up, first confirm that the submit command and its remote `sbatch` process have exited. Check the queue and accounting as described above. Remove the marker only after you have ruled out a pending or running job for that benchmark.
 
 ### Jobs are queued but the record could not be written
 

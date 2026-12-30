@@ -257,14 +257,16 @@ class SubmissionRecord(BaseModel):
     def write_local_index(self) -> Path | None:
         """Record the submission on this machine, or report why not and carry on.
 
-        Best-effort by design: this runs after the jobs are queued, so raising
-        here would report a failure for work that is really running. The durable
-        copy is the manifest in the run directory.
+        A failed update must leave the pending record readable. Readers need its
+        run directory even when the manifest already holds the scheduler's reply.
         """
+        from nemo_gym.rollouts.rollout_recovery import atomic_output_file
+
         path = local_index_dir() / f"{self.gym_job_id}.json"
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(self.dumps(), encoding="utf-8")
+            with atomic_output_file(path) as output:
+                output.write(self.dumps().encode("utf-8"))
         except OSError as error:
             print(f"Could not write the local job index at {path}: {error}", file=sys.stderr)
             return None
