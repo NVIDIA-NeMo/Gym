@@ -160,9 +160,15 @@ class GymAiohttpTransport(httpx.AsyncBaseTransport):
             )
             if self.raise_on_rate_limit and result.status_code == 429:
                 try:
-                    await result.aread()
+                    if not request.extensions.get("nemo_gym_discard_file_error"):
+                        await result.aread()
                 finally:
                     await result.aclose()
+                if request.extensions.get("nemo_gym_discard_file_error"):
+                    headers = {
+                        k: v for k, v in result.headers.items() if k not in {"content-length", "content-encoding"}
+                    }
+                    result = httpx.Response(result.status_code, headers=headers, content=b"", request=request)
                 result.raise_for_status()
             return result
         except BaseException:

@@ -348,3 +348,36 @@ async def test_sdk_rate_limit_retains_header_and_obeys_provider_policy(
     assert len([event for event in report.events.values() if event.boundary.value == "sandbox"]) == attempts
     assert sleep.await_args_list == ([call(27.0 if create else 15.0)] if action == "retry" else [])
     await provider.aclose()
+
+
+@pytest.mark.parametrize("status", [400, 429, 500])
+async def test_file_errors_are_closed_without_consuming_untrusted_bodies(status):
+    from nemo_gym.sandbox.providers.opensandbox._http_transport import OpenSandboxHttpTransport
+
+    class UnreadableBody(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            raise AssertionError("An untrusted file error body must never be buffered")
+            yield b""
+
+        async def aclose(self):
+            self.closed = True
+
+    body = UnreadableBody()
+
+    async def respond(request):
+        return httpx.Response(status, stream=body, headers={"Retry-After": "3", "Content-Length": "999999"})
+
+    transport = OpenSandboxHttpTransport(httpx.MockTransport(respond))
+    request = httpx.Request("GET", "http://sandbox/files/download")
+    if status == 429:
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            await transport.handle_async_request(request)
+        response = raised.value.response
+    else:
+        response = await transport.handle_async_request(request)
+    assert body.closed
+    assert response.content == b"" and response.status_code == status
+    assert response.headers["Retry-After"] == "3"
+    assert "nemo_gym_discard_file_error" not in request.extensions
