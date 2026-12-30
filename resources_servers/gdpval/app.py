@@ -561,9 +561,9 @@ class GDPValVerifyRequest(BaseVerifyRequest):
     reference_file_urls: Optional[List[str]] = None
     deliverables_dir: Optional[str] = None
     # Optional per-request filter (comparison mode): judge the eval deliverable
-    # only against this subset of the configured ``reference_models``. Unknown
-    # ids are ignored; ``None`` (default) judges against every configured
-    # reference. Used by the multi-stage ELO driver to select a different set of
+    # only against this subset of the configured ``reference_models``. An unknown
+    # id counts as a missing reference; ``None`` (default) judges against every
+    # configured reference. Used by the multi-stage ELO driver to select a different set of
     # reference models per judgementstage without reconfiguring the server.
     reference_ids: Optional[List[str]] = None
     # Without a session or ``deliverables_dir``: score the deliverable an earlier rollout of this task repeat
@@ -595,14 +595,17 @@ TRANSPORT_INELIGIBLE_FAILURE_CLASS = "transport_ineligible"
 PERMANENT_JUDGE_ERROR_FAILURE_CLASS = "permanent_judge_error"
 
 
-def _gdpval_failure(failure_class: str, *, terminal: bool = False) -> Dict[str, Any]:
+def _gdpval_failure(failure_class: str, *, terminal: bool = False, reason: str | None = None) -> dict[str, Any]:
     """Route a GDPVal-specific failure to the failures file as a masked sample.
 
-    A terminal one is not retried on resume and is an omission under the stage's coverage floors.
+    A terminal one is an omission under the stage's coverage floors and is not retried. A multi-stage resume judges
+    again only the classes the orchestrator lists as reverifiable.
     """
     failure = {NG_FAILURE_CLASS_KEY: failure_class, "failure_kind": f"gdpval:{failure_class}", "mask_sample": True}
     if terminal:
         failure[NG_TERMINAL_KEY] = True
+    if reason is not None:
+        failure["failure_reason"] = reason
     return failure
 
 
@@ -1454,6 +1457,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
         self,
         body: GDPValVerifyRequest,
         ref_dirs_by_id: Dict[str, List[Path]],
+        ref_errors: Dict[str, List[str]],
         imputation: str,
         failure_fields: Optional[Dict[str, Any]] = None,
     ) -> GDPValVerifyResponse:
@@ -1481,7 +1485,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 "total_ties": 0,
                 "total_judged": total_losses,
                 "total_invalid": 0,
-                "ref_errors": {},
+                "ref_errors": ref_errors,
             },
             win=False,
             loss=True,
@@ -1516,16 +1520,14 @@ class GDPValResourcesServer(SimpleResourcesServer):
         eval_task_dir = Path(body.deliverables_dir) if body.deliverables_dir else None
 
         # Optional per-request reference subset (multi-stage ELO). When set, only
-        # the named references are judged this call; unknown ids are ignored.
-        active_references = self._references
-        reference_ids = body.reference_ids if body.reference_ids is not None else self.config.default_reference_ids
-        if reference_ids is not None:
-            requested = set(reference_ids)
-            active_references = {rid: cfg for rid, cfg in self._references.items() if rid in requested}
+        # the named references are judged this call; an unknown id counts as missing.
+        requested = body.reference_ids if body.reference_ids is not None else self.config.default_reference_ids
+        if requested is None:
+            requested = list(self._references)
+        active_references = {rid: cfg for rid, cfg in self._references.items() if rid in requested}
 
         # Resolve, per reference model, the available (attempted) repeat dirs
-        # for this task. A reference that has no deliverable for this task is
-        # simply skipped — the eval model just isn't judged against it here.
+        # for this task.
         ref_dirs_by_id: Dict[str, List[Path]] = {}
         for ref_id, ref_cfg in active_references.items():
             ref_root = ref_cfg.deliverables_dir
@@ -1536,12 +1538,15 @@ class GDPValResourcesServer(SimpleResourcesServer):
             if dirs:
                 ref_dirs_by_id[ref_id] = dirs
 
-        if not ref_dirs_by_id:
-            print(f"[gdpval] no reference deliverable for task {body.task_id}", flush=True)
-            if self.config.strict_comparison_trials:
-                raise RuntimeError(
-                    f"strict comparison trial contract failed for task {body.task_id}: reference_missing"
-                )
+        # Strict mode needs every planned comparison, so one missing reference fails the row. It need not raise: a
+        # masked row adds no votes to the fit.
+        missing = [ref_id for ref_id in requested if ref_id not in ref_dirs_by_id]
+        if not ref_dirs_by_id or (missing and self.config.strict_comparison_trials):
+            reason = (
+                f"No finished reference deliverable for task {body.task_id} "
+                f"from: {', '.join(missing) or 'no reference requested'}"
+            )
+            print(f"[gdpval] {reason}", flush=True)
             # Not a model outcome: no reference deliverable exists, so no battle
             # can be scored. Stamped as a terminal failure rather than returned
             # as a zero-reward success -- a success row carrying no battle
@@ -1556,25 +1561,30 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 reward=0.0,
                 verify_mode="comparison",
                 judge_response={"error": "reference_missing"},
-                **_gdpval_failure(REFERENCE_MISSING_FAILURE_CLASS, terminal=True),
+                **_gdpval_failure(REFERENCE_MISSING_FAILURE_CLASS, terminal=True, reason=reason),
             )
+
+        # References left out of the row's score, each with why: no deliverable here, or a failed judge call below.
+        # With multiple references a single failed matchup must NOT discard the whole rollout — we skip just that
+        # (ref × repeat) and keep every reference that judged successfully.
+        ref_errors: Dict[str, List[str]] = {ref_id: ["no finished deliverable"] for ref_id in missing}
 
         if model_failure is not None:
             # The model delivered nothing (it ran out of time): a battle it lost against every reference, never a
             # masked row, so the pairwise fit keeps it.
-            return self._no_deliverable_loss(body, ref_dirs_by_id, "model_failure_as_loss", model_failure)
+            return self._no_deliverable_loss(body, ref_dirs_by_id, ref_errors, "model_failure_as_loss", model_failure)
 
         if eval_task_dir is None or not task_attempted(str(eval_task_dir)):
             print(f"[gdpval] eval deliverable missing for task {body.task_id}", flush=True)
             model_stop = _model_stop_failure(body)
             if model_stop is not None:
-                return self._no_deliverable_loss(body, ref_dirs_by_id, "model_failure_as_loss", model_stop)
+                return self._no_deliverable_loss(body, ref_dirs_by_id, ref_errors, "model_failure_as_loss", model_stop)
             if (
                 self.config.count_eval_missing_as_loss
                 and body.stage_index == 1
                 and body.task_id in self.config.missing_eval_task_ids
             ):
-                return self._no_deliverable_loss(body, ref_dirs_by_id, "eval_missing_as_loss")
+                return self._no_deliverable_loss(body, ref_dirs_by_id, ref_errors, "eval_missing_as_loss")
             if self.config.strict_comparison_trials:
                 raise RuntimeError(f"strict comparison trial contract failed for task {body.task_id}: eval_missing")
             # Terminal for the same reason as reference_missing above: a
@@ -1593,26 +1603,24 @@ class GDPValResourcesServer(SimpleResourcesServer):
 
             # The sandbox rendered the eval submission; references are judged only from the PDFs they carry.
             unrendered = [
-                str(path)
-                for dirs in ref_dirs_by_id.values()
+                (ref_id, str(path))
+                for ref_id, dirs in ref_dirs_by_id.items()
                 for ref_dir in dirs
                 for path, _ in find_convertible_files(ref_dir, recursive=False)
             ]
             if unrendered:
-                print(
-                    f"[gdpval] reference Office files without a PDF for task {body.task_id}: {unrendered}",
-                    flush=True,
+                paths = [path for _, path in unrendered]
+                reason = (
+                    f"Reference Office files without a PDF for task {body.task_id} "
+                    f"from: {', '.join(dict.fromkeys(ref_id for ref_id, _ in unrendered))}"
                 )
-                if self.config.strict_comparison_trials:
-                    raise RuntimeError(
-                        f"strict comparison trial contract failed for task {body.task_id}: reference_unrendered"
-                    )
+                print(f"[gdpval] {reason}: {paths}", flush=True)
                 return GDPValVerifyResponse(
                     **body.model_dump(),
                     reward=0.0,
                     verify_mode="comparison",
-                    judge_response={"error": "reference_unrendered", "unrendered": unrendered},
-                    **_gdpval_failure(REFERENCE_UNRENDERED_FAILURE_CLASS, terminal=True),
+                    judge_response={"error": "reference_unrendered", "unrendered": paths},
+                    **_gdpval_failure(REFERENCE_UNRENDERED_FAILURE_CLASS, terminal=True, reason=reason),
                 )
         elif self.config.preconvert_office_to_pdf:
             await self._preconvert_and_log(eval_task_dir, label=f"eval/{body.task_id}")
@@ -1690,11 +1698,6 @@ class GDPValResourcesServer(SimpleResourcesServer):
         # eval-perspective per-judge tally pooled across every reference × repeat.
         per_judge_totals: Dict[str, Dict[str, int]] = {}
         per_judge_usage: Dict[str, Dict[str, Any]] = {}
-        # Per-reference judge failures (timeouts, upstream 5xx, oversize/context
-        # payloads). With multiple references a single failed matchup must NOT
-        # discard the whole rollout — we skip just that (ref × repeat) and keep
-        # every reference that judged successfully.
-        ref_errors: Dict[str, List[str]] = {}
         attempted_matchups = 0
         transport_ineligible_matchups = 0
         permanent_error_matchups = 0
@@ -2083,8 +2086,8 @@ class GDPValResourcesServer(SimpleResourcesServer):
                 "reference_count": len(per_reference),
                 # Back-compat: total matchups across all references × repeats.
                 "ref_repeat_count": len(per_ref_results),
-                # References (and their repeats) whose judge calls failed and
-                # were skipped. Empty when every matchup succeeded.
+                # References that were skipped: no deliverable, or a repeat
+                # whose judge calls failed. Empty when every matchup succeeded.
                 "ref_errors": ref_errors,
                 # Multi-judge panel that graded this rollout + the pooled
                 # per-member vote tally (eval-perspective).

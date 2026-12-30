@@ -123,7 +123,9 @@ this when the server runs without root, or should not open model-written Office 
 In comparison mode the server then converts nothing, even when the host has LibreOffice. Comparison references are
 judged only from the PDFs they carry, so a reference set must ship a PDF for every Office deliverable, as one made by a
 run with `persist_deliverables_dir` does. A task whose reference deliverable has an Office file without a PDF is not
-judged: it fails as `gdpval:reference_unrendered` instead of being scored against an empty reference. Rubric mode still
+judged: it fails as `gdpval:reference_unrendered` instead of being scored against an empty reference. Once the PDFs are
+added, a multi-stage `--resume` judges the saved answer again, as for a missing reference (see the
+[benchmark README](../../benchmarks/gdpval/README.md)). Rubric mode still
 renders a file without a sidecar on the host, if the host has LibreOffice.
 
 The render is only as trustworthy as the agent's sandbox. LibreOffice runs in the sandbox the agent just worked in,
