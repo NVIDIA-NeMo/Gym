@@ -27,6 +27,7 @@ from nemo_gym.artifacts.exporters.isolated import ExportPreparationError, Isolat
 from nemo_gym.artifacts.run_artifacts import RunArtifacts
 from nemo_gym.artifacts.run_files import (
     ARTIFACTS_DIRNAME,
+    JOB_MANIFEST_FILENAME,
     JOB_SCRIPT_FILENAME,
     LOGS_DIRNAME,
     MODEL_CALLS_DIRNAME,
@@ -53,6 +54,15 @@ def _dotted_keys(meta: dict[str, Any], prefix: str = "") -> dict[str, Any]:
             raise ValueError(f"`meta` sets the annotation {repeated[0]!r} twice.")
         flat.update(leaves)
     return flat
+
+
+def _is_benchmark_dir(path: Path) -> bool:
+    """A copied benchmark may retain only the manifest, the logs or the job script."""
+    return (path / ARTIFACTS_DIRNAME).is_dir() and (
+        (path.parent / JOB_MANIFEST_FILENAME).is_file()
+        or (path / LOGS_DIRNAME).is_dir()
+        or (path / JOB_SCRIPT_FILENAME).is_file()
+    )
 
 
 def _is_slurm_script(path: Path) -> bool:
@@ -106,7 +116,7 @@ class EvalRDLExportConfig(RunExportConfig):
     run_dir: Optional[Path] = Field(
         default=None,
         description=(
-            "Directory to upload as the run; it must contain the rollouts file. "
+            "The upload must contain the rollouts file and stay within a submitted benchmark's directory. "
             "Defaults to the benchmark's directory for the rollouts of a submitted job, and otherwise to the "
             "directory the rollouts file is in. A submitted job's Slurm scripts are left out: they "
             "belong to the job and are owner-only."
@@ -167,11 +177,9 @@ class EvalRDLExporter(IsolatedExporter):
 
         The SDK cannot leave a file out and archives a symbolic link as a link, so that directory holds hard links.
         """
-        outputs = (run_dir / ARTIFACTS_DIRNAME, run_dir / MODEL_CALLS_DIRNAME)
-        # Every submission creates `artifacts/` and `logs/`. In any other directory a Slurm script may be a result.
-        beside_artifacts = (run_dir / LOGS_DIRNAME, run_dir / JOB_SCRIPT_FILENAME)
-        if not outputs[0].is_dir() or not any(path.exists() for path in beside_artifacts):
+        if not _is_benchmark_dir(run_dir):
             return run_dir
+        outputs = (run_dir / ARTIFACTS_DIRNAME, run_dir / MODEL_CALLS_DIRNAME)
         # Inside the run's directory, so that the files can be linked.
         parent = run_dir if os.access(run_dir, os.W_OK | os.X_OK) else None
         self._staging = tempfile.TemporaryDirectory(prefix=_STAGING_PREFIX, dir=parent)
@@ -195,8 +203,16 @@ class EvalRDLExporter(IsolatedExporter):
         rollouts = artifacts.rollouts_jsonl_fpath.absolute()
         # Beside a submitted job's rollouts are its telemetry, logs and other exports, which belong to the run too.
         run_dir = (self.config.run_dir or artifacts.bench_dir or rollouts.parent).absolute()
-        if not rollouts.is_relative_to(run_dir):
+        # Resolve only directories. A symlinked rollouts file still belongs to the directory holding the link.
+        root = run_dir.resolve()
+        directory = rollouts.parent.resolve()
+        if not rollouts.is_relative_to(run_dir) or not directory.is_relative_to(root):
             raise ExportPreparationError(f"`run_dir` {run_dir} does not contain the rollouts file {rollouts}.")
+        # An override above the benchmark could upload other benchmarks and the private submission config.
+        while directory != root:
+            if _is_benchmark_dir(directory):
+                raise ExportPreparationError(f"`run_dir` must stay within the benchmark directory {directory}.")
+            directory = directory.parent
         others = sorted(
             path.name
             for path in rollouts.parent.glob("*rollouts.jsonl")

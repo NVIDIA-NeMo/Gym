@@ -1203,7 +1203,7 @@ service stops accepting an old client, the export fails and names the environmen
 | Setting | Description |
 | --- | --- |
 | `+rollouts_jsonl_fpath=PATH` | The run's rollouts JSONL. |
-| `+run_dir=PATH` | Directory to upload; it must contain the rollouts file. Defaults to the benchmark's directory for the rollouts of a submitted job, and otherwise to the directory the rollouts file is in. A submitted job's Slurm scripts are left out, also when you set it. |
+| `+run_dir=PATH` | Directory to upload. It must contain the rollouts file. For a submitted job it defaults to the benchmark's directory and cannot go above it, to keep the submission configuration and other benchmarks out of the upload. Slurm job scripts are excluded. For a local run the default is the directory containing the rollouts file. |
 | `+label=TEXT` | Label for the uploaded run. |
 | `+tags=[a,b]` | Tags for the uploaded run. |
 | `+meta.KEY=VALUE` | Extra metadata for the uploaded run. |

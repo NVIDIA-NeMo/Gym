@@ -779,6 +779,29 @@ class TestSubmittedJob:
 
         assert self._uploaded(fake_sdk) == JOB_FILES
 
+    def test_a_manifest_alone_still_protects_script_copies(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        bench_dir = job.artifacts_dir.parent
+        (bench_dir / "job.sh").unlink()
+        (bench_dir / "logs/driver-7.log").unlink()
+        (bench_dir / "logs").rmdir()
+
+        assert _exporter(job, tmp_path).export(job).state is ExportState.SUCCEEDED
+
+        assert self._uploaded(fake_sdk) == JOB_FILES - {"logs/driver-7.log"}
+
+    def test_a_run_dir_above_the_benchmark_cannot_upload_the_submission(
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        submission = job.artifacts_dir.parent.parent
+        (submission / "resolved-config.yaml").write_text("private submission settings")
+
+        result = _exporter(job, tmp_path, run_dir=str(submission)).export(job)
+
+        assert result.state is ExportState.FAILED
+        assert not fake_sdk["log"].exists()
+
     def test_a_copied_job_with_only_a_nested_script_uploads_no_script(
         self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
     ) -> None:
