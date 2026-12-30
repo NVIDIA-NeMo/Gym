@@ -27,13 +27,11 @@ runtime; [Profile](#profile) says which of its settings the Harbor preset carrie
 environment server, with incomplete coverage. Preparation skips `inverse-lithography`,
 `noisy-blackbox-optimization` and `protein-active-learning` because their Compose settings are
 unsupported on this route (see the entry's [Known limits](../../environments/harbor/terminal_bench_science/README.md#known-limits)).
-`ode-law-discovery` and `geometric-pharmacophore-alignment` fail at agent seed because their
-working directory is `/`. These skips and failures have no reward and are excluded from the
-default `mean/reward`: at most 65 tasks can return rewards, even if every other task succeeds
-in setup. This is an upper bound, not validated coverage; the two remaining Compose tasks
-are untested. The unadjusted mean is not a full 70-task leaderboard score. For full task
-coverage, use `terminal_bench_science/all_tasks`, which runs every task on the resources
-server. Harbor-path and resources-server scores are separate measurements, so each route has its
+These skips have no reward and are excluded from the default `mean/reward`: at most 67 tasks
+can return rewards, even if every other task succeeds in setup. This is an upper bound, not
+validated coverage; the two remaining Compose tasks are untested. The unadjusted mean is not a
+full 70-task leaderboard score. For full task coverage, use `terminal_bench_science/all_tasks`,
+which runs every task on the resources server. Harbor-path and resources-server scores are separate measurements, so each route has its
 own catalog entry: they differ in coverage and in how a verifier timeout is scored, and the
 `/run` relay preset also scores a killed runner as zero without verification
 ([Scoring](#scoring)).
@@ -390,12 +388,8 @@ How the profile runs:
 - **Model address.** mini-SWE calls the model server from inside the sandbox at the address the
   Gym servers bind (see [Run](#run)); there is no separate sandbox-side URL.
 - **Working directory `/`.** `ode-law-discovery` and `geometric-pharmacophore-alignment` set no
-  `WORKDIR`, so their agent starts in `/`. `mini_swe_agent` refuses a working directory that
-  contains its session directory under `/tmp`, so these two tasks are refused at seed. Each is
-  recorded once in `rollouts_failures.jsonl` as a terminal failure with no reward, so it is left
-  out of `mean/reward`; their reference solutions pass on this path. Count them as fails when you
-  compare with the leaderboard, or run them on `terminal_bench_science/all_tasks` (Codex
-  or the `/run` profile).
+  `WORKDIR`, so their agent starts in `/`, as Harbor starts it. Their reference solutions pass
+  on this path.
 
 ### `/run` profile
 
@@ -535,7 +529,7 @@ load the three Compose tasks this route does not support (see the entry's
 [Known limits](../../environments/harbor/terminal_bench_science/README.md#known-limits)), and
 `gym eval run` refuses to start while any task is left out that way, so the command excludes
 them (`--skip-unloadable` runs the loadable subset instead). Either way the result covers at
-most 65 tasks ([Measurement contract](#measurement-contract)). `--only-tasks` and
+most 67 tasks ([Measurement contract](#measurement-contract)). `--only-tasks` and
 `--exclude-tasks` select tasks.
 
 Keep `--concurrency` at or below mini-SWE's 32 concurrent sessions. Harbor starts each task's

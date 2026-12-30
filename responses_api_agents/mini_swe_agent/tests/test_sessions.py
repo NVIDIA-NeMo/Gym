@@ -254,6 +254,15 @@ async def test_a_borrowed_seed_connects_installs_and_reads_the_task_tools(agent,
     assert state.task_context["skills_dir"] == "/skills"
 
 
+async def test_a_task_that_starts_in_the_root_directory_runs_there(agent, sandbox) -> None:
+    # A task image without WORKDIR lends "/", which also holds the session directory.
+    state = await agent._seed_agent_session_state(seed(sandbox_access=SANDBOX_ACCESS | {"workdir": "/"}))
+    payload = agent._activation_payload(state, body(), timeout=60)
+
+    assert payload["config"]["environment"]["cwd"] == "/"
+    assert state.session.session_dir.startswith("/tmp/nemo-gym-mini-swe-sessions/")
+
+
 async def test_an_owned_seed_starts_a_sandbox_with_a_ttl_and_never_reads_task_context(agent, sandbox) -> None:
     agent.config.sandbox_provider = "sandbox"
     agent.config.sandbox_config = {"image": "python:3.13-slim", "metadata": {"run": "smoke"}}
