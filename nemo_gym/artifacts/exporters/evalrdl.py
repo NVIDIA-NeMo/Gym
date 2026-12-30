@@ -27,6 +27,8 @@ from nemo_gym.artifacts.exporters.isolated import ExportPreparationError, Isolat
 from nemo_gym.artifacts.run_artifacts import RunArtifacts
 from nemo_gym.artifacts.run_files import (
     ARTIFACTS_DIRNAME,
+    JOB_ALLOCATIONS_NAME,
+    JOB_CHAIN_NAME,
     JOB_MANIFEST_FILENAME,
     JOB_SCRIPT_FILENAME,
     LOGS_DIRNAME,
@@ -57,22 +59,24 @@ def _dotted_keys(meta: dict[str, Any], prefix: str = "") -> dict[str, Any]:
 
 
 def _is_benchmark_dir(path: Path) -> bool:
-    """A copied benchmark may retain only the manifest, the logs or the job script."""
+    """Local runs can also have artifacts and logs. A copied job may retain only its Slurm records."""
     return (path / ARTIFACTS_DIRNAME).is_dir() and (
         (path.parent / JOB_MANIFEST_FILENAME).is_file()
-        or (path / LOGS_DIRNAME).is_dir()
-        or (path / JOB_SCRIPT_FILENAME).is_file()
+        or any((path / name).is_file() for name in (JOB_SCRIPT_FILENAME, JOB_CHAIN_NAME, JOB_ALLOCATIONS_NAME))
     )
 
 
-def _is_slurm_script(path: Path) -> bool:
+def _is_slurm_script(path: Path, *, submitted: bool) -> bool:
     """By content, because the copies of `job.sh` that a repin or an operator keeps can have any name."""
     with path.open("rb") as stream:
         head = stream.read(4096)
-    return head.startswith(b"#!") and b"\n#SBATCH" in head
+    if not head.startswith(b"#!") or b"\n#SBATCH" not in head:
+        return False
+    # Without job records, only exclude scripts with the directives Gym renders for a benchmark.
+    return submitted or (b"\n#SBATCH --job-name=gym-" in head and b"\n#SBATCH --chdir=" in head)
 
 
-def _link_tree(source: Path, target: Path, left_out: list[str], outputs: tuple[Path, ...]) -> None:
+def _link_tree(source: Path, target: Path, left_out: list[str], outputs: tuple[Path, ...], *, submitted: bool) -> None:
     """Hard-link the files of `source` into the new directory `target`, without Slurm scripts and unreadable files.
 
     `outputs` are the directories with what the tasks and the model produced, whose Slurm scripts are results.
@@ -90,10 +94,11 @@ def _link_tree(source: Path, target: Path, left_out: list[str], outputs: tuple[P
             elif not os.access(path, os.R_OK | os.X_OK if entry.is_dir() else os.R_OK):
                 left_out.append(entry.path)
             elif entry.is_dir():
-                _link_tree(path, copy, left_out, outputs)
-            elif entry.is_file() and not any(map(path.is_relative_to, outputs)) and _is_slurm_script(path):
-                left_out.append(entry.path)
+                _link_tree(path, copy, left_out, outputs, submitted=submitted)
             elif entry.is_file():
+                if not any(map(path.is_relative_to, outputs)) and _is_slurm_script(path, submitted=submitted):
+                    left_out.append(entry.path)
+                    continue
                 try:
                     os.link(path, copy)
                 except OSError:
@@ -177,14 +182,21 @@ class EvalRDLExporter(IsolatedExporter):
 
         The SDK cannot leave a file out and archives a symbolic link as a link, so that directory holds hard links.
         """
-        if not _is_benchmark_dir(run_dir):
+        submitted = _is_benchmark_dir(run_dir)
+        # A partial copy can have a spooled script even after all job records are gone.
+        if not submitted and not ((run_dir / ARTIFACTS_DIRNAME).is_dir() and (run_dir / LOGS_DIRNAME).is_dir()):
             return run_dir
         outputs = (run_dir / ARTIFACTS_DIRNAME, run_dir / MODEL_CALLS_DIRNAME)
         # Inside the run's directory, so that the files can be linked.
         parent = run_dir if os.access(run_dir, os.W_OK | os.X_OK) else None
         self._staging = tempfile.TemporaryDirectory(prefix=_STAGING_PREFIX, dir=parent)
         staged, left_out = Path(self._staging.name, run_dir.name), []
-        _link_tree(run_dir, staged, left_out, outputs)
+        _link_tree(run_dir, staged, left_out, outputs, submitted=submitted)
+        if not submitted and not left_out:
+            # Keep the original path for the SDK's upload resume logic.
+            self._staging.cleanup()
+            self._staging = None
+            return run_dir
         logger.info("Left out of the upload (Slurm scripts and unreadable files): %s", ", ".join(sorted(left_out)))
         return staged
 

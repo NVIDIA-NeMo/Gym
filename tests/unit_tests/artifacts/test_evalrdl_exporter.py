@@ -784,12 +784,14 @@ class TestSubmittedJob:
     ) -> None:
         bench_dir = job.artifacts_dir.parent
         (bench_dir / "job.sh").unlink()
-        (bench_dir / "logs/driver-7.log").unlink()
+        removed = {"logs/driver-7.log", ".gym_job_chain", "job-allocations.jsonl"}
+        for name in removed:
+            (bench_dir / name).unlink()
         (bench_dir / "logs").rmdir()
 
         assert _exporter(job, tmp_path).export(job).state is ExportState.SUCCEEDED
 
-        assert self._uploaded(fake_sdk) == JOB_FILES - {"logs/driver-7.log"}
+        assert self._uploaded(fake_sdk) == JOB_FILES - removed
 
     def test_a_run_dir_above_the_benchmark_cannot_upload_the_submission(
         self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
@@ -802,11 +804,13 @@ class TestSubmittedJob:
         assert result.state is ExportState.FAILED
         assert not fake_sdk["log"].exists()
 
+    @pytest.mark.parametrize("missing", [".gym_job_chain", "job-allocations.jsonl"])
     def test_a_copied_job_with_only_a_nested_script_uploads_no_script(
-        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
+        self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any], missing: str
     ) -> None:
         bench_dir = job.artifacts_dir.parent
         (bench_dir.parent / "gym-job.json").unlink()
+        (bench_dir / missing).unlink()
         for name in JOB_SCRIPTS - {"startup-hardening/spooled"}:
             (bench_dir / name).unlink()
         (bench_dir / "old" / "artifacts").mkdir(parents=True)
@@ -814,7 +818,7 @@ class TestSubmittedJob:
 
         _exporter(job, tmp_path, run_dir=str(bench_dir)).export(job)
 
-        assert self._uploaded(fake_sdk) == JOB_FILES
+        assert self._uploaded(fake_sdk) == JOB_FILES - {missing}
 
     @pytest.mark.parametrize("name", ["answer.sh", "job.sh", "task-1/submit.sh"])
     def test_a_local_run_keeps_the_scripts_its_tasks_produced(
@@ -830,6 +834,42 @@ class TestSubmittedJob:
         call = _sdk_call(fake_sdk)
         assert call["path"] == str(results)
         assert name in call["tree"]
+
+    @pytest.mark.parametrize("rollouts_dir", [".", "artifacts"])
+    def test_local_artifacts_and_logs_do_not_hide_task_scripts(
+        self, tmp_path: Path, fake_sdk: dict[str, Any], rollouts_dir: str
+    ) -> None:
+        results = tmp_path / "results"
+        (results / "artifacts").mkdir(parents=True)
+        (results / "logs").mkdir()
+        (results / "answer.sh").write_text(BATCH_SCRIPT)
+        artifacts = _make_run(results / rollouts_dir)
+
+        override = str(results) if rollouts_dir == "artifacts" else None
+        result = _exporter(artifacts, tmp_path, run_dir=override).export(artifacts)
+
+        assert result.state is ExportState.SUCCEEDED
+        assert _sdk_call(fake_sdk)["path"] == str(results)
+        assert "answer.sh" in _sdk_call(fake_sdk)["tree"]
+
+    def test_a_partial_copy_without_job_records_excludes_only_the_gym_script(
+        self, tmp_path: Path, fake_sdk: dict[str, Any]
+    ) -> None:
+        results = tmp_path / "copy"
+        (results / "artifacts").mkdir(parents=True)
+        (results / "logs").mkdir()
+        (results / "logs/spooled").write_text(
+            "#!/bin/bash\n#SBATCH --job-name=gym-gpqa\n#SBATCH --account=test\n#SBATCH --chdir=/run/gpqa\n"
+        )
+        (results / "answer.sh").write_text(BATCH_SCRIPT)
+        artifacts = _make_run(results / "artifacts")
+
+        result = _exporter(artifacts, tmp_path, run_dir=str(results)).export(artifacts)
+
+        assert result.state is ExportState.SUCCEEDED
+        tree = _sdk_call(fake_sdk)["tree"]
+        assert "logs/spooled" not in tree
+        assert "answer.sh" in tree
 
     def test_a_directory_without_scripts_is_uploaded_itself(
         self, job: RunArtifacts, tmp_path: Path, fake_sdk: dict[str, Any]
