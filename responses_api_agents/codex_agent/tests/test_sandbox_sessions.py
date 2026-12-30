@@ -5,6 +5,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -3975,6 +3976,573 @@ def test_session_uses_native_call_identity_arguments_and_results(setup, custom):
     assert invocation["conversation"][2]["output"] == native_output
     assert tool["status"] == "failed" and tool["error_type"] == ("tool_error" if custom else "nonzero_exit")
     assert not any(gap["code"] == "model_call_join_key_unavailable" for gap in bundle["gaps"])
+
+
+def publish_session_record(sandbox, transcript: str) -> None:
+    """Have the sandbox leave Codex's session record beside the events, as the runner's snapshot does."""
+    original_publish = sandbox.publish
+
+    def publish():
+        original_publish()
+        sandbox.files[f"{sandbox.directory}/native_session.jsonl"] = transcript
+        sandbox.files[f"{sandbox.directory}/model_attempts.jsonl"] = '{"status":200}\n'
+
+    sandbox.publish = publish
+
+
+USER_TASK = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "task"}]}
+
+
+def with_turn_started(events: str) -> str:
+    """``events`` after the ``turn.started`` that Codex prints first and the default events leave out; with it they
+    are the events of a run that finished normally."""
+    return json.dumps([-1.0, {"type": "turn.started"}]) + "\n" + events
+
+
+SKILL_COMMAND = "sed -n '1,120p' \"$SKILLS/demo/SKILL.md\""
+
+
+def executed_form_events() -> str:
+    """The CLI's events for a run of three commands: it shows each as the shell command Codex executed (the call's
+    ``cmd`` under the shell), under a display ID, with the slow command's result merged with its polls and reported
+    when the process ended."""
+    slow = "sleep 5 && echo slow"
+    commands = {
+        "item_0": (f"/bin/bash -lc {shlex.quote(slow)}", "slow\n"),
+        "item_1": (f"/bin/bash -lc {shlex.quote(SKILL_COMMAND)}", "skill text\n"),
+    }
+    records = [{"type": "turn.started"}]
+    records += [
+        {"type": "item.started", "item": {"id": key, "type": "command_execution", "command": command}}
+        for key, (command, _) in commands.items()
+    ]
+    records += [
+        {
+            "type": "item.completed",
+            "item": {
+                "id": key,
+                "type": "command_execution",
+                "command": command,
+                "aggregated_output": output,
+                "exit_code": 0,
+                "status": "completed",
+            },
+        }
+        for key, (command, output) in reversed(commands.items())
+    ]
+    records += [
+        {"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": "Done"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 17, "output_tokens": 5}},
+    ]
+    return "\n".join(json.dumps([float(index), record]) for index, record in enumerate(records))
+
+
+def test_session_output_holds_the_models_calls_not_the_cli_display(setup):
+    """The Harbor verifier's trajectory is exported from response.output: it must show the commands the model sent,
+    with their arguments and IDs, in the order the model made them, and the polls of a long-running command."""
+    from nemo_gym.trajectory import transcript_to_atif
+
+    agent, sandbox = setup
+    sandbox.events = executed_form_events()
+    skill = SKILL_COMMAND
+    publish_session_record(
+        sandbox,
+        native_transcript(
+            [
+                USER_TASK,
+                {
+                    "type": "function_call",
+                    "call_id": "call_slow",
+                    "name": "exec_command",
+                    "arguments": json.dumps({"cmd": "sleep 5 && echo slow", "yield_time_ms": 1000}),
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_skill",
+                    "name": "exec_command",
+                    "arguments": json.dumps({"cmd": skill, "workdir": "/workspace"}),
+                },
+                {"type": "function_call_output", "call_id": "call_skill", "output": "Process exited with code 0"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_slow",
+                    "output": "Process running with session ID 3",
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_poll",
+                    "name": "write_stdin",
+                    "arguments": '{"session_id":3,"chars":""}',
+                },
+                {"type": "function_call_output", "call_id": "call_poll", "output": "Process exited with code 0"},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]},
+            ]
+        ),
+    )
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id)).json()
+    assert [(item["type"], item.get("call_id")) for item in body["output"]] == [
+        ("function_call", "call_slow"),
+        ("function_call", "call_skill"),
+        ("function_call_output", "call_skill"),
+        ("function_call_output", "call_slow"),
+        ("function_call", "call_poll"),
+        ("function_call_output", "call_poll"),
+        ("message", None),
+    ]
+    assert body["output"][1]["arguments"] == json.dumps({"cmd": skill, "workdir": "/workspace"})
+    assert body["output"][4]["name"] == "write_stdin"
+    # Usage still comes from the CLI's turn.completed.
+    assert body["usage"]["total_tokens"] == 22
+    assert "tool_calls_in_executed_form" not in [gap["code"] for gap in closed["agent_observations"]["gaps"]]
+
+    trajectory = transcript_to_atif(
+        "task", body["output"], session_id="rollout", agent_name="codex_agent", agent_version="test"
+    )
+    exported = [call for step in trajectory.steps for call in step.tool_calls or []]
+    assert [(call.tool_call_id, call.function_name) for call in exported] == [
+        ("call_slow", "exec_command"),
+        ("call_skill", "exec_command"),
+        ("call_poll", "write_stdin"),
+    ]
+    assert exported[1].arguments == {"cmd": skill, "workdir": "/workspace"}
+    # The parallel pair is one step whose results keep the order they finished in.
+    pair = next(step for step in trajectory.steps if len(step.tool_calls or []) == 2)
+    assert [result.source_call_id for result in pair.observation.results] == ["call_skill", "call_slow"]
+
+
+@pytest.mark.parametrize(
+    ("record", "reason"),
+    [
+        (None, "the Codex session record is unavailable"),
+        (
+            native_transcript([{"type": "function_call_output", "call_id": "orphan", "output": "x"}]),
+            "the result of call orphan matches no open call",
+        ),
+        (native_transcript([{"type": "ghost_snapshot"}]), "unsupported session item 'ghost_snapshot'"),
+        (
+            native_transcript([{"type": "function_call", "call_id": "c1", "name": "", "arguments": "{}"}]),
+            "a function_call record lacks its call_id, name or arguments",
+        ),
+        (
+            native_transcript([{"type": "message", "role": "assistant", "content": 5}]),
+            "a session record has an unexpected shape: TypeError: 'int' object is not iterable",
+        ),
+        # Decoding raises RecursionError; the observation reader that reads the same record must not raise it either.
+        ("[" * 100_000 + "]" * 100_000, "a session record is not JSON"),
+        # With no content, the output model would read this as a copied input message, which the export rejects.
+        (
+            native_transcript([{"type": "message", "role": "assistant", "id": 7, "content": []}]),
+            "a message record has an ID that is not text",
+        ),
+    ],
+    ids=[
+        "missing",
+        "orphan-result",
+        "unsupported-item",
+        "blank-tool-name",
+        "malformed-record",
+        "nested-too-deeply",
+        "message-id-not-text",
+    ],
+)
+def test_session_output_without_a_usable_session_record_keeps_the_cli_events_and_says_so(
+    setup, caplog, record, reason
+):
+    agent, sandbox = setup
+    sandbox.events = with_turn_started(sandbox.events)
+    if record is not None:
+        publish_session_record(sandbox, record)
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id)).json()
+    call = next(item for item in body["output"] if item["type"] == "function_call")
+    assert (call["call_id"], call["arguments"]) == ("tool-1", '{"cmd": "pwd"}')
+    gaps = [gap for gap in closed["agent_observations"]["gaps"] if gap["code"] == "tool_calls_in_executed_form"]
+    assert [gap["detail"] for gap in gaps] == [reason]
+    # The exported trajectory does not show the fallback, so the server log names it and why.
+    warnings = [
+        entry.getMessage()
+        for entry in caplog.records
+        if entry.name == "responses_api_agents.codex_agent.app" and entry.levelno == logging.WARNING
+    ]
+    assert f"Codex tool calls are kept in the executed form the CLI shows: {reason}" in warnings
+
+
+def test_session_output_leaves_out_records_without_model_output_and_names_unknown_kinds(setup, caplog):
+    """Codex 0.155.1 writes a token_usage_record after each model response: the output is still the model's calls.
+    A record of a kind no checked version writes is left out too, and named in a gap and the server log."""
+    agent, sandbox = setup
+    sandbox.events = with_turn_started(sandbox.events)
+    record = native_transcript(
+        [
+            {"type": "function_call", "call_id": "call_ls", "name": "exec_command", "arguments": '{"cmd":"ls"}'},
+            {"type": "function_call_output", "call_id": "call_ls", "output": "Process exited with code 0"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]},
+        ]
+    )
+    record += "\n" + "\n".join(
+        json.dumps(line)
+        for line in (
+            {"type": "token_usage_record", "payload": {"response_id": "resp-1", "usage": {"input_tokens": 3}}},
+            {"type": "retained_context", "payload": {}},
+            {"type": "security_risk_score", "payload": {}},
+            {"type": "future_bookkeeping", "payload": {}},
+        )
+    )
+    publish_session_record(sandbox, record)
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id)).json()
+    assert [(item["type"], item.get("call_id")) for item in response.json()["output"]] == [
+        ("function_call", "call_ls"),
+        ("function_call_output", "call_ls"),
+        ("message", None),
+    ]
+    gaps = {gap["code"]: gap.get("detail") for gap in closed["agent_observations"]["gaps"]}
+    assert "tool_calls_in_executed_form" not in gaps
+    assert gaps["unknown_session_records_skipped"] == "future_bookkeeping 1"
+    assert "Codex session records of unknown kinds are left out of the output: future_bookkeeping 1" in caplog.text
+
+
+def run_of_two_commands() -> tuple[list[dict], list[dict]]:
+    """A run of two commands, each followed by a message, up to the end of its turn: the CLI's events (the turn's
+    start, then each command's start, its end and the message) without the event that ends the turn, and the items of
+    the session record once Codex has written them all (the task, then each command's call, its result and the
+    message)."""
+    events: list[dict] = [{"type": "turn.started"}]
+    record: list[dict] = [USER_TASK]
+    for index, (command, output, said) in enumerate(
+        [("echo one", "one\n", "One ran."), ("echo two", "two\n", "Both ran.")]
+    ):
+        item = {
+            "id": f"item_{2 * index}",
+            "type": "command_execution",
+            "command": f"/bin/bash -lc {shlex.quote(command)}",
+        }
+        events += [
+            {"type": "item.started", "item": item | {"status": "in_progress"}},
+            {
+                "type": "item.completed",
+                "item": item | {"aggregated_output": output, "exit_code": 0, "status": "completed"},
+            },
+            {"type": "item.completed", "item": {"id": f"item_{2 * index + 1}", "type": "agent_message", "text": said}},
+        ]
+        record += [
+            {
+                "type": "function_call",
+                "call_id": f"call_{index}",
+                "name": "exec_command",
+                "arguments": json.dumps({"cmd": command, "workdir": "/app"}),
+            },
+            {
+                "type": "function_call_output",
+                "call_id": f"call_{index}",
+                "output": f"Process exited with code 0\n{output}",
+            },
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": said}]},
+        ]
+    return events, record
+
+
+TURN_COMPLETED = {"type": "turn.completed", "usage": {"input_tokens": 17, "output_tokens": 5}}
+NOT_FINISHED_NORMALLY = "the run did not finish normally, so its session record may be incomplete"
+
+
+@pytest.mark.parametrize(
+    ("result", "last_event", "finished_normally"),
+    [
+        ({}, TURN_COMPLETED, True),
+        ({"timed_out": True, "return_code": 128 + signal.SIGTERM}, None, False),
+        ({"return_code": 128 + signal.SIGKILL}, None, False),
+        ({}, None, False),
+        ({"return_code": 1}, {"type": "turn.failed", "error": {"message": "model error"}}, False),
+        ({"return_code": None}, TURN_COMPLETED, False),
+    ],
+    ids=["finished-normally", "time-limit", "killed", "no-turn-completed", "turn-failed", "exit-status-unknown"],
+)
+def test_only_a_run_that_finished_normally_builds_its_output_from_the_session_record(
+    setup, caplog, result, last_event, finished_normally
+):
+    """Codex waits for the writer of its session record when it shuts down by itself, so the record is known to hold
+    the whole run only when Codex exited by itself with status 0 after its turn completed. Any other run keeps the
+    CLI's output and says so, even when its record holds the whole run, as it does here."""
+    agent, sandbox = setup
+    events, record = run_of_two_commands()
+    sandbox.result.update(result)
+    publish_session_record(sandbox, native_transcript(record))
+    response, closed, _ = run_codex_transcript(agent, sandbox, [*events, *([last_event] if last_event else [])])
+    assert response.status_code == 200, response.text
+    output = response.json()["output"]
+    first, second = ("call_0", "call_1") if finished_normally else ("item_0", "item_2")
+    assert [(item["type"], item.get("call_id")) for item in output] == [
+        ("function_call", first),
+        ("function_call_output", first),
+        ("message", None),
+        ("function_call", second),
+        ("function_call_output", second),
+        ("message", None),
+    ]
+    assert json.loads(output[3]["arguments"]) == (
+        {"cmd": "echo two", "workdir": "/app"} if finished_normally else {"cmd": "/bin/bash -lc 'echo two'"}
+    )
+    gaps = closed["agent_observations"]["gaps"]
+    assert [gap["detail"] for gap in gaps if gap["code"] == "tool_calls_in_executed_form"] == (
+        [] if finished_normally else [NOT_FINISHED_NORMALLY]
+    )
+    logged = f"Codex tool calls are kept in the executed form the CLI shows: {NOT_FINISHED_NORMALLY}" in caplog.text
+    assert logged != finished_normally
+
+
+async def test_a_cancelled_activation_does_not_take_its_output_from_the_session_record(setup):
+    agent, sandbox = setup
+    running = {"id": "item_0", "type": "command_execution", "command": "/bin/bash -lc 'make test'"}
+    sandbox.events = "\n".join(
+        json.dumps([float(index), event])
+        for index, event in enumerate([{"type": "turn.started"}, {"type": "item.started", "item": running}])
+    )
+    call = {
+        "type": "function_call",
+        "call_id": "call_make",
+        "name": "exec_command",
+        "arguments": '{"cmd":"make test"}',
+    }
+    publish_session_record(sandbox, native_transcript([USER_TASK, call]))
+    sandbox.blocked = True
+    request, session_id, task = await activate(agent, sandbox)
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    gaps = closed.agent_observations.gaps
+    assert [gap.detail for gap in gaps if gap.code == "tool_calls_in_executed_form"] == [NOT_FINISHED_NORMALLY]
+
+
+def exec_call(call_id: str, command: str, output: str | None) -> list[dict]:
+    """A session record's ``exec_command`` call, with its result when the record holds one."""
+    call = {
+        "type": "function_call",
+        "call_id": call_id,
+        "name": "exec_command",
+        "arguments": json.dumps({"cmd": command}),
+    }
+    return [call] + ([{"type": "function_call_output", "call_id": call_id, "output": output}] if output else [])
+
+
+def cli_item(item_id: str, kind: str, *, event: str = "item.completed", **fields) -> dict:
+    return {"type": event, "item": {"id": item_id, "type": kind, **fields}}
+
+
+def cli_command(item_id: str, command: str, output: str, exit_code: int = 0) -> dict:
+    """The CLI's event for a command that ended, in the executed form it shows."""
+    return cli_item(
+        item_id,
+        "command_execution",
+        command=f"/bin/bash -lc {shlex.quote(command)}",
+        aggregated_output=output,
+        exit_code=exit_code,
+        status="completed",
+    )
+
+
+PATCH_CHANGES = [{"path": "/app/fix.py", "kind": "add"}]
+PATCH_COMMAND = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: fix.py\n+x = 1\n*** End Patch\nEOF"
+PLAN_ITEMS = [{"text": "Run the tests", "completed": True}, {"text": "Fix the security test", "completed": False}]
+SEARCH = {"query": "pytest security plugin", "action": {"type": "search", "query": "pytest security plugin"}}
+RENAMED_MCP_CALL = {
+    "type": "function_call",
+    "call_id": "call_mcp",
+    "name": "search_docs",
+    # Codex adds a hash to a namespace to tell two servers' names apart.
+    "namespace": "mcp__gym_docs_0123456789ab",
+    "arguments": '{"query": "pdf report"}',
+}
+MCP_SHOWN = cli_item(
+    "item_1",
+    "mcp_tool_call",
+    server="gym-docs",
+    tool="search_docs",
+    arguments={"query": "pdf report"},
+    result={"content": [{"type": "text", "text": "doc hit"}]},
+    error=None,
+    status="completed",
+)
+RUNNING_MAKE = {"command": "/bin/bash -lc 'make test'", "status": "in_progress"}
+FAILED_TEST = "FAILED test_security\n\n[exit code: 1]"
+
+
+@pytest.mark.parametrize(
+    ("recorded", "shown", "name", "arguments", "content"),
+    [
+        (
+            [],
+            [cli_item("item_1", "file_change", changes=PATCH_CHANGES, status="completed")],
+            "apply_patch",
+            {"changes": PATCH_CHANGES},
+            "completed",
+        ),
+        (
+            # The CLI ends the plan only when the turn ends, so a stopped run shows its latest revision as not ended.
+            [],
+            [
+                cli_item("item_1", "todo_list", event="item.started", items=PLAN_ITEMS[:1]),
+                cli_item("item_1", "todo_list", event="item.updated", items=PLAN_ITEMS),
+            ],
+            "update_plan",
+            {"items": PLAN_ITEMS},
+            "",
+        ),
+        ([], [cli_item("item_1", "web_search", **SEARCH)], "web_search", {"query": SEARCH["query"]}, ""),
+        (
+            # The record has the command's call, answered while it ran, and the poll that waits for its end.
+            [
+                *exec_call("call_test", "pytest -x", "Process running with session ID 3"),
+                {
+                    "type": "function_call",
+                    "call_id": "call_poll",
+                    "name": "write_stdin",
+                    "arguments": '{"session_id":3}',
+                },
+            ],
+            [cli_command("item_1", "pytest -x", "FAILED test_security\n", 1)],
+            "exec_command",
+            {"cmd": "/bin/bash -lc 'pytest -x'"},
+            FAILED_TEST,
+        ),
+        (
+            [*exec_call("call_test_1", "pytest -x", "1 passed"), *exec_call("call_test_2", "pytest -x", None)],
+            [
+                cli_command("item_1", "pytest -x", "1 passed\n"),
+                cli_command("item_2", "pytest -x", "FAILED test_security\n", 1),
+            ],
+            "exec_command",
+            {"cmd": "/bin/bash -lc 'pytest -x'"},
+            FAILED_TEST,
+        ),
+        ([RENAMED_MCP_CALL], [MCP_SHOWN], "search_docs", {"query": "pdf report"}, "doc hit"),
+        (
+            # A patch sent through exec_command is a call in the record that the CLI shows as a file change.
+            exec_call("call_patch", PATCH_COMMAND, "Success. Updated the following files:\nA fix.py\n"),
+            [
+                cli_item("item_1", "file_change", changes=PATCH_CHANGES, status="completed"),
+                cli_command("item_2", "pytest -x", "FAILED test_security\n", 1),
+            ],
+            "exec_command",
+            {"cmd": "/bin/bash -lc 'pytest -x'"},
+            FAILED_TEST,
+        ),
+        (
+            exec_call("call_make", "make test", None),
+            [
+                cli_item("item_1", "command_execution", event="item.started", **RUNNING_MAKE),
+                cli_item(
+                    "item_1",
+                    "command_execution",
+                    event="item.updated",
+                    **RUNNING_MAKE,
+                    aggregated_output="compiling\n",
+                ),
+            ],
+            "exec_command",
+            {"cmd": RUNNING_MAKE["command"]},
+            "compiling\n",
+        ),
+    ],
+    ids=[
+        "patch",
+        "plan",
+        "web-search",
+        "polled-command",
+        "repeated-command",
+        "renamed-mcp-namespace",
+        "command-after-a-recorded-patch",
+        "running-command",
+    ],
+)
+def test_a_stopped_run_exports_the_work_only_the_cli_showed(setup, recorded, shown, name, arguments, content):
+    """A run stopped at its time limit, whose session record ends before the run did: after an answered ``pwd`` it
+    lacks the run's last piece of work, or holds its call without the result. The Harbor verifier's trajectory is
+    exported from ``response.output``, so it must hold that work as the CLI showed it: a patch, a web search, the
+    result of a finished command or MCP call that no recorded call can be shown to own, and, marked incomplete, what
+    had not ended: the plan, and a running command with its output so far."""
+    from nemo_gym.trajectory import transcript_to_atif
+
+    agent, sandbox = setup
+    sandbox.result.update(timed_out=True, return_code=128 + signal.SIGTERM)
+    record = [USER_TASK, *exec_call("call_pwd", "pwd", "Process exited with code 0\n/app\n"), *recorded]
+    publish_session_record(sandbox, native_transcript(record))
+    events = [{"type": "turn.started"}, cli_command("item_0", "pwd", "/app\n"), *shown]
+    response, closed, _ = run_codex_transcript(agent, sandbox, events)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "incomplete"
+    gaps = {gap["code"]: gap.get("detail") for gap in closed["agent_observations"]["gaps"]}
+    assert gaps["tool_calls_in_executed_form"] == NOT_FINISHED_NORMALLY
+    ended = shown[-1]["type"] == "item.completed"
+    assert [item["status"] for item in body["output"][-2:]] == ["completed" if ended else "incomplete"] * 2
+
+    trajectory = transcript_to_atif(
+        "task", body["output"], session_id="rollout", agent_name="codex_agent", agent_version="test"
+    )
+    call = [call for step in trajectory.steps for call in step.tool_calls or []][-1]
+    assert (call.function_name, call.arguments) == (name, arguments)
+    result = [result for step in trajectory.steps if step.observation for result in step.observation.results][-1]
+    assert (result.source_call_id, result.content) == (call.tool_call_id, content)
+    assert result.extra == (None if ended else {"nemo_gym": {"status": "incomplete"}})
+    assert trajectory.extra["nemo_gym"]["conversion"]["open_tool_calls"] == []
+
+
+@pytest.mark.parametrize("version", ["0.144.4", "0.154.0", "0.155.1"])
+def test_a_run_that_finished_normally_holds_the_calls_of_a_pinned_codex_versions_session_record(setup, version):
+    """The session file of a real run that ended (see test_observability.py): the output holds each call the model
+    made, under its own ID and with its own arguments, and each call's result."""
+    agent, sandbox = setup
+    transcript = (Path(__file__).parent / "fixtures" / f"codex_{version}_session.jsonl").read_text()
+    items = [
+        record["payload"] for record in map(json.loads, transcript.splitlines()) if record["type"] == "response_item"
+    ]
+    calls = [(item["call_id"], item["arguments"]) for item in items if item["type"] == "function_call"]
+    assert len(calls) == 5
+    publish_session_record(sandbox, transcript)
+    # The CLI's items are not read for this output, only how its events end.
+    response, closed, _ = run_codex_transcript(agent, sandbox, [{"type": "turn.started"}, TURN_COMPLETED])
+    assert response.status_code == 200, response.text
+    output = response.json()["output"]
+    assert [(item["call_id"], item["arguments"]) for item in output if item["type"] == "function_call"] == calls
+    assert [item["call_id"] for item in output if item["type"] == "function_call_output"] == [
+        item["call_id"] for item in items if item["type"] == "function_call_output"
+    ]
+    assert "tool_calls_in_executed_form" not in [gap["code"] for gap in closed["agent_observations"]["gaps"]]
+
+
+def test_session_without_tool_calls_has_nothing_to_note_when_the_record_is_missing(setup, caplog):
+    agent, sandbox = setup
+    sandbox.events = "\n".join(
+        json.dumps([float(index), event])
+        for index, event in enumerate(
+            [
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"id": "msg-1", "type": "agent_message", "text": "Hello"}},
+                {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}},
+            ]
+        )
+    )
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id)).json()
+    assert [item["type"] for item in response.json()["output"]] == ["message"]
+    assert "tool_calls_in_executed_form" not in [gap["code"] for gap in closed["agent_observations"]["gaps"]]
+    assert "executed form" not in caplog.text
 
 
 @pytest.mark.parametrize(

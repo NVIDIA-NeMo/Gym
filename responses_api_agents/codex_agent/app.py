@@ -100,8 +100,10 @@ from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, Observa
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.codex_agent.observability import (
     TESTED_CODEX_VERSION,
+    CodexOutputUnavailable,
     associate_codex_compaction_calls,
     parse_codex_observations,
+    parse_codex_output,
     parse_codex_usage,
     read_codex_observations,
 )
@@ -124,6 +126,8 @@ _SANDBOX_SESSION_KEY = "nemo_gym_codex_sandbox_session"
 # The provider keeps a key variable: without one, Codex 0.144.4 sends CODEX_API_KEY from the inherited environment.
 MODEL_API_KEY_ENV = "NEMO_GYM_CODEX_API_KEY"
 _MODEL_CALL_JOIN_GAP = "model_call_join_key_unavailable"
+_EXECUTED_FORM_GAP = "tool_calls_in_executed_form"
+_UNKNOWN_RECORDS_GAP = "unknown_session_records_skipped"
 _PROVIDER_ERROR = "provider_error"
 _CONTEXT_LIMIT = "context_limit"
 # Codex's final error when a model response ends at its output-token limit (the output cap), a gradable outcome.
@@ -390,8 +394,12 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 
 
 def _mcp_result_text(item: dict[str, Any]) -> str:
-    if item.get("error"):
-        return f"error: {item['error']}"
+    error = item.get("error")
+    if error:
+        # The CLI reports a failed call's error as an object with a message (McpToolCallItemError in Codex 0.144.4,
+        # 0.154.0 and 0.155.1). An error of any other shape is shown as it is.
+        message = error.get("message") if isinstance(error, dict) else None
+        return f"error: {message if isinstance(message, str) else error}"
     result = item.get("result")
     if isinstance(result, dict):
         content = result.get("content")
@@ -420,6 +428,10 @@ def parse_exec_jsonl(
     message inside ``<think>`` tags (mirroring the Claude Code agent). The pinned CLI defaults absent
     backend cache/reasoning counters to zero, so only positive integers establish measured details;
     otherwise ``cached_input_tokens`` and ``reasoning_tokens`` are None.
+
+    The tool items show each tool as the command Codex executed, not as the model called it. A sandbox session builds
+    the output of a run that finished normally from Codex's session record instead (``parse_codex_output``). It uses
+    this one for the usage and the errors, and for the output of every other run and of one whose record is unusable.
     """
     output_items: list[Any] = []
     buffered_think: Optional[str] = None
@@ -1359,6 +1371,33 @@ class CodexAgent(SimpleResponsesAPIAgent):
             structured_reasoning=True,
             include_partial=True,
         )
+        # The CLI's events show each tool as the command Codex executed (a shell-wrapped string, without the model's
+        # other arguments, merged results, display IDs). The session record holds what the model called, so the
+        # output of a run that finished normally comes from it. Codex hands each record line to a writer task and
+        # waits for that task when it shuts down by itself (Codex 0.144.4, 0.154.0 and 0.155.1), so a run that was
+        # stopped or killed can end with lines unwritten for work the CLI has already reported. Every run that did
+        # not finish normally therefore keeps the CLI's output, as does one whose record is unusable.
+        # The exported trajectory carries no mark of these gaps, so the server log says each next to its gap.
+        # Finished normally: Codex exited by itself after its turn completed, with status 0, which it returns only
+        # after that shutdown. An unknown status (a missing cleanup receipt) does not show that.
+        finished_normally = successful_exit and cleanup["return_code"] == 0
+        output_gaps = []
+        try:
+            if not finished_normally:
+                raise CodexOutputUnavailable(
+                    "the run did not finish normally, so its session record may be incomplete"
+                )
+            session_output = parse_codex_output(state.native_transcript)
+        except CodexOutputUnavailable as exc:
+            if any(getattr(item, "type", None) == "function_call" for item in output):
+                output_gaps.append(ObservationGap(code=_EXECUTED_FORM_GAP, detail=str(exc)))
+                LOG.warning("Codex tool calls are kept in the executed form the CLI shows: %s", exc)
+        else:
+            output = session_output.items
+            if session_output.unknown_records:
+                detail = ", ".join(f"{kind} {count}" for kind, count in sorted(session_output.unknown_records.items()))
+                output_gaps.append(ObservationGap(code=_UNKNOWN_RECORDS_GAP, detail=detail))
+                LOG.warning("Codex session records of unknown kinds are left out of the output: %s", detail)
         error = cleanup["error"] if cleanup else "Codex runner result unavailable"
         errors = usage.get("errors") or []
         output_limited = (
@@ -1457,6 +1496,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
             conversation.insert(0, NeMoGymEasyInputMessage(role="system", content=system))
         gaps = [
             ObservationGap(code="subagent_hierarchy_unavailable"),
+            *output_gaps,
             *(ObservationGap(code="config_key_deprecated", detail=warning) for warning in deprecation_warnings),
             *(ObservationGap(code="model_metadata_fallback", detail=warning) for warning in startup_warnings),
             *(ObservationGap(code="compaction_accuracy_advisory", detail=warning) for warning in compaction_warnings),

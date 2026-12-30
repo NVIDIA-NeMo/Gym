@@ -362,6 +362,64 @@ see [Report a sandbox killed at its memory limit](../../fern/versions/latest/pag
 With the default `false`, the provider's failure is raised as the run's error. The episode is
 then not verified.
 
+For a run that finished normally, a session builds `response.output` from Codex's session record, so it shows the
+model's own tool calls. `codex exec --json` reports each tool as the command Codex executed: `/bin/bash -lc '<cmd>'`
+with the shell's own quoting, without the model's other arguments (`workdir`, `yield_time_ms`), `write_stdin` polls
+merged into the first command's result, calls
+listed by completion rather than by when the model made them, and display IDs (`item_0`) for call IDs. The record holds
+each `function_call` and `custom_tool_call` as the model sent it, with its `name`, `namespace`, arguments (for
+`exec_command`, the `cmd` and `workdir` as written) and `call_id`, in the model's order, with each result under its call's ID,
+and the assistant messages and reasoning text between them. Results are the text the model read, including Codex's
+`Chunk ID` / `Process exited with code` envelope. Encrypted reasoning is left in the observations.
+
+The Harbor Environment Server exports these items to `/logs/agent/trajectory.json` for a task folder's verifier. For a call
+whose arguments are JSON, the name, arguments, call ID, order and result are those Harbor's own Codex agent exports from the
+same record: an MCP call keeps its bare tool name (the namespace is in `extra.nemo_gym.namespace`), a free-form
+`apply_patch` call (a `custom_tool_call`) has its text as the argument `input`, and a web search is a `web_search_call` call
+with the arguments `action_type` and the action's `query`, `queries` or `url`. The rest of the trajectory differs from
+Harbor's:
+
+- An assistant message is a step of its own, not grouped with the calls of the same model request.
+- Steps carry no timestamps or per-request metrics.
+- Reasoning that has both text and a summary exports the text; Harbor exports the summary.
+- Arguments that are not JSON export as `{}`, with the raw text in `extra.nemo_gym.raw_arguments`; Harbor exports
+  `{"input": <raw text>}`.
+- An image result is `[image]`, not an image part.
+- A web search has an empty result; Harbor's has no content.
+
+Only the record's `response_item` lines hold what the model produced and the results Codex gave it. Lines of every other
+kind are left out: the runtime events, turn settings, compaction summary and world state, inter-agent delivery, and the
+`token_usage_record` (one per model response), `retained_context`, `security_risk_score` and `realtime_item` lines that
+0.154.0 and 0.155.1 also write. A line of a kind none of the checked versions (0.144.4, 0.154.0, 0.155.1) writes is
+left out as well, because Codex adds such kinds between releases; the observations then carry an
+`unknown_session_records_skipped` gap that counts them by kind, and the agent server logs a warning.
+
+The record is used only for a run that finished normally: Codex exited by itself with status 0, and its events end
+with `turn.completed`. A run did not finish normally when it ended at its time limit, by a rollout stop or because its
+session was closed, when Codex was killed, or when its cleanup receipt reports an error or no exit status. Codex hands
+each record line to a writer task and waits for that task when it shuts down by itself (0.144.4, 0.154.0, 0.155.1), so
+the record of a run that finished normally holds the whole run, while a run that was stopped or killed can end with
+lines unwritten for work the CLI has already reported. Codex bounds that wait, so a shutdown that ran out of time
+could still leave lines unwritten and exit with status 0; nothing reports that.
+
+Every other run takes its whole `response.output` from the CLI events, including a run whose turn failed and one whose
+exit status is unknown: each finished item in the executed form, and each item the CLI had not ended as a call and a
+result with the status `incomplete`. For a command that was still running, that result is its output so far, which the
+model never read (empty with 0.144.4, 0.154.0 and 0.155.1, which report a command's output only when it ends). The
+plan is such an item too, because the CLI ends it only when the turn ends. The exported trajectory sets the result's
+`extra.nemo_gym.status` to `incomplete`. The record and the CLI events are never combined or compared.
+
+A run that finished normally also takes its output from the CLI events when its record cannot stand in for them: it
+is missing or unreadable (including a line whose values have a shape Codex does not write, or one nested too deeply to
+decode), holds a second session, a line with no kind, or a `response_item` with no payload or an item type with no
+mapping, has a call with a blank ID or name (the export of the trajectory rejects one), or has a result without an
+open call or a call ID used twice.
+
+When output taken from the CLI events has tool calls, the observations carry a `tool_calls_in_executed_form` gap
+naming the reason (`the run did not finish normally, so its session record may be incomplete`, or what is wrong with
+the record), and the agent server logs a warning with it. The exported trajectory does not mark it. Local `/run`
+execution still builds its output from the CLI events.
+
 Native session transcripts supply tool-call IDs and outcomes. Codex disables its native HTTP 429 retries, so `sandbox_launcher.mjs` runs it behind a loopback forwarder on the runtime's Node that retries a 429 twice, honoring `Retry-After` up to 30 seconds. The forwarder retains request statuses and invocation correlation across retries; the cumulative totals in Codex's session files supplement CLI totals when a failed turn omits them. A turn stopped at its output or wall-time limit reports unknown usage, because neither total covers every call: Codex records no usage for an output-limited response and writes a call's token count only after the call's tools finish. A run stopped before any model call reports zero. Missing/default-zero cache and reasoning details remain unknown, with observation gaps.
 Compare CLI totals with captured model calls; do not interpret unavailable usage as zero.
 Under training token capture, the response's `id` is the served response ID of the root thread's last model call, which the forwarder reads from each response stream, so terminal attribution can match the scored response to that call. A compaction summary request and a child thread's calls are skipped: after a compaction, the last call after the summary is the scored one. When no relayed call names one served response, the `id` stays a fresh `resp_` ID, as it is without capture. It also stays fresh when the last root call's stream named nothing because one of its SSE events was over the forwarder's 8 MiB read limit: that event may have named the scored call, so an earlier call is not named.
