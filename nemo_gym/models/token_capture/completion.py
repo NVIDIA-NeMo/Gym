@@ -40,8 +40,14 @@ def completion_replay_items(response: dict[str, Any]) -> list[dict]:
     return strip_token_fields(response_to_output_items(response))[0]
 
 
-def completion_items(response: dict[str, Any]) -> list[dict]:
-    """Describe served output without reinterpreting Chat text as reasoning."""
+def completion_items(response: dict[str, Any], *, parse_think_tags: bool = False) -> list[dict]:
+    """Describe served output without reinterpreting Chat text as reasoning.
+
+    ``parse_think_tags`` makes one exception, for output detectors: reasoning wrapped in ``<think>`` tags in
+    a Chat reply's text becomes a reasoning item, as the Chat Completions converter parses it by default.
+    When the model server also parses reasoning (``uses_reasoning_parser: true``), a detector then reads the
+    answer of a Chat reply as it reads the Responses reply of the same generation.
+    """
     if isinstance(response.get("choices"), list):
         # Keep importing capture records independent of the OpenAI client stack.
         from nemo_gym.core.responses_api_types import NeMoGymResponseReasoningItem, NeMoGymSummary
@@ -49,8 +55,8 @@ def completion_items(response: dict[str, Any]) -> list[dict]:
 
         # The gateway has already applied its configured reasoning conversion.
         # A Chat client sees content (including literal <think> tags) as text;
-        # splitting it again invents items absent from the harness's output.
-        converter = ChatCompletionsConverter(return_token_id_information=False, uses_reasoning_parser=False)
+        # without parse_think_tags, splitting it again would invent items absent from the harness's output.
+        converter = ChatCompletionsConverter(return_token_id_information=False, uses_reasoning_parser=parse_think_tags)
         items = []
         for choice in response["choices"]:
             message = choice["message"]

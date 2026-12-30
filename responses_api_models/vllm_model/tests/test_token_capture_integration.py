@@ -140,6 +140,7 @@ def test_external_staging_resolves_served_reasoning_history(
         lineage_store=ledger,
         external_staging=True,
         token_capture_enabled=True,
+        record_last_output_item=True,
     )
     try:
         with TestClient(app) as client:
@@ -163,6 +164,15 @@ def test_external_staging_resolves_served_reasoning_history(
                 assert "prompt_token_ids" not in response.text
                 served = response.json()
                 assert manifest["records"][-1]["response_id"] == served["id"]
+                # Every route records the same last item: reasoning in a Chat reply's <think> tags
+                # becomes a reasoning item, and Messages serves a refusal as text.
+                refusal = {"text": f"refusal {index}"} if endpoint == "messages" else {}
+                answer = {
+                    "type": "message",
+                    "content": [refusal if reasoning_field == "refusal" else {"text": f"answer {index}"}],
+                }
+                expected_item = {"type": "function_call"} if tool_call else answer
+                assert manifest["records"][-1]["last_output_item"] == expected_item
                 if endpoint == "responses":
                     output = served["output"]
                 elif endpoint == "messages":

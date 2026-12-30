@@ -124,6 +124,15 @@ these additional selection/validation fields. The status is `completed`, `incomp
 `unknown`; cancellation and abort mean `failed`, while missing or unrecognized completion information
 means `unknown`. NeMo RL masks a rollout containing a selected failed or unknown completion.
 
+`token_id_capture.record_last_output_item` defaults to `false` and requires `external_staging: true`. A
+framework that runs output detectors on ordinary capture, such as NeMo RL for its message-level advantage
+penalties, sets it to `true`. Each ordinary row then also records `last_output_item`: the type and the
+text parts of the call's last output item. In a Chat Completions reply, reasoning wrapped in `<think>`
+tags in the text is first split into a reasoning item. When the model server parses reasoning
+(`uses_reasoning_parser: true`), a reply that ends in an answer therefore records the answer, as the
+Responses reply of the same generation does, and a generation that stops inside its reasoning records the
+reasoning item, so the row can hold the model's reasoning text. The other source-history fields stay off.
+
 Source-history roots record `root_reason`: `first_call` (no committed history), `no_prefix_match`,
 `non_user_suffix` (an otherwise matching prefix followed by a non-observation item),
 `render_options_changed`, `worker_rooted` (the worker declined a source-compatible candidate),

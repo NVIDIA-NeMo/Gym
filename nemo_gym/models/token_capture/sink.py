@@ -136,6 +136,8 @@ class CaptureContext:
     external_staging: bool = False
     parent_resolution_mode: ParentResolutionMode = "fingerprint"
     allow_system_suffix: bool = False
+    # Record the served call's last output item on its ledger row in every mode.
+    record_last_output_item: bool = False
     match_chat_tool_reasoning: bool = False
     match_hermes_parallel_tool_ids: bool = False
     # Stamped once when the middleware admits the call. The ledger row reuses
