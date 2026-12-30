@@ -745,6 +745,16 @@ _HYDRA_NO_SAVED_CONFIG_OVERRIDES = ("hydra.output_subdir=null", "hydra.mode=RUN"
 
 
 class GlobalConfigDictParser(BaseModel):
+    @staticmethod
+    def server_config_yaml(config: DictConfig) -> str:
+        """Serialize the config for servers that start in a different working directory from the collector."""
+        output = config.get("output_jsonl_fpath")
+        if isinstance(output, str) and output and not Path(output).is_absolute():
+            # Keep the caller's path in CLI diagnostics and preserve symlinks for the collector's companion checks.
+            config = deepcopy(config)
+            config["output_jsonl_fpath"] = str(Path(output).absolute())
+        return OmegaConf.to_yaml(config)
+
     def parse_global_config_dict_from_cli(self) -> DictConfig:
         # We need to monkeypatch hydra here so that it doesn't use Hydra help so that we can use our own help down the line
         hydra_main_module = import_module("hydra.main")
@@ -2320,12 +2330,6 @@ Set the keys individually, in a config or as overrides, e.g.:
                 if not isinstance(dir_value, str) or not dir_value:
                     raise ConfigError(f"{dir_key_name} must be a non-empty path string, got {dir_value!r}.")
                 global_config_dict[dir_key_name] = str(Path(dir_value).expanduser().resolve())
-
-            # Servers that save files beside the rollouts must see the launcher's path, even after changing cwd.
-            # Keep symlinks intact so the collector can still check for misplaced companion files.
-            output = global_config_dict.get("output_jsonl_fpath")
-            if isinstance(output, str) and output and not Path(output).is_absolute():
-                global_config_dict["output_jsonl_fpath"] = str(Path(output).absolute())
 
             # UV related configuration
             # An explicit `uv_cache_dir` wins, then a UV_CACHE_DIR the user already exported, then a

@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
 
 from nemo_gym.client import ServerClient
-from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
+from nemo_gym.config import GlobalConfigDictParser
 from nemo_gym.core import SESSION_LOST, EpisodeId, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, TaskId
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult
 from nemo_gym.server_runtime import (
@@ -205,19 +205,14 @@ def test_outputs_in_one_directory_keep_separate_answers(root, tmp_path, monkeypa
 
 def test_relative_output_survives_the_server_working_directory_change(root, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    config = GlobalConfigDictParser().parse(
-        GlobalConfigDictParserConfig(
-            initial_global_config_dict=OmegaConf.create({"output_jsonl_fpath": "results/rollouts.jsonl"}),
-            skip_load_from_cli=True,
-            skip_load_from_dotenv=True,
-            offline=True,
-        )
-    )
+    config = OmegaConf.create({"output_jsonl_fpath": "results/rollouts.jsonl"})
+    server_yaml = GlobalConfigDictParser.server_config_yaml(config)
+    assert config.output_jsonl_fpath == "results/rollouts.jsonl"
     server_dir = tmp_path / "server"
     server_dir.mkdir()
     with monkeypatch.context() as child:
         child.chdir(server_dir)
-        candidate = _submit_report(tmp_path, root, config.output_jsonl_fpath, "answer", child)
+        candidate = _submit_report(tmp_path, root, OmegaConf.create(server_yaml).output_jsonl_fpath, "answer", child)
 
     reference = tmp_path / "ref" / "task_task-1" / "repeat_0"
     reference.mkdir(parents=True)
