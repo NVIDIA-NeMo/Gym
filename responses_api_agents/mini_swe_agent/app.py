@@ -162,7 +162,8 @@ class MiniSWEAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: Optional[ResourcesServerRef] = None
     # The model name mini-SWE sends to the Model Server; defaults to the model server's name.
     model: Optional[str] = None
-    # A served model's limit can differ from the window in LiteLLM's registry.
+    # The served limit for input and output together (vLLM's --max-model-len). A served model's limit can differ from
+    # the window in LiteLLM's registry.
     context_window: int | None = Field(default=None, gt=0)
     context_class: Literal["compact", "full"] = "compact"
     # An agent-owned sandbox, for an episode whose Resources Server lends none.
@@ -548,7 +549,21 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 continue
             if getattr(body, name) != field.get_default(call_default_factory=True):
                 raise HTTPException(422, f"mini-SWE agent sessions do not support request field {name}")
+        if self.config.context_class == "compact" and self._max_input_tokens(body) == 0:
+            raise HTTPException(
+                422, "mini-SWE request max_output_tokens leaves no room for input in the configured context_window"
+            )
         _instruction(body)
+
+    def _max_input_tokens(self, body: NeMoGymResponseCreateParamsNonStreaming) -> int | None:
+        """The input limit mini-SWE compacts against, or None to use LiteLLM's registry.
+
+        mini-SWE counts input only, while a served window also holds the reply. A server refuses a call whose input
+        and ``max_output_tokens`` exceed the window together, so that budget is not available for input.
+        """
+        if self.config.context_window is None:
+            return None
+        return max(0, self.config.context_window - (body.max_output_tokens or 0))
 
     def _agent_timeout_sec(self, state: MiniSWESession, body: NeMoGymResponseCreateParamsNonStreaming) -> float:
         """The run's budget: the configured ceiling, shortened by the task's own agent timeout."""
@@ -603,7 +618,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 "model": {
                     "model_class": "litellm_response",
                     "model_name": f"openai/{self._model_name()}",
-                    "context_window": self.config.context_window,
+                    "context_window": self._max_input_tokens(body),
                     "cost_tracking": "ignore_errors",
                     "model_kwargs": model_kwargs,
                 },

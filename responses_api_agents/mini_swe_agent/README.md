@@ -147,8 +147,10 @@ override, mini-SWE looks up `max_input_tokens` in LiteLLM's registry. An unknown
 first model call with HTTP 422. Use `++miniswe_context_class=full` to reproduce the full-history behavior of 2.4.6.
 
 By [upstream default](https://github.com/SWE-agent/mini-swe-agent/pull/1125), mini-SWE asks the same model for a
-summary when it estimates the next input has reached 90% of the window. The estimate uses the last reply's
-`usage.total_tokens` plus an estimate for later messages. Without reported usage, the check skips that step.
+summary when it estimates the next input has reached 90% of its input limit. That limit is the configured window
+minus the request's `max_output_tokens`, because the served window also holds the reply. An output cap set only on the
+Model Server is not subtracted. The estimate uses the last reply's `usage.total_tokens` plus an estimate for later
+messages. Without reported usage, the check skips that step.
 The next request keeps the system prompt, task and summary. An empty summary leaves the history unchanged.
 Summary calls count toward the step limit. The limit is checked at the start of a step, so a final step with
 a summary can exceed it by one call.

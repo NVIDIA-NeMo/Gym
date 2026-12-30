@@ -584,6 +584,28 @@ def test_harbor_presets_apply_the_served_window_only_to_the_harness(agent, bench
     assert "context_window" not in overlay["model"]["model_kwargs"]
 
 
+@pytest.mark.parametrize(
+    ("window", "output_cap", "input_limit"),
+    [(262144, None, 262144), (262144, 65536, 196608), (None, 65536, None)],
+)
+def test_compaction_leaves_room_for_the_reply(agent, window, output_cap, input_limit) -> None:
+    agent.config = config(context_window=window)
+    request = body(max_output_tokens=output_cap)
+    agent._validate_request(request)
+    model = agent._activation_payload(state_for(agent), request, timeout=60)["config"]["model"]
+    assert model["context_window"] == input_limit
+
+
+def test_an_output_cap_that_fills_the_window_is_rejected_only_when_compacting(agent) -> None:
+    request = body(max_output_tokens=8192)
+    agent.config = config(context_window=8192)
+    with pytest.raises(HTTPException, match="no room for input") as error:
+        agent._validate_request(request)
+    assert error.value.status_code == 422
+    agent.config = config(context_window=8192, context_class="full")
+    agent._validate_request(request)
+
+
 def test_full_history_needs_no_window_and_invalid_windows_are_rejected(agent) -> None:
     agent.config = config(context_class="full")
     overlay = agent._activation_payload(state_for(agent), body(), timeout=60)["config"]
