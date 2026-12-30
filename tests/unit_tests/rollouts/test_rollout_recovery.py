@@ -2662,6 +2662,65 @@ async def test_a_server_that_exits_during_the_run_stops_it(
     assert RolloutStore.read(Path(config.output_jsonl_fpath)).coverage()["complete"]
 
 
+@pytest.mark.parametrize("bounded", [True, False], ids=["bounded-dispatch", "eager-dispatch"])
+async def test_a_rollout_that_finishes_as_a_server_exits_counts_as_progress(tmp_path, monkeypatch, bounded):
+    """The run's only finished rollout is recorded after the exit was seen, and the job chain still continues."""
+    from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+    from nemo_gym.rollouts.rollout_store import RolloutStore
+
+    monkeypatch.setattr(collection, "_SERVER_CHECK_INTERVAL_S", 0.01)
+    source = tmp_path / "tasks.jsonl"
+    source.write_text(
+        "".join(
+            json.dumps({"responses_create_params": {"input": "q"}, "x": i, "agent_ref": {"name": "my_agent"}}) + "\n"
+            for i in range(2)
+        )
+    )
+    exited = False
+
+    async def post(**kwargs):
+        nonlocal exited
+        if kwargs["json"]["x"] == 1:
+            await asyncio.sleep(5)  # only a run that does not stop waits this long
+        exited = True
+        return FakeResponse(200, {"reward": 1.0, "response": {}})
+
+    def check_servers():
+        if exited:
+            raise RuntimeError("`search` exited")
+
+    wait = asyncio.wait
+
+    async def wait_for_both(tasks, **kwargs):
+        """The collector looks only once both the rollout and the server check are done."""
+        if any(
+            task.get_coro().__name__ == "_wait_for_server_exit" for task in tasks if isinstance(task, asyncio.Task)
+        ):
+            kwargs["return_when"] = asyncio.ALL_COMPLETED
+        return await wait(tasks, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait", wait_for_both)
+    install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    config = RolloutCollectionConfig(
+        input_jsonl_fpath=str(source),
+        output_jsonl_fpath=str(tmp_path / "out.jsonl"),
+        route_failures_to_sidecar=True,
+        require_complete=True,
+        num_samples_in_parallel=2,
+        max_resident_rollout_tasks=2 if bounded else None,
+        disable_aggregation=True,
+        disable_health_check=True,
+        dispatch_reservation_interval_s=0.0,
+    )
+    helper = RolloutCollectionHelper()
+    helper._check_servers = check_servers
+    with pytest.raises(IncompleteEvaluationError, match="`search` exited") as raised:
+        await helper.run_from_config(config)
+
+    assert len(list(RolloutStore.read(Path(config.output_jsonl_fpath)).iter_selected("success"))) == 1
+    assert raised.value.exit_code == 75
+
+
 def test_the_run_command_leaves_the_refused_account_to_the_job_chain(tmp_path, monkeypatch):
     """`gym eval run` watches its own servers, exits 76 and leaves the kind that stops the next job of a chain."""
     from nemo_gym.cli import eval as eval_cli

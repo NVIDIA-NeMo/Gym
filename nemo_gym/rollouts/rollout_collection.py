@@ -5259,7 +5259,7 @@ executions → not run again (left to recovery)
             elif hasattr(dispatches, "close"):
                 output_files.callback(dispatches.close)
             pending_results = iter(dispatches)
-            early_stop: IncompleteEvaluationError | None = None
+            early_stop: RuntimeError | None = None
             server_exit = None
             if self._check_servers is not None:
                 server_exit = asyncio.create_task(self._wait_for_server_exit())
@@ -5275,9 +5275,7 @@ executions → not run again (left to recovery)
                     if server_exit.done():
                         # Stop admission and cancel the rollouts in flight. They keep no outcome, so a resume runs them
                         # again as rollouts their allocation interrupted. Outcomes already completed are kept.
-                        early_stop = _server_exit_stop(
-                            server_exit.result(), made_progress=store.progress_outcomes_recorded > 0
-                        )
+                        early_stop = server_exit.result()
                         if hasattr(dispatches, "aclose_and_drain"):
                             drained = await dispatches.aclose_and_drain()
                         else:
@@ -5608,6 +5606,9 @@ executions → not run again (left to recovery)
                     await asyncio.to_thread(record_tool_telemetry, result, health_span_context)
 
             if early_stop is not None:
+                if not isinstance(early_stop, IncompleteEvaluationError):
+                    # Built only now, so that the outcomes recorded after the exit count as progress.
+                    early_stop = _server_exit_stop(early_stop, made_progress=store.progress_outcomes_recorded > 0)
                 raise early_stop
 
             # Completion files are written before the run-wide aggregate, which they must not race.

@@ -310,7 +310,7 @@ class TestExaProvider:
 
     @pytest.mark.parametrize("function", ["search", "browse"])
     async def test_exa_error_reply_is_a_failed_call_not_an_empty_result(
-        self, function: str, server: TavilySearchResourcesServer, monkeypatch
+        self, function: str, server: TavilySearchResourcesServer, monkeypatch, capsys
     ) -> None:
         url = URL("https://api.exa.ai")
         response = self._http_response(400, {"requestId": "r", "error": "Invalid.", "tag": "INVALID_REQUEST_BODY"})
@@ -332,6 +332,8 @@ class TestExaProvider:
         (call,) = server._session_id_to_metrics["test_session_id"].async_tavily_calls
         assert (call.function, call.status, call.num_results_offered) == (function, "error", None)
         fake_request.assert_awaited_once()
+        # The agent sees only the status, so the server's log keeps Exa's reason.
+        assert "INVALID_REQUEST_BODY" in capsys.readouterr().out
 
     @pytest.mark.parametrize("workspace", ["none", "per_session"])
     async def test_tavily_refused_search_reaches_the_agent_as_a_failed_search(

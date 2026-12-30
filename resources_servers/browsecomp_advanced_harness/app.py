@@ -687,7 +687,13 @@ class ExaAIOHTTPClient(BaseModel):
 
             if response.status >= 400:
                 # Exa's error body is JSON without "results", so returning it would read as a search that found nothing.
-                await raise_for_status(response)
+                content = await response.content.read()
+                print(
+                    f"[browsecomp][tool_fail][exa_error] endpoint={endpoint} status={response.status} "
+                    f"body={content.decode()[:300]}",
+                    flush=True,
+                )
+                await raise_for_status(response, content)
 
             data = await response.json()
             if self.debug:
