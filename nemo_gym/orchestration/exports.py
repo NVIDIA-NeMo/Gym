@@ -107,6 +107,7 @@ def export_run_settings(
         full.setdefault("wandb_name", run_name)
     elif name == "atif":
         submission = gym_job_id.removeprefix(_GYM_JOB_ID_PREFIX)
+        full.setdefault("agent_version", "auto")
         full.setdefault("session_id", f"gym-submit-{benchmark_name}-{submission}")
         full.setdefault("output_dirpath", str(bench_dir / EXPORTS_DIRNAME / name))
     elif name == "evalrdl":
