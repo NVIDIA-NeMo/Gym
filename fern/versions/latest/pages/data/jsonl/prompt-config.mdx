@@ -27,7 +27,7 @@ Apply YAML-based prompt templates at rollout time to build `responses_create_par
 
 ## Overview
 
-A prompt config is a YAML file with a required `user` field and an optional `system` field. Placeholders like `{question}` are filled from each data row's top-level fields during rollout collection.
+A prompt config is a YAML file with a required `user` field and an optional `system` field. Placeholders like `{question}` are filled from each task's data fields during rollout collection.
 
 Prompt configs and pre-populated `responses_create_params.input` in the JSONL data are **mutually exclusive**. Use one or the other. If any row already contains `responses_create_params.input` when a prompt config is specified, an error is raised.
 
@@ -107,12 +107,14 @@ This produces a new JSONL file with `responses_create_params.input` populated fr
 
 ## Input Data Format
 
-When using prompt configs, your input JSONL should have the placeholder fields at the top level:
+For flat JSONL rows, put placeholder fields at the top level.
 
 ```json
 {"question": "What is 2+2?", "expected_answer": "4"}
 {"question": "What is 3*5?", "expected_answer": "15"}
 ```
+
+For routed JSONL rows on `single_agent_turn`, Gym reads placeholders from `task_input` and `task_input.task_data` before looking up fields on the outer row. Gym writes the rendered messages to `task_input.responses_create_params.input`.
 
 Other fields in `responses_create_params` (such as `tools` and `temperature`) are preserved. Only `input` is built from the template.
 
