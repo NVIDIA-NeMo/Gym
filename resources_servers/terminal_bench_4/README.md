@@ -83,7 +83,10 @@ When an HTTP 500, 502 or 503 reply from the model server ends mini-SWE's run, th
 what the agent left does not count: the trial records `failure_kind: model_request_error`
 and `evaluation_completed: false`, and runs again up to the run's attempt limit. A request
 that the model server refused (4xx) or that timed out keeps its existing handling, and so
-does a run whose processes could not be confirmed stopped.
+does a run whose processes could not be confirmed stopped. With
+`++tb4_context_window=<tokens>` (`++tbsci_context_window` for Terminal-Bench Science), a run
+whose last answer used up the model's context window ends as a context overflow instead and
+is graded. Without the setting, or when the reply has no token counts, the trial runs again.
 
 An agent whose process was killed before it finished (`termination.reason:
 killed`) also records a completed `reward: 0.0` without starting a verifier, with

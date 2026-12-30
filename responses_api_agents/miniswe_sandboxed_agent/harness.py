@@ -53,6 +53,18 @@ LOGGER = logging.getLogger(__name__)
 _MODEL_SERVER_ERRORS = {"InternalServerError": 500, "BadGatewayError": 502, "ServiceUnavailableError": 503}
 
 
+def _used_context_window(trajectory: dict, context_window: int | None) -> bool:
+    """Whether the model's last answer used up the context window, by the token counts of its reply."""
+    for message in reversed(trajectory.get("messages") or []):
+        if (message.get("extra") or {}).get("response") is not None:
+            return False  # mini-SWE could not parse the last answer and leaves it out of the next request
+        if message.get("object") == "response":
+            usage = message.get("usage") or {}
+            used = (usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0)
+            return context_window is not None and used >= context_window
+    return False
+
+
 def responses_input(messages):
     """Replay native Responses items and associate observations with their calls."""
     items = []
@@ -144,6 +156,12 @@ HARNESS_PATCHES = ("command_limit_holds_for_detached_processes",)
 class MiniSWEConfig(BaseModel):
     step_limit: int = Field(default=0, ge=0)
     step_timeout_sec: int = Field(default=600, gt=0)
+    context_window: int | None = Field(
+        default=None,
+        gt=0,
+        description="The model's context window in tokens. When the last answer used it up, a model server error on "
+        "the next request ends the run as a context overflow. Without it, that error is a server failure.",
+    )
 
 
 class HarnessOutcome(BaseModel):
@@ -478,6 +496,8 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                 or "maximum model length" in error.lower()
                 or ("max_tokens" in error and "too large" in error.lower())
             )
+            if status in _MODEL_SERVER_ERRORS:
+                context_overflow = _used_context_window(result, self.config.context_window)
             if context_overflow:
                 termination = HarnessOutcome(reason="nonzero_exit", detail="ContextWindowExceededError")
             elif status == "Submitted":
