@@ -544,6 +544,7 @@ def run_command(
     stderr_target: IO[Any] | None = None,
     extra_env: Mapping[str, str] | None = None,
     start_new_session: bool = False,
+    pass_fds: tuple[int, ...] = (),
 ) -> Popen:
     if global_config_dict is None:
         global_config_dict = get_global_config_dict()
@@ -605,6 +606,7 @@ def run_command(
         stdout=redirect_stdout,
         stderr=redirect_stderr,
         start_new_session=start_new_session,
+        **({"pass_fds": pass_fds} if pass_fds else {}),
         **({} if shell else {"cwd": working_dir_path}),
     )
 
