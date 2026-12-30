@@ -8,7 +8,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -227,10 +227,13 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.write_text("".join(f"{json.dumps(row)}\n" for row in rows), encoding="utf-8")
 
 
-def _export_config(source: Path, output: Path) -> ExportAtifConfig:
+def _export_config(
+    source: Path, output: Path, *, profile: Literal["strict", "diagnostic"] = "strict"
+) -> ExportAtifConfig:
     return ExportAtifConfig(
         rollouts_jsonl_fpath=source,
         output_dirpath=output,
+        profile=profile,
         session_id="evaluation-42",
         agent_version="2.3.1",
     )
@@ -259,8 +262,9 @@ def test_diagnostic_export_preserves_timeout_and_independent_retry(tmp_path: Pat
     assert "model_call_retried" in evidence["conversion"]["reasons"]
 
 
-def test_diagnostic_export_keeps_failed_tools_subagents_and_other_rows(tmp_path: Path) -> None:
-    source = tmp_path / "rollouts.jsonl"
+@pytest.mark.parametrize("filename", ["rollouts.jsonl", "rollouts_failures.jsonl"])
+def test_diagnostic_export_keeps_failed_tools_subagents_and_other_rows(tmp_path: Path, filename: str) -> None:
+    source = tmp_path / filename
     output = tmp_path / "atif"
     row = _canonical_rollout(agent_name="worker")
     trajectory = row["ng_trajectory"]
@@ -315,6 +319,70 @@ def test_diagnostic_export_keeps_failed_tools_subagents_and_other_rows(tmp_path:
         r for s in exported.steps if s.observation for r in s.observation.results if r.source_call_id == "call-read"
     )
     assert observation.subagent_trajectory_ref == [{"trajectory_id": child.trajectory_id}]
+
+
+def test_diagnostic_export_retains_messages_and_matched_results_around_gaps(tmp_path: Path) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    row = _canonical_rollout()
+    conversation = row["ng_trajectory"]["invocations"][0]["conversation"]
+    conversation[5]["output"] = [
+        {"type": "input_text", "text": "visible caption"},
+        {"type": "input_image", "file_id": "no-local-image"},
+    ]
+    conversation.insert(6, _function_output("orphan", "unmatched result"))
+    _write_jsonl(source, [row])
+    result = export_rollouts_to_atif(_export_config(source, tmp_path / "out", profile="diagnostic"))
+    trajectory = AtifTrajectoryV1_7.model_validate_json((result.output_dirpath / "3-7.json").read_bytes())
+    assert trajectory.steps[1].message == "Compare the two records."
+    assert trajectory.steps[-1].message == "Both records contain the same value."
+    assert {item.source_call_id: item.content for item in trajectory.steps[2].observation.results} == {
+        "call-read": "visible caption",
+        "call-search": "search results",
+    }
+    conversion = json.loads(result.manifest_fpath.read_text())["conversion"]
+    assert conversion["status"] == "partial"
+    assert "unmatched_tool_result" in conversion["reasons"]
+    assert "unsupported_content" in conversion["reasons"]
+
+
+def test_diagnostic_export_keeps_reasoning_before_compaction(tmp_path: Path) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    row = _canonical_rollout()
+    conversation = row["ng_trajectory"]["invocations"][0]["conversation"]
+    conversation[3:-1] = [{"role": "system", "content": "Continue with the summary."}]
+    _write_jsonl(source, [row])
+    result = export_rollouts_to_atif(_export_config(source, tmp_path / "out", profile="diagnostic"))
+    trajectory = AtifTrajectoryV1_7.model_validate_json((result.output_dirpath / "3-7.json").read_bytes())
+    assert trajectory.steps[2].reasoning_content == "Read both records before comparing them."
+    assert trajectory.steps[3].message == "Continue with the summary."
+    assert trajectory.steps[4].message == "Both records contain the same value."
+    assert "later_instruction" in json.loads(result.manifest_fpath.read_text())["conversion"]["reasons"]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "message_status", "reason"),
+    [
+        ({"dialect": "chat", "finish_reason": "length", "response_status": None}, "completed", "incomplete_response"),
+        ({"status_code": 503}, "completed", "model_call_error"),
+        ({}, "incomplete", "incomplete_message"),
+    ],
+)
+def test_diagnostic_export_marks_incomplete_evidence_partial(
+    tmp_path: Path, metadata: dict[str, object], message_status: str, reason: str
+) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    row = _canonical_rollout()
+    record = row["ng_trajectory"]
+    record["model_calls"][-1]["response_metadata"].update(metadata)
+    record["invocations"][0]["conversation"][-1]["status"] = message_status
+    _write_jsonl(source, [row])
+    result = export_rollouts_to_atif(_export_config(source, tmp_path / "out", profile="diagnostic"))
+    conversion = json.loads(result.manifest_fpath.read_text())["conversion"]
+    assert conversion["status"] == "partial"
+    assert reason in conversion["reasons"]
+    trajectory = json.loads((result.output_dirpath / "3-7.json").read_text())
+    assert trajectory["extra"]["nemo_gym"]["conversion"] == conversion
+    assert trajectory["steps"][-1]["message"] == "Both records contain the same value."
 
 
 def test_gym_rollout_to_atif_preserves_provenance_turns_metrics_and_tool_identity() -> None:

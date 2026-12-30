@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Strict offline conversion from Gym rollout trajectories to ATIF v1.7."""
+"""Strict and diagnostic offline conversion from Gym rollout trajectories to ATIF v1.7."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ from nemo_gym.trajectory.row_media import (
     row_media_dirs,
 )
 from nemo_gym.trajectory.trajectory_record import ModelCallRef, TrajectoryModelCall, TrajectoryRecord
-from nemo_gym.utils.path_utils import resolved_config_path_for
+from nemo_gym.utils.path_utils import saved_rollout_config_path
 
 
 class AtifExportError(ConfigError):
@@ -1063,7 +1063,7 @@ def _encoded_trajectory(trajectory: AtifTrajectoryV1_7) -> bytes:
 
 def _deployed_versions(source: Path) -> dict[str, str]:
     """Read only deployed pins. Never resolve interpolations in a saved config."""
-    path = resolved_config_path_for(source)
+    path = saved_rollout_config_path(source)
     if not path.is_file():
         return {}
     try:
@@ -1088,6 +1088,67 @@ def _deployed_versions(source: Path) -> dict[str, str]:
         if isinstance(version, str) and version.strip() and "${" not in version and version != "latest":
             versions[label] = version
     return versions
+
+
+def _diagnostic_segments(conversation: list[dict[str, Any]], reasons: set[str]) -> list[list[dict[str, Any]]]:
+    """Keep valid items together so observations can still find calls across a gap."""
+    segments: list[list[dict[str, Any]]] = [[]]
+    open_calls: set[str] = set()
+    seen_output = False
+    for raw in conversation:
+        if not isinstance(raw, dict):
+            reasons.add("unsupported_item")
+            continue
+        if raw.get("status") not in (None, "completed"):
+            reasons.add("incomplete_message")
+        # A tool observation can have both an unsupported part and a useful text caption.
+        field = "output" if raw.get("type") == "function_call_output" else "content"
+        parts = raw.get(field)
+        if isinstance(parts, list) and parts and raw.get("type") != "reasoning":
+            kept = []
+            for part in parts:
+                try:
+                    _transcript_text([part], path=field, reasons=reasons if raw.get("role") == "assistant" else None)
+                except AtifExportError:
+                    reasons.add("unsupported_content")
+                else:
+                    kept.append(part)
+            if not kept:
+                continue
+            raw = {**raw, field: kept}
+        try:
+            (item,) = _CONVERSATION_ADAPTER.validate_python([raw])
+        except ValidationError:
+            reasons.add("unsupported_item")
+            continue
+        if isinstance(item, (NeMoGymEasyInputMessage, NeMoGymMessage)):
+            if item.role == "assistant":
+                reasons.add("copied_assistant_context")
+                continue
+            if seen_output and item.role in ("system", "developer"):
+                # A compaction can follow reasoning with no final message.
+                segments.append([])
+                open_calls.clear()
+                seen_output = False
+                reasons.add("later_instruction")
+        elif isinstance(item, NeMoGymResponseFunctionToolCall):
+            if not item.call_id.strip() or not item.name.strip() or item.call_id in open_calls:
+                reasons.add("invalid_tool_call")
+                continue
+            open_calls.add(item.call_id)
+            seen_output = True
+        elif isinstance(item, NeMoGymFunctionCallOutput):
+            if item.call_id not in open_calls:
+                reasons.add("unmatched_tool_result")
+                continue
+            open_calls.remove(item.call_id)
+        elif isinstance(item, (NeMoGymResponseOutputMessage, NeMoGymResponseReasoningItem)):
+            seen_output = True
+        else:
+            reasons.add("unsupported_item")
+            continue
+        segments[-1].append(raw)
+    return segments
 
 
 def _diagnostic_trajectory(
@@ -1115,37 +1176,27 @@ def _diagnostic_trajectory(
         metadata = call.get("response_metadata") or {}
         if metadata.get("error_category") or metadata.get("response_status") not in (None, "completed"):
             reasons.add("model_call_error")
+        for key in ("status_code", "upstream_status_code", "local_status_code"):
+            code = metadata.get(key)
+            if code is not None and not 200 <= code < 300:
+                reasons.add("model_call_error")
+        if (metadata.get("finish_reason") or "").strip().lower() in _KNOWN_INCOMPLETE_FINISH_REASONS:
+            reasons.add("incomplete_response")
         if any((op.get("http_attempts") or 0) > 1 for op in metadata.get("model_operations") or []):
             reasons.add("model_call_retried")
         calls.append({key: value for key, value in call.items() if key not in ("request", "response")})
 
-    # A later system instruction starts a new transcript after a compaction.
-    # Keep its position and the visible turns before it.
     def project(invocation: dict[str, Any], identifier: str) -> AtifTrajectoryV1_7:
         status = invocation.get("status", "unknown")
         if status != "completed" or invocation.get("error_type"):
             reasons.add(f"invocation_{status}")
-        segments = [[]]
-        seen_output = False
-        for item in invocation.get("conversation") or []:
-            if seen_output and item.get("role") in ("system", "developer"):
-                segments.append([])
-                seen_output = False
-                reasons.add("later_instruction")
-            if item.get("role") == "assistant" or item.get("type") == "function_call":
-                seen_output = True
-            segments[-1].append(item)
         steps = []
-        for segment in segments:
+        for segment in _diagnostic_segments(invocation.get("conversation") or [], reasons):
             if not segment:
                 continue
-            try:
-                part = transcript_to_atif(
-                    segment, [], session_id=session_id, agent_name=agent_name, agent_version=agent_version
-                )
-            except (AtifExportError, ValidationError):
-                reasons.add("unrepresentable_segment")
-                continue
+            part = transcript_to_atif(
+                segment, [], session_id=session_id, agent_name=agent_name, agent_version=agent_version
+            )
             conversion = part.extra["nemo_gym"]["conversion"]
             reasons.update(conversion.get("reasons", []))
             if conversion.get("open_tool_calls"):
