@@ -15,7 +15,7 @@
 """mini-SWE agent: SWE-Gym ``/run`` on the agent server, and agent sessions in the task sandbox.
 
 ``/run`` runs the SWE-Gym pipeline of the NVIDIA mini-swe-agent fork installed in this server's environment, through
-a Ray worker in Docker or Singularity, and grades the result itself. Agent sessions run mini-SWE 2.4.6 in the
+a Ray worker in Docker or Singularity, and grades the result itself. Agent sessions run mini-SWE 3.1.0 in the
 sandbox the Resources Server lends, or in one this agent starts from ``sandbox_provider``; the Environment Server
 seeds, activates, closes and verifies them. The two paths share no runtime: the session runtime is built from
 ``runtime/requirements.txt`` and installed in the sandbox at seed.
@@ -121,7 +121,7 @@ FORWARDED_REQUEST_FIELDS = frozenset(
 # Read by the adapter: the input is the task, metadata may carry the task's time budget, and model must match.
 # ``tools`` is not forwarded: mini-SWE offers the model only its bash tool, and granted MCP tools are called through it.
 CONSUMED_REQUEST_FIELDS = frozenset({"input", "metadata", "model", "tools", "stream"})
-# mini-SWE 2.4.6 exit statuses that stop the loop at a limit; the run is the agent's own result and is verified.
+# mini-SWE 3.1.0 exit statuses that stop the loop at a limit; the run is the agent's own result and is verified.
 LIMIT_EXIT_STATUSES = frozenset({"LimitsExceeded", "TimeExceeded", "ContextWindowExceededError"})
 # The LiteLLM exceptions mini-SWE records as its exit status when a model call fails, with the HTTP status each means.
 MODEL_ERROR_STATUS_CODES = {
@@ -162,6 +162,9 @@ class MiniSWEAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: Optional[ResourcesServerRef] = None
     # The model name mini-SWE sends to the Model Server; defaults to the model server's name.
     model: Optional[str] = None
+    # A served model's limit can differ from the window in LiteLLM's registry.
+    context_window: int | None = Field(default=None, gt=0)
+    context_class: Literal["compact", "full"] = "compact"
     # An agent-owned sandbox, for an episode whose Resources Server lends none.
     sandbox_provider: Optional[str] = None
     sandbox_config: dict[str, JsonValue] = Field(default_factory=dict)
@@ -243,7 +246,7 @@ def _instruction(body: NeMoGymResponseCreateParamsNonStreaming) -> str:
 
 
 def _context_overflow(exit_status: str | None, error: str) -> bool:
-    """Whether a failed model call reported the model's context window as exceeded (mini-SWE 2.4.6, LiteLLM)."""
+    """Whether a failed model call reported the model's context window as exceeded (mini-SWE 3.1.0, LiteLLM)."""
     if exit_status == "ContextWindowExceededError":
         return True
     lowered = error.lower()
@@ -272,7 +275,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         return True
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
-        """Read the limit that ended the run, or the exit status mini-SWE 2.4.6 records when a model call fails.
+        """Read the limit that ended the run, or the exit status mini-SWE 3.1.0 records when a model call fails.
 
         Tested on that release. ``timed_out`` says the run's deadline stopped mini-SWE after a model call returned.
         """
@@ -587,7 +590,11 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             "task": _instruction(body),
             "skills_dir": context.get("skills_dir"),
             "config": {
-                "agent": {"step_limit": self.config.step_limit, "cost_limit": 0},
+                "agent": {
+                    "step_limit": self.config.step_limit,
+                    "cost_limit": 0,
+                    "context": {"context_class": self.config.context_class},
+                },
                 "environment": {
                     "cwd": state.session.workdir,
                     "timeout": max(1, int(min(timeout, self.config.step_timeout))),
@@ -596,6 +603,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 "model": {
                     "model_class": "litellm_response",
                     "model_name": f"openai/{self._model_name()}",
+                    "context_window": self.config.context_window,
                     "cost_tracking": "ignore_errors",
                     "model_kwargs": model_kwargs,
                 },
@@ -746,6 +754,12 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             termination, status = "timeout", "incomplete"
         elif exit_status == "Submitted":
             termination, status = "completed", "completed"
+        elif exit_status == "ValueError" and error == "Please set `model.context_window`.":
+            raise HTTPException(
+                422,
+                "mini-SWE could not determine the model's context window. Set ++miniswe_context_window=<tokens> "
+                "to the served limit or use ++miniswe_context_class=full to disable compaction.",
+            )
         elif context_limit or exit_status in LIMIT_EXIT_STATUSES:
             termination, status = "ContextWindowExceededError" if context_limit else exit_status, "incomplete"
         elif exit_status is None:

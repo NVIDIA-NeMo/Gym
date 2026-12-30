@@ -1736,7 +1736,7 @@ def build_sbatch_script(
             f"--no-container-mount-home{driver_mounts_flag} --account={shlex.quote(compute.account)} "
             f"--container-image={shlex.quote(config.driver.container)} {admission_entrypoint}"
         )
-        resume_prologue = render_resume_prologue(resume, admission_command=admission_command)
+        resume_prologue = render_resume_prologue(resume, admission_command=admission_command, exports=tuple(exports))
 
     # Every service step but the collector, whose loss costs telemetry, not the run.
     watched = [
