@@ -54,9 +54,9 @@ _REASONING_CLOSING = re.compile(r"</(?:think|thinking)>")
 
 _SENTENCE_DOT_SENTINEL = "\u0000"
 _DECIMAL_RE = re.compile(r"(?<=\d)\.(?=\d)")
+# The title "Ms." continues a sentence, but the diagnosis "MS" can end one.
 _NON_TERMINAL_ABBREV_RE = re.compile(
-    r"\b(?:Dr|Mr|Mrs|Ms|Prof|Sr|Jr|St|No|vs|approx|ca|cf|e\.g|i\.e)\.",
-    flags=re.IGNORECASE,
+    r"\b(?:Ms|(?i:Dr|Mr|Mrs|Prof|Sr|Jr|St|No|vs|approx|ca|cf|e\.g|i\.e))\.",
 )
 _MAYBE_TERMINAL_ABBREV_RE = re.compile(
     r"(?i:\b(?:etc|q\.d|b\.i\.d|t\.i\.d|q\.i\.d|p\.r\.n|h\.s|p\.o|i\.v|s\.q|a\.m|p\.m))\.(?!\s+[A-Z])"
@@ -127,13 +127,9 @@ def answer_text(response: Any) -> str:
 
 
 def strip_markdown(text: str) -> str:
-    """The text without a markdown code fence around it."""
-    text = text.strip()
-    if text.startswith("```"):
-        lines = text.split("\n")
-        lines = lines[1:-1] if lines[-1].strip() == "```" else lines[1:]
-        text = "\n".join(lines)
-    return text.strip()
+    """Remove Markdown fences while preserving JSON on the opening line."""
+    text = re.sub(r"^```(?:json)?\s*", "", text.strip(), flags=re.IGNORECASE)
+    return text.removesuffix("```").rstrip()
 
 
 def _encodable(text: str) -> str:
@@ -297,9 +293,7 @@ def judge_prompt(summary: str, findings: list[str]) -> str:
 
 def parse_json_object(text: str) -> dict[str, Any]:
     """Extract a JSON object from a judge reply, tolerating markdown fences and a missing closing brace."""
-    stripped = re.sub(r"^```(?:json)?\s*", "", text.strip(), flags=re.IGNORECASE)
-    if stripped.endswith("```"):
-        stripped = stripped[:-3].rstrip()
+    stripped = strip_markdown(text)
     candidates = [stripped]
     first_brace = stripped.find("{")
     if first_brace != -1:

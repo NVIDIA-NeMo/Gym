@@ -23,7 +23,11 @@ from resources_servers.synthetic_hospital_summarization_v2.app import (
     VERIFIER_FIXTURE,
     SyntheticHospitalSummarizationV2VerifyRequest,
 )
-from resources_servers.synthetic_hospital_summarization_v2.tests.fixture_support import JUDGE_NAME, make_server
+from resources_servers.synthetic_hospital_summarization_v2.tests.fixture_support import (
+    JUDGE_NAME,
+    fixture_server,
+    make_server,
+)
 from resources_servers.synthetic_hospital_summarization_v2.verification import (
     EMPTY_ANSWER,
     MISSING,
@@ -279,11 +283,11 @@ async def test_route_records_bound_llm_judge_grading():
         '{"summary": [" ", "\\n"], "notes": "polyuria and albuminuria"}',
         '{"summary": null, "notes": "polyuria and albuminuria"}',
         '{"summary": {}, "notes": "polyuria and albuminuria"}',
+        '```json {"summary": null, "notes": "polyuria and albuminuria"}```',
     ],
 )
 async def test_route_empty_answer_has_bound_record_without_judge_call(text):
-    server = make_server()
-    server.server_client.post = AsyncMock()
+    server = fixture_server()
     row = await _verify_route(server, request(text))
     assert server.server_client.post.await_count == 0
     assert row["reward"] == 0.0 and row["failure_kind"] == EMPTY_ANSWER and row["mask_sample"] is False

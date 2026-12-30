@@ -96,6 +96,7 @@ def test_parsers_and_reasoning_stripper_run_in_linear_time_on_repetitive_inputs(
     [
         ('{"summary": "Clean JSON summary."}', "Clean JSON summary."),
         ('```json\n{"summary": "Fenced JSON summary."}\n```', "Fenced JSON summary."),
+        ('```{"summary": "Stable.", "notes": "Excluded."}```', "Stable."),
         ('Here is the JSON:\n{"summary": "Embedded JSON summary."}\nDone.', "Embedded JSON summary."),
         ('{"summary": ["Sentence one.", "Sentence two."]}', "Sentence one. Sentence two."),
         ('{"summary": [], "notes": "polyuria and albuminuria"}', ""),
@@ -136,6 +137,11 @@ def test_split_sentences_protects_clinical_decimals_and_abbreviations():
     assert "1.2 mg/dL" in sentences[1] and "e.g." in sentences[1] and "vs." in sentences[1]
     assert "b.i.d." in sentences[2] and "q.d." in sentences[2] and "a.m." in sentences[2]
     assert sentences[3] == "Follow-up showed improvement?"
+
+
+def test_sentence_cap_distinguishes_the_title_ms_from_the_diagnosis():
+    capped = cap_summary("Ms. Lee has MS. Follow-up is scheduled.", max_sentences=1)
+    assert capped["capped_summary"] == "Ms. Lee has MS."
 
 
 @pytest.mark.parametrize(

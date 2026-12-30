@@ -162,7 +162,9 @@ gym eval run --benchmark synthetic_hospital_summarization_v2 --config model.yaml
   ++judge_model_name=openai/gpt-6.2-sol
 ```
 
-The headline aggregate metric is `mean/semantic_recall` (also the reward, the fraction of must-include findings labeled `SUPPORTED`). Report `mean/opposite_polarity_rate`, `mean/not_documented_rate`, `mean/missing_rate`, `mean/cap_exceeded`, `mean/summary_words`, `mean/semantic_recall_per_100_words`, and `empty_answer_rate` beside it, and read Gym's coverage metrics (`coverage/masked_rollouts`) and rollout failure records (`rollouts_failures.jsonl`) for judge failures.
+The headline aggregate metric is `mean/semantic_recall` (also the reward, the fraction of must-include findings labeled `SUPPORTED`). Report `mean/opposite_polarity_rate`, `mean/not_documented_rate`, `mean/missing_rate`, `mean/cap_exceeded`, `mean/summary_words`, `mean/semantic_recall_per_100_words`, and `empty_answer_rate` beside it.
+
+In `rollouts_coverage.json`, check `failed_masked` for the total number of masked failures and `failed_by_class` for the `judge_failed` count. Inspect individual failures in `rollouts_failures.jsonl`.
 
 ## NL2RepoBench
 
