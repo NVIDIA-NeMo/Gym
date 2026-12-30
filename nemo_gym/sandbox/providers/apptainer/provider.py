@@ -291,6 +291,23 @@ def _serialize_env_file(env: Mapping[str, str]) -> bytes:
     return ("\n".join(assignments) + "\n").encode("utf-8") if assignments else b""
 
 
+def _replace_file_script(source: str, target: str) -> str:
+    """Shell script that copies ``source`` over ``target`` by renaming a finished copy into place.
+
+    Without ``--contain``, sandboxes on one host share its ``/tmp``. Two that upload the same file would otherwise
+    race to create it, and one could read the file while the other rewrites it. An overwritten file keeps its mode.
+    A plain ``cp`` still handles a symbolic link, a directory, and a file that cannot be renamed over, such as a
+    bind-mounted one.
+    """
+    partial = shlex.quote(f"{target}.{uuid.uuid4().hex}")
+    source, target = shlex.quote(source), shlex.quote(target)
+    return (
+        f"if [ ! -L {target} ] && {{ [ -f {target} ] || [ ! -e {target} ]; }} && "
+        f"{{ [ ! -e {target} ] || cp -p {target} {partial}; }} && cp {source} {partial} && mv -f {partial} {target}; "
+        f"then :; else rm -f {partial}; cp {source} {target}; fi"
+    )
+
+
 @contextlib.contextmanager
 def _private_env_file(staging_dir: Path, content: bytes) -> Iterator[Path | None]:
     """Yield a unique mode-0600 env file and remove it on every exit path."""
@@ -759,7 +776,7 @@ class ApptainerProvider:
 
         Fast path (target under the bind mount): write directly to the host side
         of the shared folder. Fallback (arbitrary path): stage into the shared
-        folder, then cp inside the container.
+        folder, then copy and rename into place inside the container.
         """
         inst = handle.raw
 
@@ -776,7 +793,7 @@ class ApptainerProvider:
         try:
             container_tmp = f"{inst.mount_point.rstrip('/')}/{tmp_name}"
             parent = posixpath.dirname(target_path)
-            script = f"mkdir -p {shlex.quote(parent)} && cp {shlex.quote(container_tmp)} {shlex.quote(target_path)}"
+            script = f"mkdir -p {shlex.quote(parent)} && {_replace_file_script(container_tmp, target_path)}"
             result = await self.exec(handle, script, user="root")
             if result.return_code != 0:
                 raise RuntimeError(f"apptainer upload to {target_path!r} failed: {result.stderr}")
