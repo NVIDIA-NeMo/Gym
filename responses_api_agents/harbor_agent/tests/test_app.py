@@ -12,7 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import io
 import json
+import pickle
+import tarfile
 import tempfile
 from asyncio import Semaphore
 from contextlib import contextmanager
@@ -22,6 +25,7 @@ from typing import Any, Dict, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pydantic import SecretStr
 
 from nemo_gym.config import AggregateMetricsRequest
 from nemo_gym.core import (
@@ -30,10 +34,12 @@ from nemo_gym.core import (
     RequestFailureLog,
     encode_model_sampling,
 )
+from nemo_gym.sandbox import SandboxExecResult, SandboxHandle, SandboxSpec, SandboxStatus, register_provider
 from responses_api_agents.harbor_agent.app import (
     HarborAgent,
     HarborAgentConfig,
     HarborRunRequest,
+    run_harbor_job,
 )
 from responses_api_agents.harbor_agent.utils import HarborAgentUtils
 
@@ -1012,3 +1018,169 @@ def test_startup_logs_the_deprecation_notice(caplog) -> None:
     # Users of the built-in benchmarks did not pick this agent, so the notice says no action is needed yet.
     assert "no action is needed" in notice
     assert server.sem is not None
+
+
+# ===========================================================================
+#  Credentials in the environment kwargs
+# ===========================================================================
+
+_SANDBOX_ENVIRONMENT = (
+    "responses_api_agents.harbor_agent.custom_envs.nemo_gym_sandbox.environment:NemoGymSandboxEnvironment"
+)
+_RECORDING_PROVIDER = "harbor_agent_recording_test_provider"
+_API_KEY = "sk-test-not-a-real-key"
+_REGISTRY_PASSWORD = "registry-password-not-a-real-one"
+_SANDBOX_TOKEN = "hf-test-not-a-real-token"
+
+
+def _reward_tarball() -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        info = tarfile.TarInfo("reward.txt")
+        info.size = 1
+        tar.addfile(info, io.BytesIO(b"1"))
+    return buffer.getvalue()
+
+
+class _RecordingProvider:
+    """A sandbox provider that keeps the settings and specs it gets. Commands succeed, and every download is a
+    tarball holding a reward of 1, so Harbor's oracle trial completes and is verified."""
+
+    name = _RECORDING_PROVIDER
+    settings: list[dict[str, Any]] = []
+    specs: list[SandboxSpec] = []
+
+    def __init__(self, **settings: Any) -> None:
+        _RecordingProvider.settings.append(settings)
+
+    async def create(self, spec: SandboxSpec) -> SandboxHandle:
+        _RecordingProvider.specs.append(spec)
+        return SandboxHandle(sandbox_id="sbx-1", provider_name=self.name, raw=None)
+
+    async def exec(self, handle: SandboxHandle, command: str, **kwargs: Any) -> SandboxExecResult:
+        return SandboxExecResult(stdout="", stderr=None, return_code=0)
+
+    async def upload_file(self, handle: SandboxHandle, source_path: Path, target_path: str) -> None:
+        pass
+
+    async def download_file(self, handle: SandboxHandle, source_path: str, target_path: Path) -> None:
+        target_path.write_bytes(_reward_tarball())
+
+    async def status(self, handle: SandboxHandle) -> SandboxStatus:
+        return SandboxStatus.RUNNING
+
+    async def close(self, handle: SandboxHandle) -> None:
+        pass
+
+    async def aclose(self) -> None:
+        pass
+
+
+def _write_task(tasks_dir: Path) -> None:
+    task = tasks_dir / "hello"
+    for folder in ("environment", "solution", "tests"):
+        (task / folder).mkdir(parents=True)
+    (task / "task.toml").write_text('version = "1.0"\n\n[environment]\ndocker_image = "registry.example/task:1.0"\n')
+    (task / "instruction.md").write_text("Print hello.\n")
+    (task / "solution" / "solve.sh").write_text("echo hello\n")
+    (task / "tests" / "test.sh").write_text("echo 1 > /logs/verifier/reward.txt\n")
+
+
+def _sandbox_environment_kwargs() -> Dict[str, Any]:
+    return {
+        "sandbox_provider": {
+            "default_metadata": {"sandbox-api": "test"},
+            _RECORDING_PROVIDER: {
+                "connection": {"domain": "sandbox.example", "api_key": _API_KEY},
+                "images": {"auth": {"registry.example/": {"username": "robot", "password": _REGISTRY_PASSWORD}}},
+            },
+        },
+        "sandbox_env": {"HF_TOKEN": _SANDBOX_TOKEN, "LANG": "C.UTF-8"},
+        "exec_shell": None,
+    }
+
+
+class TestCredentialsInEnvironmentKwargs:
+    async def test_a_rollout_and_the_harbor_job_files_hold_no_credential_the_sandbox_gets(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The sandbox provider gets the credentials in `harbor_environment_kwargs`, but neither the rollout nor any
+        file Harbor or the server writes for the trial holds them."""
+        register_provider(_RECORDING_PROVIDER, _RecordingProvider, override=True)
+        _RecordingProvider.settings.clear()
+        _RecordingProvider.specs.clear()
+        _write_task(tmp_path / "tasks")
+        # The server writes its copy of each rollout below the working directory.
+        monkeypatch.chdir(tmp_path)
+        server = _make_server(
+            harbor_agent_name="oracle",
+            harbor_datasets={"tasks": {"local_dataset_path": str(tmp_path / "tasks")}},
+            harbor_environment_type=None,
+            harbor_environment_import_path=_SANDBOX_ENVIRONMENT,
+            harbor_environment_kwargs=_sandbox_environment_kwargs(),
+            harbor_jobs_dir=str(tmp_path / "jobs"),
+        )
+
+        async def run_in_this_process(runner, params):
+            # Ray pickles a task's arguments on the way to its worker.
+            return await run_harbor_job(**pickle.loads(pickle.dumps(params)))
+
+        with (
+            patch("responses_api_agents.harbor_agent.app.get_global_config_dict", return_value=_GLOBAL_CONFIG),
+            patch("responses_api_agents.harbor_agent.app.runner_ray_remote") as ray_task,
+        ):
+            ray_task.remote.side_effect = run_in_this_process
+            response = await server.run(_make_run_request(instance_id="tasks::hello"))
+
+        assert response.reward == 1.0
+        (settings,) = _RecordingProvider.settings
+        assert settings["connection"] == {"domain": "sandbox.example", "api_key": _API_KEY}
+        assert settings["images"]["auth"]["registry.example/"] == {"username": "robot", "password": _REGISTRY_PASSWORD}
+        (spec,) = _RecordingProvider.specs
+        assert spec.env == {"HF_TOKEN": _SANDBOX_TOKEN, "LANG": "C.UTF-8"}
+
+        written = {
+            path.relative_to(tmp_path).as_posix(): path.read_bytes().decode(errors="replace")
+            for path in sorted(tmp_path.rglob("*"))
+            if path.is_file()
+        }
+        assert any(name.endswith("/config.json") for name in written)
+        assert sum(name.endswith("/result.json") for name in written) == 2  # the job's and the trial's
+        assert any(name.startswith("results/runs/") for name in written)
+        outputs = {"rollout": json.dumps(response.model_dump()), **written}
+        secrets = (_API_KEY, _REGISTRY_PASSWORD, _SANDBOX_TOKEN)
+        assert [name for name, text in outputs.items() if any(secret in text for secret in secrets)] == []
+
+        # Masked in place, so the rollout still shows which settings the trial ran with.
+        kwargs = response.metadata["config"]["environment"]["kwargs"]
+        connection = kwargs["sandbox_provider"][_RECORDING_PROVIDER]["connection"]
+        assert connection == {"domain": "sandbox.example", "api_key": "**********"}
+        assert kwargs["sandbox_env"] == {"HF_TOKEN": "**********", "LANG": "C.UTF-8"}
+
+    def test_build_job_config_seals_the_strings_under_secret_shaped_keys(self) -> None:
+        server = _make_server(
+            harbor_environment_kwargs={
+                "api_key": _API_KEY,
+                "headers": {"X-Trace": "trace-header-not-a-real-one"},
+                # Harbor's Modal environment takes the names of its secrets; a name is not a credential.
+                "secrets": ["modal-secret-name"],
+                "region": "region-1",
+                "override_cpus": 2,
+            }
+        )
+
+        kwargs = server._build_job_config(
+            dataset_alias="scientific",
+            task_name="test_task_123",
+            model_name="test_model",
+            api_base="http://policy-host:9000/v1",
+            job_name="test_job",
+            jobs_dir=Path("/tmp/harbor_jobs"),
+        )["environment"]["kwargs"]
+
+        assert isinstance(kwargs["api_key"], SecretStr)
+        assert kwargs["api_key"].get_secret_value() == _API_KEY
+        assert isinstance(kwargs["headers"]["X-Trace"], SecretStr)
+        assert kwargs["secrets"] == ["modal-secret-name"]
+        assert kwargs["region"] == "region-1"
+        assert kwargs["override_cpus"] == 2
