@@ -17,9 +17,9 @@
 
 Usage: ``python sandbox_runner.py REQUEST_JSON RESULT_JSON``
 
-Runs one candidate on its unit tests' inputs with ``run_tests``, or on the candidate's side of its assertion tests
-with ``check_assertions``, and writes what each test produced for the server to grade: the request carries no
-expected values. The time, memory and process limits come from the harnesses rather than from the provider.
+Runs one candidate on its unit tests' inputs with ``run_tests`` and writes each test's outcome, its output or
+failure, for the server to grade: the request carries no expected outputs. Assertion tests are graded here with
+``check_assertions``. The time, memory and process limits come from the harnesses rather than from the provider.
 A candidate failure is a normal result; the runner exits nonzero only when the tests themselves could not run,
 which the server treats as an infrastructure failure.
 """
@@ -30,8 +30,23 @@ import resource
 import sys
 from pathlib import Path
 
+import numpy as np
 from assertion_harness.check import check_assertions
 from lcb_integration.correctness import run_tests
+
+
+def _normalize_result_entry(entry: object) -> bool | int:
+    # A candidate shares the assertion harness's process, so its result entries are checked here.
+    if isinstance(entry, np.ndarray):
+        entry = entry.item(0)
+    if isinstance(entry, np.generic):
+        entry = entry.item()
+    # Anything else cannot equal True for reward purposes, so it scores as a failed test.
+    return entry if isinstance(entry, (bool, int)) else False
+
+
+def _jsonable_metadata(value: object) -> object:
+    return value.item() if isinstance(value, np.generic) else repr(value)
 
 
 def _disable_core_dumps() -> None:
@@ -44,16 +59,17 @@ def _disable_core_dumps() -> None:
 
 def main(request_path: Path, result_path: Path) -> None:
     request = json.loads(request_path.read_text(encoding="utf-8"))
-    # Candidates run in this directory with a real open().
+    # Candidates run in this directory with a real open(); an assertion request holds the tests.
     request_path.unlink()
     if request.get("format") == "assertions":
-        payload = check_assertions(
+        result, metadata = check_assertions(
             request["generation"],
-            request["steps"],
+            request["tests"],
             time_limit_s=request["time_limit_s"],
-            memory_limit_mb=request.get("memory_limit_mb"),
+            memory_limit_mb=request["memory_limit_mb"],
             deadline_s=request["deadline_s"],
         )
+        payload = {"result": [_normalize_result_entry(entry) for entry in result], "metadata": metadata}
     else:
         payload = run_tests(
             request["generation"],
@@ -66,7 +82,7 @@ def main(request_path: Path, result_path: Path) -> None:
         )
     # Publish atomically so the server never reads a partially written result.
     pending = result_path.with_name(result_path.name + ".pending")
-    pending.write_text(json.dumps(payload), encoding="utf-8")
+    pending.write_text(json.dumps(payload, default=_jsonable_metadata), encoding="utf-8")
     os.replace(pending, result_path)
 
 
