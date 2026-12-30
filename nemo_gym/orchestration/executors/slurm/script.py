@@ -1565,6 +1565,8 @@ def build_sbatch_script(
             + export_install_extras(list(exports))
             + gitlab_storage_extras(benchmark.prepare)
             + gitlab_storage_extras(benchmark.run)
+            # The driver builds pinned harnesses even when the pin is only in a benchmark config.
+            + ("sandbox",)
         )
     )
     if export_tail is not None:

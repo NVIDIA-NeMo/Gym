@@ -6,6 +6,7 @@
 import hashlib
 import json
 import logging
+import os
 import shlex
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -68,7 +69,9 @@ def _build_in_sandbox(name: str, repo: str, commit: str, destination: Path, prov
 
 def build_harness(name: str, repo: str, commit: str, *, sandbox_provider: str | None) -> HarnessBuild:
     """Build once per source and check the selected artifact before each use."""
-    root = Path(get_global_config_dict()[CACHE_DIR_KEY_NAME]) / "harness_builds" / name
+    # A resumed job gets a fresh checkout. Rebuilding the same commit can change the recorded digest.
+    cache = os.environ.get("NEMO_GYM_BENCH_DIR") or get_global_config_dict()[CACHE_DIR_KEY_NAME]
+    root = Path(cache) / "harness_builds" / name
     directory = root / hashlib.sha256(f"{repo}@{commit}".encode()).hexdigest()
     artifact = directory / ("opencode" if name == "opencode" else "openclaw.tgz")
     manifest = directory / "manifest.json"

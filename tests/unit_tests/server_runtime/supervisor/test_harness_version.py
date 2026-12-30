@@ -284,6 +284,7 @@ def test_cli_version_override_on_inherited_agent(agent, monkeypatch):
 
 @pytest.mark.parametrize("name, upstream", [("opencode", "anomalyco/opencode"), ("openclaw", "openclaw/openclaw")])
 def test_commit_builds_are_pinned_across_restarts_and_verified_on_reuse(tmp_path, monkeypatch, name, upstream):
+    monkeypatch.delenv("NEMO_GYM_BENCH_DIR", raising=False)
     builds = []
 
     def build(name, repo, commit, destination, provider):
@@ -306,12 +307,37 @@ def test_commit_builds_are_pinned_across_restarts_and_verified_on_reuse(tmp_path
         assert config[f"{name}_version"] == config.harness_build.commit == sha
         assert config[f"{name}_repo"] == config.harness_build.repo == repo
         artifact = Path(config.harness_build.path)
+        assert artifact.is_relative_to(tmp_path / "harness_builds")
         assert artifact.read_bytes() == f"{repo}@{sha}".encode()
         assert config.harness_build.sha256 == hashlib.sha256(artifact.read_bytes()).hexdigest()
     assert builds == [(official, first), (fork, first), (fork, second)]
     artifact.write_bytes(f"{fork}@{second}".encode())
     with scoped_global_config_dict(settings), pytest.raises(ValueError, match="digest"):
         versions.resolve_harness_version(f"{name}_agent", config)
+
+
+def test_submitted_job_reuses_the_same_build_after_the_checkout_changes(tmp_path: Path, monkeypatch) -> None:
+    bench_dir = tmp_path / "job" / "benchmark"
+    monkeypatch.setenv("NEMO_GYM_BENCH_DIR", str(bench_dir))
+
+    def build(name, repo, commit, destination, provider):
+        destination.write_bytes(b"first build")
+        return "1.2.3", hashlib.sha256(destination.read_bytes()).hexdigest()
+
+    monkeypatch.setattr(harness_build, "_build_in_sandbox", build)
+    pin = {"opencode_repo": "https://github.com/example/fork", "opencode_version": "a" * 40}
+    initial = OmegaConf.create(pin)
+    with scoped_global_config_dict(OmegaConf.create({"cache_dir": str(tmp_path / "first" / "cache")})):
+        versions.resolve_harness_version("opencode_agent", initial)
+
+    monkeypatch.setattr(harness_build, "_build_in_sandbox", Mock(side_effect=AssertionError("unexpected rebuild")))
+    resumed = OmegaConf.create(pin)
+    with scoped_global_config_dict(OmegaConf.create({"cache_dir": str(tmp_path / "next" / "cache")})):
+        versions.resolve_harness_version("opencode_agent", resumed)
+    assert resumed.harness_build.sha256 == initial.harness_build.sha256
+    artifact = Path(resumed.harness_build.path)
+    assert artifact.is_relative_to(bench_dir / "harness_builds")
+    assert artifact.read_bytes() == b"first build"
 
 
 @pytest.mark.parametrize(

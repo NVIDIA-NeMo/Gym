@@ -65,7 +65,9 @@ For OpenClaw, set `openclaw_repo` and `openclaw_version` under `openclaw_agent.r
 
 On a cache miss the supervisor starts a separate build sandbox using the agent's `sandbox_provider` (default `sandbox`). To use a dedicated provider, define a top-level sandbox block named `harness_build_sandbox`. The builder requests `node:24.22.3-bookworm`. For OpenClaw it requests 16 GiB of memory in the build sandbox only. Providers that use the host filesystem need Git, Bash, Node.js and npm in the sandbox. Allow network access for GitHub, the package registries and build inputs. Only use trusted commits and keep credentials out of the builder. The agent server uploads the resulting executable or package to each task sandbox.
 
-The run's `*_resolved_config.yaml` records the repository and SHA. Under `harness_build`, check the package version and SHA-256 of the OpenCode executable or OpenClaw package. For responses returned by the adapter, the response metadata also includes `harness_repo`, `harness_commit` and `harness_sha256`. If Gym generates a failure response after the sandbox runs out of memory, use the run's resolved config. Repeating a commit reuses the checked bytes in `cache_dir`. A different commit gets its own build even when the version is unchanged.
+The run's `*_resolved_config.yaml` records the repository and SHA. Under `harness_build`, check the package version and SHA-256 of the OpenCode executable or OpenClaw package. For responses returned by the adapter, the response metadata also includes `harness_repo`, `harness_commit` and `harness_sha256`. If Gym generates a failure response after the sandbox runs out of memory, use the run's resolved config.
+
+When you use `gym eval submit`, keep the benchmark's `harness_builds/` directory until the job finishes. A resumed job reuses the verified artifact there even if the driver starts from a fresh checkout. Standalone runs use `harness_builds/` under `cache_dir`. A different commit gets its own build even when the version is unchanged.
 
 ## The composed instance is renamed
 
