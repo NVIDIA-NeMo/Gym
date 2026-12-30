@@ -143,7 +143,9 @@ async def test_single_turn_submission_preserves_the_transcript(single_turn_serve
     assert uploaded == ({destination: expected} if expected else {})
     verify.assert_awaited_once()
     assert verify.await_args.kwargs["response"].model_dump() == original
-    user, agent = json.loads(verify.await_args.args[1])["steps"]
+    trajectory = verify.await_args.args[1]
+    assert trajectory.images == {}
+    user, agent = json.loads(trajectory.json)["steps"]
     assert user["message"] == "Model a chair."
     assert agent["reasoning_content"] == "Use a cube."
     if len(parts) == 1:

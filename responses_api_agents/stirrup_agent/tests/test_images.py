@@ -26,7 +26,7 @@ from stirrup.core.models import ImageContentBlock
 
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponse
-from nemo_gym.trajectory import AtifExportError, transcript_to_atif
+from nemo_gym.trajectory import AtifExportError, AtifImageFiles, transcript_to_atif
 from responses_api_agents.stirrup_agent import sandbox_runner
 from responses_api_agents.stirrup_agent.app import _observations
 from responses_api_agents.stirrup_agent.nemo_agent import NeMoAgent
@@ -692,21 +692,36 @@ def test_a_trajectory_with_images_is_a_valid_response_and_observation(tmp_path):
     assert bundle.gaps == []
 
 
-def test_only_a_transcript_without_images_converts_to_atif(tmp_path):
-    """The pairing the README states: where a transcript goes to ATIF (Harbor's export for its verifier, the
-    reward-hacking judge), Gym's converter takes text only. A run that viewed an image does not convert, and one that
-    did not does. When the converter takes images, this test and the README's paragraph change together."""
+def test_atif_export_keeps_the_viewed_image_when_given_a_place_for_its_file(tmp_path: Path) -> None:
+    """Harbor supplies an image store. The reward-hacking judge still exports without one."""
     (tmp_path / "root").mkdir()
     (tmp_path / "root" / "receipt.png").write_bytes(_png((10, 10, 10)))
     viewed, _ = _run(tmp_path, "Check it.", [_call("view_image", json.dumps({"path": "receipt.png"})), FINISH])
     text_only, _ = _run(tmp_path, "Check it.", [FINISH])
 
-    def export(output: dict):
+    def export(output: dict, *, images: AtifImageFiles | None = None):
         # As Harbor exports a turn: the row's input, then the response's output items.
         row_input = [{"role": "user", "content": "Check it."}]
         output_items = output["input_items"] + output["output_items"]
-        return transcript_to_atif(row_input, output_items, session_id="s", agent_name="stirrup", agent_version="0")
+        return transcript_to_atif(
+            row_input, output_items, session_id="s", agent_name="stirrup", agent_version="0", images=images
+        )
 
     assert export(text_only).steps
-    with pytest.raises(AtifExportError, match="only text content parts are supported"):
+    with pytest.raises(AtifExportError, match="image content parts need a place for their files"):
         export(viewed)
+
+    images = AtifImageFiles()
+    trajectory = export(viewed, images=images)
+    [image] = [
+        part
+        for step in trajectory.steps
+        if step.observation
+        for result in step.observation.results
+        if isinstance(result.content, list)
+        for part in result.content
+        if part.type == "image"
+    ]
+    [url] = _kept_images(viewed["output_items"])
+    assert image.source.media_type == "image/png"
+    assert images.files == {image.source.path: _decoded(url)}
