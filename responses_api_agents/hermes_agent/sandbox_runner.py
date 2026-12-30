@@ -53,6 +53,22 @@ def _install_observer_plugin(hermes_home: Path, config: dict[str, Any]) -> None:
     config["plugins"] = {"enabled": [_OBSERVER_PLUGIN]}
 
 
+def _add_packed_programs_to_path() -> list[str]:
+    """Put the programs packed with this interpreter last on PATH, and return each one's name, version and platform.
+
+    The model's terminal commands inherit this PATH. Hermes also puts the user's tools first there, but its own file
+    search always runs its pinned ripgrep. Here that search runs the task image's ripgrep if it has one.
+    """
+    programs = Path(sys.prefix) / "hermes-programs"
+    # Only a runtime that Gym packed has them, not Hermes installed on the agent server's host.
+    if not programs.is_dir():
+        return []
+    packed = json.loads((programs / "programs.json").read_text())
+    directories = [str(programs / directory) for program in packed.values() for directory in program["path"]]
+    os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", os.defpath), *directories])
+    return [program["entry"] for program in packed.values()]
+
+
 def _install_request_gzip(model_base_url: str, context_compression_base_url: str) -> None:
     if __package__:
         from .request_gzip import install_request_gzip
@@ -106,6 +122,7 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
     os.environ["HERMES_HOME"] = str(hermes_home)
     os.environ["TERMINAL_ENV"] = payload.get("terminal_backend", "local")
     os.environ["TERMINAL_TIMEOUT"] = str(payload["terminal_timeout"])
+    packed_programs = _add_packed_programs_to_path()
     if payload.get("gzip_requests_enabled"):
         _install_request_gzip(payload["model_base_url"], config["auxiliary"][_COMPRESSION_CONFIG_KEY]["base_url"])
     _use_model_server(payload["model_base_url"], api_key)
@@ -156,7 +173,12 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
     result = None
     error = None
     stop_reason = None
-    runtime = {"hostname": os.uname().nodename, "pid": os.getpid(), "python": sys.executable}
+    runtime = {
+        "hostname": os.uname().nodename,
+        "pid": os.getpid(),
+        "python": sys.executable,
+        "packed_programs": packed_programs,
+    }
 
     def progress() -> dict[str, Any]:
         return {

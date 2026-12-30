@@ -18,6 +18,7 @@ from pathlib import Path
 
 from nemo_gym import CACHE_DIR
 from nemo_gym.config import CACHE_DIR_KEY_NAME, maybe_get_global_config_dict
+from nemo_gym.sandbox import SandboxPlatform
 
 
 # Wheel metadata reports 0.0.0 and wheels omit runtime assets.
@@ -27,6 +28,8 @@ HERMES_DEFAULT_SOURCE = _RUNTIME["source"]
 HERMES_SOURCE = os.environ.get("HERMES_SPEC") or HERMES_DEFAULT_SOURCE
 HERMES_PYTHON_VERSION = _RUNTIME["python-version"]
 HERMES_COMMIT = HERMES_SOURCE.rsplit("@", 1)[1]
+HERMES_EXCLUDED_PROGRAMS = tuple(sorted(_RUNTIME["excluded-programs"]))
+PROGRAM_PACKER = Path(__file__).with_name("pack_programs.py")
 
 
 @functools.cache
@@ -148,3 +151,21 @@ def stage_source(source: Path, site_packages: Path) -> None:
 
     shutil.copytree(source, tree, symlinks=True, ignore=ignore)
     (site_packages / "hermes-source.pth").write_text("hermes-source\n")
+
+
+def stage_programs(source: Path, destination: Path, *, platform: SandboxPlatform, excluded: tuple[str, ...]) -> None:
+    """Pack the programs Hermes installs into ``destination``, built for ``platform``, with Hermes's own installer.
+
+    Its downloads stay beside the source checkout in the host cache, so another build needs no network.
+    """
+    # Hermes's name for the platform: linux-x64, linux-arm64, or the same with -musl.
+    architecture = {"x86_64": "x64", "aarch64": "arm64"}[platform.arch]
+    target = f"linux-{architecture}" + ("-musl" if platform.libc == "musl" else "")
+    destination.mkdir()
+    with tempfile.TemporaryDirectory() as home:
+        subprocess.run(
+            [sys.executable, "-B", PROGRAM_PACKER, source, destination, target] + list(excluded),
+            # Hermes installs into HERMES_RUNTIME_DIR and keeps partial downloads in HERMES_HOME.
+            env={**os.environ, "HERMES_RUNTIME_DIR": str(source.parent / "programs"), "HERMES_HOME": home},
+            check=True,
+        )

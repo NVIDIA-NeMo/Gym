@@ -795,10 +795,7 @@ async def test_seed_import_check_ignores_task_hermes_home(tmp_path):
     task_home.mkdir()
     from responses_api_agents.hermes_agent.runtime import host_python
 
-    code = (
-        hermes_sandbox._HERMES_RUNTIME.import_check
-        + "; import json, run_agent; print(json.dumps(str(run_agent._hermes_home)))"
-    )
+    code = hermes_sandbox._IMPORT_CHECK + "; import json, run_agent; print(json.dumps(str(run_agent._hermes_home)))"
     process = await asyncio.create_subprocess_exec(
         str(host_python()),
         "-I",
@@ -895,12 +892,50 @@ def test_malformed_runtime_info_is_optional_and_logs_without_payload(payload, ca
 
 
 def test_hermes_runtime_uses_the_same_schema():
-    payload = {"hostname": "sandbox", "pid": 123, "python": "/opt/hermes/bin/python"}
+    payload = {
+        "hostname": "sandbox",
+        "pid": 123,
+        "python": "/opt/hermes/bin/python",
+        "packed_programs": ["ripgrep-15.2.0-linux-x64"],
+    }
     assert HarnessProcessInfo.model_validate(payload).model_dump() == payload
     assert parse_runtime_info(payload).model_dump() == payload
     for field in ("hostname", "pid"):
         with pytest.raises(ValidationError):
             HarnessProcessInfo.model_validate({key: value for key, value in payload.items() if key != field})
+
+
+@pytest.mark.parametrize("sandbox", [False, True])
+@pytest.mark.parametrize(
+    ("reported", "recorded"),
+    [
+        (
+            {"packed_programs": ["ripgrep-15.2.0-linux-x64", "just-1.59.0-linux-x64"]},
+            "ripgrep-15.2.0-linux-x64,just-1.59.0-linux-x64",
+        ),
+        ({"packed_programs": []}, ""),
+        ({}, None),
+    ],
+)
+async def test_response_records_the_packed_programs(agent, state, monkeypatch, sandbox, reported, recorded):
+    """In a sandbox session, and where a portable runtime runs the host path inside the task image.
+
+    None packed is an empty value. A runner that did not say leaves the key out.
+    """
+    output = {
+        "result": {"completed": True, "messages": [{"role": "assistant", "content": "done"}]},
+        "runtime": {"hostname": "sandbox", "pid": 123, **reported},
+    }
+    body = NeMoGymResponseCreateParamsNonStreaming(input="task")
+    if sandbox:
+        state.upload_json = AsyncMock()
+        mock_json_download(state.session.sandbox, side_effect=[{"cleanup_confirmed": True, "error": None}, output])
+        episode = await agent._run_sandbox_episode(body=body, agent_session_id="session", state=state)
+        response = episode.response
+    else:
+        monkeypatch.setattr(HermesAgent, "_run_host_worker", AsyncMock(return_value=(output, False)))
+        response = await agent._create_response(body)
+    assert response.metadata.get("harness_packed_programs") == recorded
 
 
 @pytest.mark.parametrize("runtime", [None, {}, {"hostname": "sandbox", "pid": "123"}])

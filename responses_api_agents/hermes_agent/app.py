@@ -100,6 +100,7 @@ from responses_api_agents.hermes_agent.sandbox import (
     HarnessProcessInfo,
     HermesPlatformUnsupportedError,
     HermesSandboxSession,
+    packed_programs_metadata,
     parse_runtime_info,
 )
 
@@ -919,6 +920,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 harness_pid=str(runtime.pid),
                 harness_python=runtime.python or "",
             )
+            response.metadata.update(packed_programs_metadata(runtime))
         return AgentEpisode(
             response=response,
             observations=self._sandbox_observations(
@@ -1130,12 +1132,13 @@ class HermesAgent(SimpleResponsesAPIAgent):
         payload["api_key"] = self.config.api_key or os.environ.get("OPENAI_API_KEY", "gym")  # pragma: allowlist secret
         worker, interrupted = await self._run_host_worker(payload)
         result = worker["result"]
+        runtime = parse_runtime_info(worker.get("runtime"))
         if observation_collector is not None:
             try:
                 observations = self._sandbox_observations(
                     result,
                     worker.get("observations"),
-                    runtime_info=parse_runtime_info(worker.get("runtime")),
+                    runtime_info=runtime,
                     agent_instance=self.session_agent_instance("hermes", payload["agent_session_id"]),
                 )
             except Exception:
@@ -1147,7 +1150,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 observation_collector(observations)
             except Exception:
                 LOG.exception("Unable to return Hermes observations")
-        return self._response_from_result(
+        response = self._response_from_result(
             body=body,
             result=result,
             model_name=self._model_name(),
@@ -1156,6 +1159,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
             n_input=len(payload["history"]) + 1,
             retain_provider_failure=True,
         )
+        # The portable runtime runs this path inside the task image and has packed programs too.
+        response.metadata = {**(response.metadata or {}), **packed_programs_metadata(runtime)}
+        return response
 
     async def _run_host_worker(self, payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         python = await asyncio.to_thread(host_python)

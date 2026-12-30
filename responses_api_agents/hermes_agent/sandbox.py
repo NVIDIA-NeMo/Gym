@@ -3,6 +3,8 @@
 """Agent-server side of Hermes execution in borrowed or owned task sandboxes."""
 
 import asyncio
+import functools
+import hashlib
 import json
 import logging
 import os
@@ -20,10 +22,13 @@ from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreami
 from nemo_gym.sandbox import SandboxPlatform, SandboxPythonRuntime, read_text, upload_text
 from nemo_gym.trajectory import AgentObservationBundle
 from responses_api_agents.hermes_agent.runtime import (
+    HERMES_EXCLUDED_PROGRAMS,
     HERMES_MIN_GLIBC_MINOR,
     HERMES_PYTHON_VERSION,
     HERMES_SOURCE,
+    PROGRAM_PACKER,
     source_checkout,
+    stage_programs,
     stage_source,
 )
 
@@ -35,8 +40,17 @@ class HermesPlatformUnsupportedError(RuntimeError):
     """The task sandbox's platform cannot run the locked Hermes wheels, so every attempt on its image fails."""
 
 
+@dataclass(frozen=True, kw_only=True)
 class HermesPythonRuntime(SandboxPythonRuntime):
-    """Bundle the exact upstream lock and source tree for an offline task sandbox."""
+    """Bundle the exact upstream lock, source tree and the programs Hermes installs for an offline task sandbox."""
+
+    excluded_programs: tuple[str, ...]
+
+    @functools.cached_property
+    def directory(self) -> str:
+        """The base directory, also keyed by how programs are packed, so that a change to that builds a new runtime."""
+        key = hashlib.sha256(PROGRAM_PACKER.read_bytes() + json.dumps(self.excluded_programs).encode())
+        return f"{super().directory}-{key.hexdigest()[:8]}"
 
     async def _build_site_packages(self, platform: SandboxPlatform, destination: Path) -> None:
         if platform.libc == "gnu" and (platform.glibc_minor or 0) < HERMES_MIN_GLIBC_MINOR:
@@ -45,9 +59,9 @@ class HermesPythonRuntime(SandboxPythonRuntime):
                 f"Hermes requires glibc 2.{HERMES_MIN_GLIBC_MINOR} or newer for its locked wheels. "
                 f"The sandbox reported glibc {version} on {platform.arch}."
             )
-        await asyncio.to_thread(self.build_packages, platform.wheel_platform, destination)
+        await asyncio.to_thread(self.build_packages, platform, destination)
 
-    def build_packages(self, wheel_platform: str, destination: Path) -> None:
+    def build_packages(self, platform: SandboxPlatform, destination: Path) -> None:
         """Create the relocatable package archive for one Python 3.14 platform."""
         source = source_checkout(self.requirements[0])
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -75,7 +89,7 @@ class HermesPythonRuntime(SandboxPythonRuntime):
                     "--only-binary",
                     ":all:",
                     "--python-platform",
-                    wheel_platform,
+                    platform.wheel_platform,
                     "--python-version",
                     self.python_version,
                     "--target",
@@ -89,21 +103,36 @@ class HermesPythonRuntime(SandboxPythonRuntime):
                 check=True,
             )
             stage_source(source, site)
+            stage_programs(
+                source, scratch / "python/hermes-programs", platform=platform, excluded=self.excluded_programs
+            )
             archive = scratch / "packages.tar.gz"
             with tarfile.open(archive, "w:gz", compresslevel=1) as bundle:
                 bundle.add(scratch / "python", arcname="python")
             os.replace(archive, destination)
 
 
+_IMPORT_CHECK = (
+    "import os; os.environ['HERMES_HOME'] = os.path.join(os.environ['HOME'], '.hermes'); "
+    "from run_agent import AIAgent; from tools.mcp_tool_discovery import discover_mcp_tools; import mcp"
+)
+# Hermes's own check runs each packed program in the sandbox. Without a program Hermes degrades silently, so setup fails.
+_PROGRAM_CHECK = """
+import json, pathlib, sys
+from pm.registry import get_package
+from pm.store import current_target
+programs = pathlib.Path(sys.prefix, "hermes-programs")
+for name, program in json.loads((programs / "programs.json").read_text()).items():
+    if reason := get_package(name).verify(programs / program["entry"], current_target()):
+        sys.exit(f"Hermes cannot run its {name} in this sandbox: {reason}")
+"""
 _HERMES_RUNTIME = HermesPythonRuntime(
     harness="hermes",
     python_version=HERMES_PYTHON_VERSION,
     requirements=(HERMES_SOURCE,),
     constraints=(),
-    import_check=(
-        "import os; os.environ['HERMES_HOME'] = os.path.join(os.environ['HOME'], '.hermes'); "
-        "from run_agent import AIAgent; from tools.mcp_tool_discovery import discover_mcp_tools; import mcp"
-    ),
+    excluded_programs=HERMES_EXCLUDED_PROGRAMS,
+    import_check=_IMPORT_CHECK + _PROGRAM_CHECK,
 )
 # These paths are inside the task sandbox. The runner uses the absolute interpreter path regardless of the task's PATH.
 _SANDBOX_RUNTIME_DIR = _HERMES_RUNTIME.directory
@@ -120,6 +149,8 @@ class HarnessProcessInfo(BaseModel):
     hostname: str
     pid: int
     python: str | None = None
+    # None when the runner did not report them, unlike an empty list.
+    packed_programs: list[str] | None = None
 
 
 def parse_runtime_info(payload: object) -> HarnessProcessInfo | None:
@@ -129,6 +160,13 @@ def parse_runtime_info(payload: object) -> HarnessProcessInfo | None:
     except ValidationError:
         LOG.warning("Hermes runtime metadata is missing or malformed")
         return None
+
+
+def packed_programs_metadata(runtime: HarnessProcessInfo | None) -> dict[str, str]:
+    """Response metadata that names the packed programs. Empty when the runner did not report them."""
+    if runtime is None or runtime.packed_programs is None:
+        return {}
+    return {"harness_packed_programs": ",".join(runtime.packed_programs)}
 
 
 @dataclass

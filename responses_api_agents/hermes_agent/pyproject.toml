@@ -68,3 +68,12 @@ members = []
 # Hermes 0.23.2 runs from this checkout in its own Python 3.14 environment.
 source = "git+https://github.com/NousResearch/hermes-agent.git@ae2a81ccc00e9b7c06301523e5bb09608397149c"
 python-version = "3.14.7"
+
+# Hermes's installer also installs programs. The runtime packs all of them for the sandbox's platform, except these.
+# Each needs a reason that says what Hermes loses. Sizes are unpacked, per sandbox.
+[tool.nemo-gym.hermes.excluded-programs]
+ffmpeg = "438 MB. Hermes's speech and video tools may need it. Gym sends Hermes text and images only."
+node = "230 MB. Hermes uses only its own Node.js here, not the task image's. Without it, Hermes skips its syntax check of JavaScript and TypeScript edits, and has to download Node.js to start an npx MCP server."
+npm = "Hermes can only install it in place, not pack it for a sandbox."
+pnpm = "Needs node. Builds Hermes's terminal and desktop interfaces, which Gym does not run."
+python = "The runtime brings its own interpreter, python-version above."
