@@ -123,6 +123,8 @@ PRE_INVENTORY_REASON = "the segment ended before the task inventory was written;
 ROWS_AT_START_NAME = ".gym_rows_at_start"
 # Where every job, the first one too, records how many results the Store held when it started (one file per job id).
 RESULTS_AT_START_NAME = ".gym_results_at_start"
+# How long counting the saved results may take: longer than a storage failover, far below a walltime.
+SAVED_RESULTS_READ_BOUND_S = 300
 # Why the chain ends after a resumed segment that timed out without saving a rollout: its walltime went to setup.
 NO_PROGRESS_SEGMENT_REASON = (
     "the segment saved no rollout: its walltime is shorter than this run's setup (Gym install and server start-up)"
@@ -338,26 +340,34 @@ _gym_preempted_job() {{
             if (i > 0 && first[ids[i]] ~ /^PREEMPTED/) print ids[i]
         }}' <<< "$2"
 }}
-# How many results the run saved. Only newline-terminated lines count: the Store drops a cut tail and terminates a
-# whole one, so its count never shrinks.
-_gym_saved_results() {{
-    local _results="$OUTPUT_DIR/artifacts/rollouts.jsonl" _lines=0
-    [[ ! -e "$_results" ]] || _lines=$(wc -l < "$_results") || return 1
-    echo "$((_lines))"
+# Counts the saved results into _gym_results_now, once: nothing saves one before this job's driver starts. A read can
+# block while another node holds the file's lock, so it runs beside the shell; past the bound the count is unknown.
+# Only newline-terminated lines count: the Store drops a cut tail and terminates a whole one, so it never shrinks.
+_gym_count_results() {{
+    [[ -z "${{_gym_results_now+x}}" ]] || return 0
+    local _results="$OUTPUT_DIR/artifacts/rollouts.jsonl"
+    read -r -t {saved_results_read_bound_s} _gym_results_now < <(
+        exec 2>/dev/null
+        if [[ -e "$_results" ]]; then wc -l < "$_results"; else echo 0; fi
+    ) && return 0
+    _gym_results_now=""
+    echo "WARNING: artifacts/rollouts.jsonl could not be read within {saved_results_read_bound_s}s; the number of saved results is unknown."
 }}
-# A preemption spends an infra retry only when the preempted job ($1) saved no result, given $2 results now. Each one
-# that spends none needs a result that was not there when that job started, so the chain cannot go on without progress.
-# A job without a readable record of its start spends a retry, and with max_retries 0 every preemption does.
+# A preemption spends an infra retry only when the preempted job ($1) saved no result. Each one that spends none needs
+# a result that was not there when that job started, so the chain cannot go on without progress. When either count is
+# unknown it spends a retry, and with max_retries 0 every preemption does.
 _gym_reader_max_retries={max_retries}
 _gym_continue_uncharged() {{
     local _then
     (( {max_retries} > 0 )) || return 1
     _then=$(head -n 1 "$OUTPUT_DIR/{results_at_start_name}.$1" 2>/dev/null) || return 1
-    [[ "$_then" =~ ^[0-9]{{1,15}}$ && -n "$2" ]] && (( $2 > 10#$_then )) || return 1
+    [[ "$_then" =~ ^[0-9]{{1,15}}$ ]] || return 1
+    _gym_count_results
+    [[ -n "$_gym_results_now" ]] && (( _gym_results_now > 10#$_then )) || return 1
     _gym_uncharged=1
     # The installed reader counts every preemption as a retry, so its cap leaves room for this one.
     _gym_reader_max_retries=$(({max_retries} + 1))
-    echo "Job $1 was preempted after it saved $(($2 - 10#$_then)) result(s)."
+    echo "Job $1 was preempted after it saved $((_gym_results_now - 10#$_then)) result(s)."
 }}
 _gym_reconcile_requeue() {{
     local _ids _waited=0 _output _total _reason _old _pending _id _deps _cwd _claim _claimed _out _queued _preempted
@@ -375,7 +385,7 @@ _gym_reconcile_requeue() {{
         _gym_requeue_poll
     done
     _preempted=$(_gym_preempted_job "$_ids" "$_gym_requeue_rows")
-    [[ -z "$_preempted" ]] || _gym_continue_uncharged "$_preempted" "$(_gym_saved_results)" || true
+    [[ -z "$_preempted" ]] || _gym_continue_uncharged "$_preempted" || true
     # The installed reader decides as a recovery would, on the saved rows and the reconciled budget.
     _prev_state={requeue_reconcile_state}
     _gym_exit_code=""
@@ -690,8 +700,6 @@ fi
 _gym_needs_retry=0
 _gym_stop_reason=""
 _gym_fresh_restart=""
-# Nothing saves a result before this job's driver starts, so one read of the file serves every use below.
-_gym_results_now=$(_gym_saved_results) || _gym_results_now=""
 
 if [[ "$_prev_slurm_job_id" != "" ]]; then
     _accounting=""
@@ -719,7 +727,8 @@ if [[ "$_prev_slurm_job_id" != "" ]]; then
             # Scheduler allocation timeout continues the planned segments. This is not a model timeout.
             ;;
         PREEMPTED)
-            _gym_continue_uncharged "$_prev_slurm_job_id" "$_gym_results_now" || _gym_needs_retry=1 ;;
+            # Decided below: whether it spends a retry depends on the saved results.
+            ;;
         NODE_FAIL|BOOT_FAIL)
             # The scheduler names the infrastructure cause: the node died or never booted.
             _gym_needs_retry=1 ;;
@@ -802,6 +811,11 @@ if [[ "$_gym_needs_retry" == 1 && $_retries -ge $_gym_max_retries ]]; then
     _gym_stop_incomplete "Infra retry limit ($_gym_max_retries) reached. Stopping."
 fi
 {max_walltime_check}
+# Counting the results can take as long as its bound, so every stop that does not depend on them comes first.
+if [[ "$_prev_state" == PREEMPTED ]] && ! _gym_continue_uncharged "$_prev_slurm_job_id"; then
+    _gym_needs_retry=1
+    (( _retries < _gym_max_retries )) || _gym_stop_incomplete "Infra retry limit ($_gym_max_retries) reached. Stopping."
+fi
 if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/artifacts/rollouts_manifest.json" ) ]]; then
     if [[ "$_prev_state" == FAILED || "$_prev_state" == TIMEOUT || "$_prev_state" == PREEMPTED || "$_prev_state" == NODE_FAIL || "$_prev_state" == BOOT_FAIL ]]; then
         _gym_exit_code=$(sacct -X -P -n -j "$_prev_slurm_job_id" --format=ExitCode) || \
@@ -864,7 +878,7 @@ if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/ar
 fi
 # The rows the Store counts as progress (RolloutStore.record_outcome): every saved result, and every recorded failure
 # but an interruption (kill_shaped, not sent, refused at admission) that is neither terminal nor an omission. Only
-# newline-terminated lines count, as in _gym_saved_results.
+# newline-terminated lines count, as in _gym_count_results.
 _gym_progress_rows() {{
     local _failures="$OUTPUT_DIR/artifacts/rollouts_failures.jsonl" _rows="$_gym_results_now" _lines
     [[ -n "$_rows" ]] || return 1
@@ -880,6 +894,7 @@ _gym_progress_rows() {{
     fi
     echo "$_rows"
 }}
+_gym_count_results
 # A resumed segment that timed out without saving a rollout spent its walltime on setup (or on one rollout longer
 # than what was left): the next segment would do the same. The previous segment recorded the Store's progress rows
 # when it started; only an unchanged count stops, and a missing or unreadable record continues. Nothing here depends
@@ -1212,6 +1227,7 @@ def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "fa
         pre_inventory_reason=PRE_INVENTORY_REASON,
         rows_at_start_name=ROWS_AT_START_NAME,
         results_at_start_name=RESULTS_AT_START_NAME,
+        saved_results_read_bound_s=SAVED_RESULTS_READ_BOUND_S,
         no_progress_segment_reason=NO_PROGRESS_SEGMENT_REASON,
         # The job dir is <output_path>/<gym_job_id>/<benchmark>: the command names both from the directory it runs in.
         server_start_failed=SERVER_START_FAILED,

@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from nemo_gym.orchestration.api import ResumeConfig
+from nemo_gym.orchestration.executors.slurm import resume_script
 from nemo_gym.orchestration.executors.slurm.resume_script import (
     ACCOUNTING_UNKNOWN_PREFIX,
     INCOMPLETE_MARKER_NAME,
@@ -33,7 +34,12 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
     render_resume_prologue,
 )
 from tests.helpers.recovery_cut_runs import _cut_run, _digests
-from tests.unit_tests.orchestration.test_resume_script import _results_at_start, _run_prologue, _sbatch_calls
+from tests.unit_tests.orchestration.test_resume_script import (
+    _blocked_results,
+    _results_at_start,
+    _run_prologue,
+    _sbatch_calls,
+)
 
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
@@ -224,6 +230,24 @@ def test_a_preempted_job_that_saved_nothing_stops_the_chain_once_every_retry_is_
 
     assert result.returncode == 0 and "the stored infra-retry budget is used (3 of 3)" in result.stdout
     _assert_stopped_as_before(tmp_path, before)
+
+
+def test_the_reader_gets_the_plain_retry_cap_when_the_saved_results_do_not_answer_a_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(resume_script, "SAVED_RESULTS_READ_BOUND_S", 1)
+    _second_requeue(tmp_path, retries=1, results_at_start=1)
+    with _blocked_results(tmp_path):
+        result = _run_prologue(
+            tmp_path,
+            _RESUME,
+            "FAILED",
+            prev_job_id="102",
+            admission_command='echo "$_gym_reader_max_retries" > reader_cap',
+            extra_env={"GYM_FOLLOWUP_SENTINEL": "103", "FAKE_FOLLOWUP": "103", "FAKE_FOLLOWUP_ELAPSED": "16"},
+            timeout=30,
+        )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "reader_cap").read_text() == "3\n"
 
 
 @pytest.mark.parametrize(
