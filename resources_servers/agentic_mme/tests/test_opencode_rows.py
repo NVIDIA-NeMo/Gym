@@ -11,6 +11,7 @@ import pytest
 from omegaconf import OmegaConf
 from PIL import Image
 
+from benchmarks.agentic_mme import prepare as prepare_module
 from benchmarks.agentic_mme.prepare import (
     EXAMPLE_FPATH,
     EXAMPLE_OPENCODE_FPATH,
@@ -163,6 +164,57 @@ def test_committed_opencode_server_tools_examples_match_the_example_rows() -> No
     assert rows == [
         opencode_server_tools_row(row, oc["image_files"]) for row, oc in zip(examples, opencode, strict=True)
     ]
+
+
+def test_tasks_that_share_a_release_id_get_their_own_id_and_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The seven tasks of the pinned release that share three ids, and one task with an id of its own.
+    release = {
+        "0001": "L2_Architecture_Metz_Temple_001",
+        "0187": "00104",
+        "0197": "00104",
+        "0308": "L1_OpticalIllusion_RotateCrop_Athens",
+        "0312": "L1_OpticalIllusion_RotateCrop_Athens",
+        "0315": "L1_OpticalIllusion_RotateCrop_Athens",
+        "0399": "L1_Physician_Count_Diff_5ebe64",
+        "0400": "L1_Physician_Count_Diff_5ebe64",
+    }
+    root, out = tmp_path / "release", tmp_path / "out"
+    (root / "json").mkdir(parents=True)
+    (root / "images").mkdir()
+    for index, (name, task_id) in enumerate(release.items()):
+        Image.new("RGB", (4, 4), (index, 0, 0)).save(root / f"images/{name}.png")
+        task = {
+            "task_id": task_id,
+            "meta": {},
+            "input": {"image": f"images/{name}.png", "prompt": "What is shown?"},
+            "golden_answer": {"value": name},
+            "process_evaluation": {},
+        }
+        (root / f"json/{name}.json").write_text(json.dumps(task))
+    monkeypatch.setenv("AGENTIC_MME_DATASET_ROOT", str(root))
+    monkeypatch.setattr(prepare_module, "EXPECTED_TASKS", len(release))
+    monkeypatch.setattr(prepare_module, "IMAGES_DIR", out / "images")
+    for track in (
+        "OUTPUT_FPATH",
+        "OPENCODE_OUTPUT_FPATH",
+        "SERVER_TOOLS_OUTPUT_FPATH",
+        "OPENCODE_SERVER_TOOLS_OUTPUT_FPATH",
+    ):
+        monkeypatch.setattr(prepare_module, track, out / f"{track.lower()}.jsonl")
+
+    prepare_module.prepare()
+
+    rows = [json.loads(line) for line in prepare_module.OPENCODE_OUTPUT_FPATH.read_text().splitlines()]
+    assert [row["task_id"] for row in rows] == ["L2_Architecture_Metz_Temple_001"] + [
+        f"{task_id}-{name}" for name, task_id in release.items() if name != "0001"
+    ]
+    for row, name in zip(rows, release, strict=True):
+        assert row["verifier_metadata"]["golden_answer"]["value"] == name
+        assert row["verifier_metadata"]["task_id"] == row["task_id"]
+        [image] = row["image_files"]
+        assert (out / "images" / image["source"]).read_bytes() == (root / f"images/{name}.png").read_bytes()
 
 
 def test_a_converted_row_carries_its_task_id_at_the_top_level(tmp_path: Path) -> None:

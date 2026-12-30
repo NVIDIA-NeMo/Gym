@@ -24,6 +24,7 @@ import io
 import json
 import os
 import re
+from collections import Counter
 from pathlib import Path
 
 from PIL import Image
@@ -233,6 +234,12 @@ def prepare() -> Path:
     files = sorted((root / "json").glob("*.json"))
     if len(files) != EXPECTED_TASKS:
         raise ValueError(f"expected {EXPECTED_TASKS} task files under {root / 'json'}, found {len(files)}")
+    tasks = [json.loads(path.read_text()) for path in files]
+    # The release gives a few different tasks the same task_id. Their file names tell them apart.
+    uses = Counter(str(task["task_id"]) for task in tasks)
+    for path, task in zip(files, tasks):
+        if uses[str(task["task_id"])] > 1:
+            task["task_id"] = f"{task['task_id']}-{path.stem}"
     # An existing output counts as prepared, so publish each file only after every task converts, and the main
     # output last.
     published = [
@@ -248,8 +255,8 @@ def prepare() -> Path:
         open(partial[SERVER_TOOLS_OUTPUT_FPATH], "w") as server_tools_out,
         open(partial[OPENCODE_SERVER_TOOLS_OUTPUT_FPATH], "w") as opencode_server_tools_out,
     ):
-        for path in files:
-            row = convert(json.loads(path.read_text()), root)
+        for task in tasks:
+            row = convert(task, root)
             out.write(json.dumps(row) + "\n")
             task_key = str(row["verifier_metadata"]["task_id"])
             opencode = opencode_row(row, IMAGES_DIR, task_key)
