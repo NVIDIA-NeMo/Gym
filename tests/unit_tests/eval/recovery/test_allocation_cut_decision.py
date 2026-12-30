@@ -53,6 +53,21 @@ def test_the_in_job_admission_verifies_and_reads_the_store_once(tmp_path, monkey
     assert "4 identity(ies) need the policy again" in capsys.readouterr().out
 
 
+def test_a_progress_exit_admission_takes_its_coverage_from_the_selection_store_read(tmp_path, monkeypatch):
+    # A driver that exits 75 after progress is a planned segment when its coverage report matches the Store. The
+    # selection already read the Store; reading it again for its coverage would parse every outcome once more.
+    from nemo_gym.eval.recovery import continuation as recovery
+    from nemo_gym.rollouts.rollout_store import RolloutStore
+
+    job = tmp_path / "job"
+    _cut_run(job, scored=2, in_flight=2, not_started=2)
+    reads = []
+    read = RolloutStore.read.__func__
+    monkeypatch.setattr(RolloutStore, "read", classmethod(lambda cls, *a, **k: reads.append(a) or read(cls, *a, **k)))
+    assert recovery.continuation_admission(str(job), 2, None, "75:0", "100", "FAILED") == "segment"
+    assert len(reads) == 1
+
+
 def test_in_flight_reservations_at_a_scheduler_cut_resume_with_never_started_rows(tmp_path):
     _cut_run(tmp_path)
     before = _digests(tmp_path)

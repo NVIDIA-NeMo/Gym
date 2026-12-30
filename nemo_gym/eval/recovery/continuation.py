@@ -28,7 +28,6 @@ from nemo_gym.eval.recovery.decision import (
 )
 from nemo_gym.eval.recovery.evidence import (
     COLLECT_SCRIPT,
-    STORE_SKIP_KEYS,
     CollectedEvidence,
     _managed_source_digest,
     select_managed_evidence,
@@ -126,26 +125,23 @@ def continuation_admission(
         # the ordinary decision below.
         segment = previous_state == "TIMEOUT"
         if previous_state == "FAILED" and exit_code == "75:0" and collected.managed_selection is not None:
-            from nemo_gym.rollouts import RolloutStore
-
             report_path = job / "artifacts" / "rollouts_coverage.json"
             if collected.source_digests and collected.source_digests.get(
                 "rollouts_coverage.json"
             ) == _managed_source_digest(report_path):
                 report = json.loads(report_path.read_text())
-                store = RolloutStore.read(
-                    job / "artifacts" / "rollouts.jsonl", import_legacy=False, skip_keys=STORE_SKIP_KEYS
-                )
+                # The selection above already read the Store; its coverage is that read's.
+                coverage = collected.store_coverage
                 progress = report.get("progress_outcomes_recorded")
                 segment = (
-                    store is not None
+                    coverage is not None
                     and report.get("allocation_id") == previous_job_id
                     and bool(previous_job_id)
                     and type(progress) is int
                     and progress > 0
                     and type(report.get("outcomes_recorded")) is int
                     and progress <= report["outcomes_recorded"]
-                    and all(report.get(key) == value for key, value in store.coverage().items())
+                    and all(report.get(key) == value for key, value in coverage.items())
                 )
         # The selection above verified the snapshot and read the Store once; a second read only hashes it again.
         if collected.managed_selection is None and collected.managed_reader_unavailable:
