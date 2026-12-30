@@ -71,6 +71,7 @@ from nemo_gym.config.config_types import (
     is_server_ref,
     maybe_get_server_instance_config,
 )
+from nemo_gym.config.harness_version import harness_commit_source, harness_version_target
 from nemo_gym.config.secret_utils import recursively_hide_secrets
 from nemo_gym.sandbox.providers.registry import plugin_distributions
 from nemo_gym.server_runtime._checkpoint.settings import CHECKPOINT_BLOCK
@@ -1076,6 +1077,19 @@ Duplicate config paths:
                 continue
             instances.append(_AgentInstance(name=str(name), agent_type=agent_type, server_config=server_config))
         return instances
+
+    def requested_harness_commits(self, config: DictConfig) -> dict[tuple[str, str], tuple[str, str]]:
+        """Validate source selectors before saving the config or using an existing deployment."""
+        commits = {}
+        for local in self._agent_instances(config):
+            agent, settings = harness_version_target(local.agent_type, local.server_config)
+            if source := harness_commit_source(agent.removesuffix("_agent"), settings):
+                if agent != local.agent_type:
+                    raise ValueError(
+                        f"Use {agent} directly for a Git commit. {local.agent_type} installs releases only."
+                    )
+                commits[local.name, agent] = source
+        return commits
 
     @staticmethod
     def _resources_server_reference(server_config: DictConfig) -> Optional[DictConfig]:
@@ -2368,6 +2382,7 @@ Set the keys individually, in a config or as overrides, e.g.:
 
         # Set up exporters and log config. This must happen at the very last step.
         if not parse_config.offline and not parse_config.skip_exporters:  # pragma: no cover
+            self.requested_harness_commits(global_config_dict)
             setup_exporters(global_config_dict)
 
         return global_config_dict

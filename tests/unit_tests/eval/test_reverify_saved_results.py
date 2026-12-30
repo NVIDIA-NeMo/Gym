@@ -671,6 +671,9 @@ class _Collection:
     def __init__(self, order: list, error: BaseException | None = None):
         self.order, self.error = order, error
 
+    def validate_resume_for_rejudge(self, config):
+        self.order.append("validate")
+
     async def run_from_config(self, config):
         self.order.append("collect")
         if self.error is not None:
@@ -691,7 +694,7 @@ def test_a_resumed_run_reverifies_its_saved_answers_before_its_policy_work(tmp_p
     )
     resumed = SimpleNamespace(resume_from_cache=True, require_complete=True)
     eval_cli._collect_and_rejudge(_Collection(order), resumed, {}, output)
-    assert order == [("reverify", False), "collect", ("reverify", True)]
+    assert order == ["validate", ("reverify", False), "collect", ("reverify", True)]
 
     order.clear()
     fresh = SimpleNamespace(resume_from_cache=False, require_complete=True)
