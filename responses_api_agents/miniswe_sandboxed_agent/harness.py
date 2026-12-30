@@ -21,6 +21,7 @@ from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
     HARNESS_TERMINATION_UNCONFIRMED,
+    MODEL_REQUEST_ERROR,
     PROVIDER_STATUS_UNAVAILABLE,
     FailureBoundary,
     FailureReportRow,
@@ -48,6 +49,8 @@ from responses_api_agents.miniswe_sandboxed_agent.bootstrap import bootstrap_ass
 
 
 LOGGER = logging.getLogger(__name__)
+# mini-SWE's exit status is the class of the exception that ended it. These are LiteLLM's for a model server's failure.
+_MODEL_SERVER_ERRORS = {"InternalServerError": 500, "BadGatewayError": 502, "ServiceUnavailableError": 503}
 
 
 def responses_input(messages):
@@ -492,6 +495,16 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                 termination = HarnessOutcome(
                     reason="infrastructure_error", detail=status or "mini-SWE produced no trajectory"
                 )
+                if status in _MODEL_SERVER_ERRORS and cleanup_termination is None:
+                    execution_failure = NgFailureEvent(
+                        boundary=FailureBoundary.AGENT,
+                        failure_kind=MODEL_REQUEST_ERROR,
+                        failure_reason="The model server failed while mini-SWE was working",
+                        exception_type=status,
+                        http_status=_MODEL_SERVER_ERRORS[status],
+                        operation="harness.run",
+                        stage="agent",
+                    )
         # The sandbox gave no command status until the provider's recovery deadline, while mini-SWE was working: it
         # records an exit status whenever its loop ends, a model-server error included. Without a saved trajectory it
         # may never have started. Any other failed request (credentials, protocol, one timeout) is no such evidence.

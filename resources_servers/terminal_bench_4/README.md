@@ -79,6 +79,12 @@ run's attempt limit; use it only when the cause is known to be infrastructure. E
 failed attempt is a row in the run's `*_failures.jsonl`, and `_ng_attempt_index` on a
 trial's row counts the attempts before it, from 0.
 
+When an HTTP 500, 502 or 503 reply from the model server ends mini-SWE's run, the grade of
+what the agent left does not count: the trial records `failure_kind: model_request_error`
+and `evaluation_completed: false`, and runs again up to the run's attempt limit. A request
+that the model server refused (4xx) or that timed out keeps its existing handling, and so
+does a run whose processes could not be confirmed stopped.
+
 An agent whose process was killed before it finished (`termination.reason:
 killed`) also records a completed `reward: 0.0` without starting a verifier, with
 `verifier_result.source` set to `agent_killed`. Once the process is gone, a kill by

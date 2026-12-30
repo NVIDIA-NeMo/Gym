@@ -369,7 +369,8 @@ async def test_unconfirmed_process_cleanup_is_a_typed_harness_failure(tmp_path, 
         # A submission or a run without a native final status is not settled while its processes may live.
         assert outcome.reason == "infrastructure_error"
     if cleanup == "confirmed":
-        assert FailureReportRow.EVENTS not in row
+        events = [(e["failure_kind"], e["http_status"]) for e in row.get(FailureReportRow.EVENTS, {}).values()]
+        assert events == ([("model_request_error", 503)] if final == "no_native_final" else [])
         assert not (outcome.detail or "").startswith("Process cleanup failed")
         return
     (event,) = row[FailureReportRow.EVENTS].values()
