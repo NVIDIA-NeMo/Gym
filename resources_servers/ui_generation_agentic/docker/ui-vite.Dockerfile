@@ -123,7 +123,6 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "react-hook-form": "^7.61.1",
     "react-hot-toast": "^2.5.2",
     "react-icons": "^5.5.0",
-    "react-leaflet": "^5.0.0",
     "react-markdown": "^10.1.0",
     "react-masonry-css": "^1.0.16",
     "react-responsive": "^10.0.1",
