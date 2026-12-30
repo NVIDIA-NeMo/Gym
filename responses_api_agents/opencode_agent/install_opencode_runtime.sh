@@ -83,6 +83,7 @@ else
 fi
 mkdir -p "$runtime/home" "$runtime/cache" "$runtime/data" "$runtime/config"
 export HOME="$runtime/home" XDG_CACHE_HOME="$runtime/cache" XDG_DATA_HOME="$runtime/data" XDG_CONFIG_HOME="$runtime/config"
+cached=false
 if [ -n "$source_binary" ]; then
   [ -n "$source_sha256" ] || { echo 'A preinstalled OpenCode binary requires its SHA-256' >&2; exit 1; }
   # Publish a verified new inode so active sessions can keep executing the old one.
@@ -93,7 +94,7 @@ if [ -n "$source_binary" ]; then
   digest=$(sha256sum "$staged")
   if [ "${digest%% *}" != "$source_sha256" ]; then
     echo 'OpenCode executable digest mismatch' >&2
-    exit 1
+    exit 3
   fi
   chmod 755 "$staged"
   # The probe must exit successfully as well as print the exact version.
@@ -103,10 +104,10 @@ if [ -n "$source_binary" ]; then
   fi
   mv -f "$staged" "$runtime/opencode"
   staged=
-fi
-cached=false
+  # The verified binary is in place. Never fall back to a same-version release.
+  cached=true
 # A cached binary must also exit successfully, not only print the version.
-if [ -x "$runtime/opencode" ] && actual=$("$runtime/opencode" --version) && is_requested_version "$actual"; then
+elif [ -x "$runtime/opencode" ] && actual=$("$runtime/opencode" --version) && is_requested_version "$actual"; then
   cached=true
 fi
 expected_digest=

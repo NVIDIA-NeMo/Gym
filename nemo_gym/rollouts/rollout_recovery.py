@@ -1632,6 +1632,7 @@ def validate_resume(
     materialized_path: Path,
     *,
     allow_unsafe: bool = False,
+    read_only: bool = False,
 ) -> RunManifest | None:
     """Reject unknown or incompatible saved work before any output is modified.
 
@@ -1639,7 +1640,8 @@ def validate_resume(
     difference only in operational settings (timeouts, retries, transport, ports, concurrency, health, paths,
     tracking) resumes, with a warning and a line in the resume-drift journal; a difference in a semantic setting
     (dataset, task limits, repeats, agent and model identity, sampling, judge and grading) refuses and names it. A
-    manifest saved without that identity can only be compared by digest, as before.
+    manifest saved without that identity can only be compared by digest, as before. A read-only check before
+    re-judgment leaves identity backfill and drift reporting to the collector that accepts the resume.
 
     ``allow_unsafe`` is an explicit compatibility escape hatch for legacy artifacts or
     deliberate identity overrides. Unsupported/corrupt manifests remain errors.
@@ -1687,7 +1689,10 @@ def validate_resume(
                 operational_drift = list(
                     _LEGACY_CONFIG_DIGESTS.get(current.config_digest, {}).get(saved.config_digest, ())
                 )
-            elif (
+        if not mismatches and current is not None:
+            if read_only:
+                return saved
+            if (
                 current.config_digest == saved.config_digest
                 and current.config_digest in _CONFIG_IDENTITIES
                 and not config_identity_path_for(path).exists()
@@ -1696,7 +1701,6 @@ def validate_resume(
                 atomic_write_json(
                     config_identity_path_for(path), _CONFIG_IDENTITIES[current.config_digest], mode=0o600
                 )
-        if not mismatches:
             if operational_drift or resume_drift_path_for(path).exists():
                 # Once a run has drifted, every later resume adds a line, so the last one is the latest resume's.
                 _record_resume_drift(path, saved, current, operational_drift)
