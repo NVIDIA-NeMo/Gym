@@ -54,12 +54,28 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Bytes of one service's output kept in a rollout row, half from its start and half from its end. A design that prints
+# in a loop can write hundreds of megabytes before the timeout.
+SAVED_OUTPUT_BYTES = 1_000_000
+
+
+def _saved_output(text: str) -> str:
+    """The start and the end of a long output, with the number of bytes left out between them."""
+    data = text.encode("utf-8", errors="replace")
+    omitted = len(data) - SAVED_OUTPUT_BYTES
+    if omitted <= 0:
+        return text
+    half = SAVED_OUTPUT_BYTES // 2
+    start = data[:half].decode("utf-8", errors="ignore")
+    end = data[-half:].decode("utf-8", errors="ignore")
+    return f"{start}\n[... {omitted} bytes omitted ...]\n{end}"
+
 
 class CVDPInfrastructureError(SandboxVerificationError):
     """Verification did not produce a trustworthy task outcome."""
 
     def __init__(self, message: str, *, failure_kind: str = VERIFIER_ERROR) -> None:
-        super().__init__(failure_kind, message)
+        super().__init__(failure_kind, _saved_output(message))
 
 
 def _safe_workspace_path(workdir: Path, rel: str) -> Optional[Path]:
@@ -515,7 +531,9 @@ class TestbenchRunner:
                         hand_off=index < len(services) - 1,
                         **service_kwargs,
                     )
-                    service_results.append({"service": service, "exit_code": exit_code, "stderr": output})
+                    service_results.append(
+                        {"service": service, "exit_code": exit_code, "stderr": _saved_output(output)}
+                    )
                     if exit_code != 0:
                         break
             finally:

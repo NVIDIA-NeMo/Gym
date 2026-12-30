@@ -314,6 +314,10 @@ Besides the overall `mean/reward`, the aggregate metrics report the mean reward 
 server forwards `/aggregate_metrics` to this resources server, so both the simple and the sandboxed-harness variants
 report them.
 
+The harness output in a rollout row (`container_stderr` and `container_services`) is limited to 1 MB per service. A
+longer output keeps its first and last 500 kB, with the number of omitted bytes between them. The grade comes from the
+harness's exit code and does not read this text.
+
 ### Step 3 — Generate report
 
 The report requires measured rollouts and rejects masked or explicitly incomplete
