@@ -97,7 +97,7 @@ Each JSONL row contains:
 | `verbosity_acceptance_rate` | Fraction of valid lmarena_v3 responses accepted by reference-length style control. |
 | `max_token_reached_rate` | Fraction of lmarena_v3 responses that generated to the policy output limit. They receive score 0 and do not count as rollout failures. |
 | `context_window_exceeded_rate` | Fraction of lmarena_v3 policy requests where prompt tokens plus requested output exceeded the model context window. They receive score 0 and do not count as rollout failures. |
-| `answer_too_long_for_judge_rate` | Fraction of responses scored zero without a judge call because of `judge_max_answer_tokens` (see below). They do not count as rollout failures. |
+| `answer_too_long_for_judge_rate` | Fraction of responses scored zero because the judge refused them as too long for its context window (see below). They do not count as rollout failures. |
 | `rollout_failure_rate` | Fraction of main-output rows excluded because judgments were missing or unparseable, including judge games with no verdict. Scoring fails when it exceeds `max_rollout_failure_rate` (1% for LMArena, 5% for Vision Arena). Judge call outages are not counted here: they go to the failures sidecar, not the main metrics. |
 | `response_tokens/*`, `reasoning_tokens/*` | Response and reasoning length statistics. |
 | `arena/*`, `taxonomy-language/*`, `taxonomy-task-type/*` | Prompt count and ON/OFF scores for slices with at least 50 prompts. |
@@ -108,7 +108,7 @@ A judge game without a verdict (output cut at its token cap, blocked by the prov
 
 `lmarena_v3` keeps the judge score when `0.5 < response length / reference length < 1.75`; otherwise it assigns zero. The reference length is the median length from reference models. For short references (at most 100 tokens), responses from 0 to 175 tokens are accepted.
 
-A response over that length limit that also has more than `judge_max_answer_tokens` tokens (200,000 for `lmarena_v3` and `lmarena_v4`, unset elsewhere) is not sent to the judge, which may not be able to read it. It scores zero in `win_rate`, as any response over the limit does, and also in `win_rate_no_SC` and `mean/reward`. The row is marked `answer_too_long_for_judge`.
+When the judge refuses a request because it does not fit its context window, a response over that length limit scores zero in `win_rate`, as any response over the limit does, and also in `win_rate_no_SC` and `mean/reward`. The row is marked `answer_too_long_for_judge`. Any other failed judge call, and a refusal of a response within the limit, leaves the row to be judged again.
 
 `lmarena_v2` instead uses fixed Bradley-Terry style coefficients and excludes `[[BB]]` from its `win_rate*` metrics.
 
