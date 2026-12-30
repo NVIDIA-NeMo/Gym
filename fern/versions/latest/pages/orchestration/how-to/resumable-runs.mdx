@@ -53,6 +53,39 @@ What the next job does with the previous job's state:
 
 Preemption and node failure count against `max_retries`; `max_retries: 0` admits no retry after either. Scheduler allocation timeouts retain the planned-segment behavior, bounded by `max_walltime`. Unknown elapsed time cannot grant a fresh allowance. A generic `FAILED` state can represent invalid configuration or an application failure; the chain never classifies it as infrastructure failure from its exit code or log text. Saved-evidence recovery remains subject to the checks below.
 
+## Read continuation evidence on CPUs
+
+For large managed rollout histories, set `cpu_admission` to parse saved evidence on CPUs before the next GPU
+allocation. This is optional; leave it unset to keep the existing path without needing a CPU partition.
+
+```yaml
+driver:
+  benchmarks:
+    gpqa:
+      resumable:
+        cpu_admission:
+          partition: cpu
+          qos: cpu-normal
+          memory: 32G  # required; example only, size for your workload
+          walltime: "08:00:00"
+          cpus: 1
+```
+
+Choose a partition/QoS your account can use. `memory` has no default and is total memory for the CPU node;
+size it for installation and scanning with headroom. `cpus` defaults to one; extra cores do not automatically
+parallelize the scanner.
+
+The GPU successor becomes eligible only after CPU preparation succeeds. Result validation and retry/attempt
+budgets are unchanged; CPU time is bounded by `cpu_admission.walltime` separately from the work chain's
+`max_walltime`. GPU admission still performs full byte-hash verification, so some startup I/O remains.
+
+Check `logs/admission-<job ID>.err` if preparation fails; the GPU successor will not start. Changed evidence
+also stops continuation. Neither failure falls back to parsing on GPUs; inspect the saved run before recovery.
+
+Requires a managed Store and a driver runtime containing this feature. This applies to automatic continuation,
+not the caller-side scan in `gym eval resubmit --recover`. Existing scripts need explicit re-rendering through
+the supported recovery/repin workflow.
+
 ## What gets resumed
 
 Submit adds `resume_from_cache: true` to the benchmark's `run` overrides unless you set it yourself. On the first job there is no cache and it starts fresh; on later jobs `gym eval run` reuses what was already collected. All jobs of a chain share one benchmark directory, so rollouts accumulate in the same `artifacts/` files, and each job's logs are kept separately because their file names include the Slurm job ID.
