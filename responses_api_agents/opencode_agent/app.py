@@ -984,9 +984,9 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # leaves a missing rg to the installer's package install (or to sandbox_ripgrep_download, which also turns this off).
     sandbox_ripgrep_upload: bool = True
     # Sandbox sessions only. How long one search of OpenCode's grep or glob tool may run. OpenCode waits for rg without
-    # a limit, so one search of a huge or stuck mount otherwise uses up the rollout. A search stopped here is a tool
-    # error the model reads and goes on from. The rg the model runs in its shell is not limited. Null: no limit.
-    search_timeout_seconds: int | None = Field(default=120, gt=0)
+    # a limit, so one search of a huge or stuck mount can use up the rollout. A search stopped here is a tool error
+    # the model reads and goes on from. The rg the model runs in its shell is not limited. Null: no limit.
+    search_timeout_seconds: int | None = Field(default=None, gt=0)
     sandbox_plugin_dependencies_path: str | None = None
     sandbox_plugin_dependencies_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
     # Sandbox sessions only. Instead of that archive, an absolute sandbox folder holding the npm tarballs of the

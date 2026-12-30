@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from responses_api_agents.opencode_agent import app
 from responses_api_agents.opencode_agent.observability import opencode_tool_outcome
@@ -135,20 +136,25 @@ async def test_a_session_runs_opencode_with_the_limited_rg(setup):
     assert launch_config(sandbox)[0]["setup"].endswith(f"PATH={limited}:$PATH\n")
 
 
-async def test_no_limit_leaves_the_session_as_it_was(setup):
+async def test_without_the_option_a_session_runs_as_if_it_did_not_exist(setup):
+    """The shipped config, which the benchmarks inherit, leaves the option unset."""
+    shipped = yaml.safe_load(Path(app.__file__).with_name("configs").joinpath("opencode_agent.yaml").read_text())
+    assert shipped["opencode_agent"]["responses_api_agents"]["opencode_agent"]["search_timeout_seconds"] is None
     agent, sandbox = setup
-    agent.config.search_timeout_seconds = None
+    assert agent.config.search_timeout_seconds is None
+    agent.config.sandbox_path_prefix = ["/tools/bin"]
     events = record(sandbox)
     response, _ = await episode(agent, sandbox)
     assert response.status == "completed"
     assert not any("limited" in event for event in events)
-    assert "limited-ripgrep" not in launch_config(sandbox)[0]["setup"]
+    assert launch_config(sandbox)[0]["setup"].endswith("PATH=/tools/bin:$PATH\n")
 
 
 async def test_the_limit_never_hides_an_rg_that_opencode_would_download(setup, caplog):
     """An rg on PATH with nothing to run would keep OpenCode from downloading one, so every search would fail."""
     agent, sandbox = setup
     agent.config.sandbox_ripgrep_download = True
+    agent.config.search_timeout_seconds = 120
 
     async def no_rg(command, **_):
         return result(app._RIPGREP_MISSING)

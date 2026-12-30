@@ -939,8 +939,7 @@ async def test_path_prefix_reaches_the_installer_and_every_opencode_process(setu
     response, closed = await episode(agent, sandbox)
     assert response.status == "completed"
     assert shlex.split(events[index(events, "install_opencode_runtime.sh")])[-2] == prefix
-    launch_prefix = shlex.quote(f"{sandbox.directory}/limited-ripgrep:{prefix}")
-    assert f"PATH={launch_prefix}:$PATH\n" in launch_config(sandbox)[0]["setup"]
+    assert f"PATH={shlex.quote(prefix)}:$PATH\n" in launch_config(sandbox)[0]["setup"]
     for marker in (IMPORT, EXPORT_SESSION):
         assert f"PATH={shlex.quote(prefix)}:$PATH\n" in events[index(events, marker)], marker
     assert not any("python" in event for event in events)
