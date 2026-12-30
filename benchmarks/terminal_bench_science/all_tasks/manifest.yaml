@@ -6,10 +6,11 @@ integration_profile: custom-gym-agent-loop
 domain: coding
 description: The pinned 70-task Terminal-Bench-Science v0.1 dataset run on the terminal_bench_4 resources server,
   which owns each task sandbox and the separate no-network official verifier; the default config runs the Codex CLI
-  in the task sandbox. Scored separately from terminal_bench_science, the Harbor route. It covers all 70 tasks, where
-  Harbor returns rewards for at most 67, and it scores a verifier timeout as 0, where Harbor keeps a valid reward
-  written before the timeout. Only the miniswe_legacy_agent run preset, over the /run relay, scores a killed agent run
-  as 0 without verifying it; Harbor and the Codex config verify it.
+  in the task sandbox, and miniswe_lent.yaml runs mini-SWE 3.1.0 there. Scored separately from
+  terminal_bench_science, the Harbor route. It covers all 70 tasks, where Harbor returns rewards for at most 67, and
+  it scores a verifier timeout as 0, where Harbor keeps a valid reward written before the timeout. Only the
+  miniswe_legacy_agent run preset, over the /run relay, scores a killed agent run as 0 without verifying it; Harbor
+  and the other configs verify it.
 modality:
 - text
 licensing: Apache-2.0

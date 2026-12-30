@@ -77,6 +77,8 @@ must keep the older adapter until they have a supported migration path.
 - Terminal-Bench-Science v0.1 Harbor task folders (after `gym dataset pull terminal_bench_science`), in the sandbox
   the Harbor environment server lends. Its three Compose tasks this route does not support must be excluded from the
   run.
+- Terminal-Bench-Science v0.1 on the `terminal_bench_4` resources server
+  (`benchmarks/terminal_bench_science/miniswe_lent.yaml`), which lends the sandbox of all 70 tasks.
 - `example_single_tool_call` behind `single_agent_turn_legacy` with `resources_tool_transports: [mcp]`, in a sandbox
   the agent starts.
 

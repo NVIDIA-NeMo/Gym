@@ -31,7 +31,7 @@ from nemo_gym.agents import (
 )
 from nemo_gym.agents.utils.model_sidecar import ModelSidecar, ModelSidecarError
 from nemo_gym.client import ServerClient
-from nemo_gym.config import GlobalConfigDictParser
+from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.core import EpisodeId, NeMoGymResponseCreateParamsNonStreaming, TaskId
 from nemo_gym.data.tasks.harbor import HarborMCPServer
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
@@ -591,6 +591,39 @@ def test_harbor_presets_apply_the_served_window_only_to_the_harness(agent, bench
     assert overlay["environment"]["timeout"] == 30
     assert overlay["model"]["context_window"] == 65536
     assert "context_window" not in overlay["model"]["model_kwargs"]
+
+
+def test_terminal_bench_science_lent_preset_runs_mini_swe_on_the_resources_servers_tasks(agent) -> None:
+    benchmark = Path(__file__).resolve().parents[3] / "benchmarks" / "terminal_bench_science"
+    policy = GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT
+    settings = {"config_paths": [str(benchmark / "miniswe_lent.yaml")], "miniswe_context_window": 65536}
+    composed = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=OmegaConf.merge(policy, settings, {"tbsci_max_steps": 1000}),
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+        )
+    )
+    # Only the pairing's own servers run, not the templates it inherits from.
+    assert not {"mini_swe_agent", "single_agent_turn_legacy", "terminal_bench_science"} & composed.keys()
+    pairing = composed.terminal_bench_science_miniswe_lent.environment_servers.single_agent_turn_legacy
+    resources = composed[pairing.resources_server.name].resources_servers.terminal_bench_4
+    harness = composed[pairing.agent_server.name].responses_api_agents.mini_swe_agent
+
+    assert harness.resources_server.name == pairing.resources_server.name
+    assert "opensandbox" in composed[resources.sandbox_provider_ref]
+    # The all_tasks rows: every task, with its instruction as the prompt.
+    [dataset] = resources.datasets
+    declared = OmegaConf.load(benchmark / "all_tasks" / "manifest.yaml").datasets[0]
+    assert {key: dataset[key] for key in declared} == declared
+    assert len(json.loads((benchmark / "manifest.json").read_text())["tasks"]) == 70
+
+    agent.config = MiniSWEAgentConfig(name=pairing.agent_server.name, **OmegaConf.to_container(harness, resolve=True))
+    overlay = agent._activation_payload(state_for(agent), body(), timeout=60)["config"]
+    assert overlay["agent"] == {"step_limit": 1000, "cost_limit": 0, "context": {"context_class": "compact"}}
+    assert overlay["environment"]["timeout"] == 30
+    assert overlay["model"]["context_window"] == 65536
 
 
 def test_full_history_needs_no_window_and_invalid_windows_are_rejected(agent) -> None:
