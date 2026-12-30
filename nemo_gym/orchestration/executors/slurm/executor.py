@@ -32,7 +32,7 @@ from typing import Any
 import yaml
 
 from nemo_gym import __version__
-from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME
+from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME, JOB_SCRIPT_FILENAME
 from nemo_gym.eval.recovery.evidence import (
     CollectedEvidence,
 )
@@ -77,6 +77,7 @@ from nemo_gym.orchestration.executors.slurm.scheduler import (
 from nemo_gym.orchestration.executors.slurm.script import (
     _resolve_env,
     build_sbatch_script,
+    planned_directories,
     planned_log_sources,
 )
 from nemo_gym.orchestration.executors.slurm_control import parse_terminate_output, render_terminate_script
@@ -211,7 +212,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                 output = conn.run(
                     submission_env
                     + token_export
-                    + [_sbatch_command(name, remote_run_dir / name / "job.sh") for name in benchmark_names]
+                    + [_sbatch_command(name, remote_run_dir / name / JOB_SCRIPT_FILENAME) for name in benchmark_names]
                 )
                 record = self._build_record(
                     cluster,
@@ -222,6 +223,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                     benchmark_names,
                     output,
                     planned_log_sources(config, compute),
+                    config,
                 )
                 record.environment = self.submission_environment(
                     config,
@@ -369,6 +371,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         benchmark_names: list[str],
         output: str,
         log_sources: list[LogSource],
+        config: SubmitConfig,
     ) -> SubmissionRecord:
         results = _parse_sbatch_results(output)
         benchmarks = []
@@ -377,13 +380,15 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
             # the shell died before reaching it, or the transport truncated. That
             # is a failure, not a success with a missing id.
             job_id, error = results.get(name, (None, "sbatch produced no result for this benchmark"))
+            job_dir = remote_run_dir / name
             benchmarks.append(
                 BenchmarkJob(
                     benchmark=name,
-                    job_dir=str(remote_run_dir / name),
+                    job_dir=str(job_dir),
                     job_id=job_id,
                     error=error,
                     log_sources=log_sources,
+                    **planned_directories(config, name, job_dir),
                 )
             )
         return SubmissionRecord(
@@ -426,7 +431,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
             for directory in (bench_dir, bench_dir / LOGS_DIRNAME, bench_dir / ARTIFACTS_DIRNAME):
                 directory.chmod(0o755)
             script = build_sbatch_script(config, name, benchmark, compute, remote_run_dir / name)
-            job_script = bench_dir / "job.sh"
+            job_script = bench_dir / JOB_SCRIPT_FILENAME
             job_script.write_text(script)
             job_script.chmod(0o600)
             if otel_active(config):

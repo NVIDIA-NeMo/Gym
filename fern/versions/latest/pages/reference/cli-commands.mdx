@@ -1182,9 +1182,13 @@ gym eval export mlflow \
 
 #### Exporting to EvalRDL
 
-`evalrdl` uploads one run: the whole directory the rollouts file is in. Everything there is part of the upload (the
-rollouts and their sidecars, health reports, model-call captures and any benchmark-specific files), and nothing is copied
-or picked out, so keep each run in a directory of its own (the export is refused when the directory holds another
+`evalrdl` uploads one run: the whole directory the rollouts file is in. For a submitted job that is the benchmark's
+directory, which also holds telemetry, logs and other exports. Everything there is part of the upload (the
+rollouts and their sidecars, health reports, model-call captures and any benchmark-specific files), except a submitted
+job's Slurm scripts: any file outside its `artifacts` and `model-calls` that starts as a batch script. These belong to
+the job and are owner-only. To leave them out, the export hard-links the other files into a temporary directory beside the run;
+an account that may not write there copies them to its own temporary directory, which `TMPDIR` sets. The SDK also writes a
+compressed archive of the run to the temporary directory. Keep each run in a directory of its own (the export is refused when the directory holds another
 rollouts file, because EvalRDL would read both as one run). The run still needs `<stem>_aggregate_metrics.json` and
 `<stem>_resolved_config.yaml` there, like the `mlflow` and `wandb` exporters. The `evalrdl` SDK is installed into the
 exporter's own virtual environment, so it never enters Gym's environment. The SDK is served by the EvalRDL
@@ -1199,6 +1203,7 @@ service stops accepting an old client, the export fails and names the environmen
 | Setting | Description |
 | --- | --- |
 | `+rollouts_jsonl_fpath=PATH` | The run's rollouts JSONL. |
+| `+run_dir=PATH` | Directory to upload. It must contain the rollouts file. For a submitted job it defaults to the benchmark's directory and cannot go above it, to keep the submission configuration and other benchmarks out of the upload. Slurm job scripts are excluded. For a local run the default is the directory containing the rollouts file. |
 | `+label=TEXT` | Label for the uploaded run. |
 | `+tags=[a,b]` | Tags for the uploaded run. |
 | `+meta.KEY=VALUE` | Extra metadata for the uploaded run. |
