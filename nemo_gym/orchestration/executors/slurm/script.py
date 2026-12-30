@@ -1725,12 +1725,14 @@ def build_sbatch_script(
             ref=gi.ref if gi else None,
             prepare_cmd=None,
             command=f"python -c {shlex.quote(admission_python)} {shlex.quote(str(remote_bench_dir))} "
-            # The configured cap: the reader adds the recorded extension itself.
-            f'{resume.max_retries} {cap} "$GYM_PREVIOUS_EXIT_CODE" "$GYM_PREVIOUS_JOB_ID" "$GYM_PREVIOUS_STATE"'
+            # The cap comes from the prologue: the configured one, or one more for a preemption that spends no retry.
+            # The reader adds the recorded extension itself.
+            f'"$GYM_MAX_INFRA_RETRIES" {cap} "$GYM_PREVIOUS_EXIT_CODE" "$GYM_PREVIOUS_JOB_ID" "$GYM_PREVIOUS_STATE"'
             + (f" {shlex.quote(json.dumps(policy, sort_keys=True))}" if policy is not None else ""),
         )
         admission_command = (
-            f'{driver_env_prefix}GYM_PREVIOUS_STATE="$_prev_state" GYM_PREVIOUS_JOB_ID="$_prev_slurm_job_id" GYM_PREVIOUS_EXIT_CODE="$_gym_exit_code" srun --overlap --nodes=1 --ntasks=1 '
+            f'{driver_env_prefix}GYM_MAX_INFRA_RETRIES="$_gym_reader_max_retries" '
+            f'GYM_PREVIOUS_STATE="$_prev_state" GYM_PREVIOUS_JOB_ID="$_prev_slurm_job_id" GYM_PREVIOUS_EXIT_CODE="$_gym_exit_code" srun --overlap --nodes=1 --ntasks=1 '
             f"--no-container-mount-home{driver_mounts_flag} --account={shlex.quote(compute.account)} "
             f"--container-image={shlex.quote(config.driver.container)} {admission_entrypoint}"
         )

@@ -147,7 +147,8 @@ sentinel (`afterany`), then reads its predecessor's final state:
 | Predecessor ended | The chain |
 | --- | --- |
 | `TIMEOUT` | Continues from the saved rows, within `max_walltime`. A rollout in flight when an allocation ends is rerun from the start: the first such end of an in-flight rollout is free; from the second end on, each one charges the affected rows one attempt (`rollout_allocation_ended`, evaluation-side, counted in health; retried under the attempt cap, and final at it). The Store cannot tell a walltime cut from a preemption or a node failure, so the rule covers any ended allocation. |
-| `PREEMPTED`, `NODE_FAIL`, `BOOT_FAIL` | Retries, spending one of `max_retries`. |
+| `PREEMPTED` | Continues from the saved rows, within `max_walltime`. A job that added no row to `rollouts.jsonl` spends one of `max_retries`; one that added a row spends none. With `max_retries: 0` every preemption spends a retry, so the chain stops. |
+| `NODE_FAIL`, `BOOT_FAIL` | Retries, spending one of `max_retries`. |
 | `COMPLETED` | Ends. The job that finishes the run cancels the follow-up and sentinel it queued itself and journals both in `chain-end-journal.jsonl`. The sentinel its predecessor queued for it is not cancelled: it starts once the job ends and exits with nothing to do. |
 | `FAILED` | The saved evidence decides: a driver that exited 75 (unfinished work) after saving progress continues as after a `TIMEOUT`; a retryable saved failure spends one of `max_retries`; anything else stops. |
 | `CANCELLED`, `OUT_OF_MEMORY`, `DEADLINE`, unknown accounting | Stops. A segment the scheduler requeued has unknown elapsed time and stops this way. |
@@ -283,9 +284,10 @@ still there after the segment ended), `retry-extension-journal.jsonl`; in `artif
 `rollouts_failures.jsonl`, `rollouts_materialized_inputs.jsonl`, `rollouts_coverage.json`,
 `rollouts_aggregate_metrics.json`, `quality_summary.json` and `rollouts_mlflow_export_done`. Read them;
 never edit or delete them. The run directory also holds chain bookkeeping (`chain-end-journal.jsonl`,
-`.gym_accumulated_walltime`, `.gym_infra_retries`, `.gym_rows_at_start.<job id>`, `.gym_walltime_before.<job id>`):
-read it, do not edit it. `quality_summary.json` and `rollouts_aggregate_metrics.json` are written readable by the
-submitting user only (mode 0600) in the runs read: as another user, say they are unreadable rather than absent.
+`.gym_accumulated_walltime`, `.gym_infra_retries`, `.gym_rows_at_start.<job id>`, `.gym_results_at_start.<job id>`,
+`.gym_walltime_before.<job id>`): read it, do not edit it. `quality_summary.json` and
+`rollouts_aggregate_metrics.json` are written readable by the submitting user only (mode 0600) in the runs read: as
+another user, say they are unreadable rather than absent.
 
 ## 4. Act on the decision
 
@@ -333,10 +335,10 @@ segment walltime (`compute.cluster.walltime`) must exceed the longest single tas
 segments restart the same task every time, and chaining more of them repeats the same work.
 
 Three limits, each counting something different: the **chain cap** (`max_walltime`, summed over
-segments) is raised with `--max-walltime`; the **infra-retry budget** (preemptions, node failures) with
-`--extend-retries`; the **per-row attempt cap** (`NEMO_GYM_MAX_ROLLOUT_ATTEMPTS`, default 3, read from the
-environment of the process that runs `sbatch`, recorded in the manifest as `max_rollout_attempts`) with
-`--extend-attempts`. A cut that ends an allocation while a row is in flight charges that row an attempt
+segments) is raised with `--max-walltime`; the **infra-retry budget** (node failures, preemptions without a
+saved result) with `--extend-retries`; the **per-row attempt cap** (`NEMO_GYM_MAX_ROLLOUT_ATTEMPTS`, default 3,
+read from the environment of the process that runs `sbatch`, recorded in the manifest as `max_rollout_attempts`)
+with `--extend-attempts`. A cut that ends an allocation while a row is in flight charges that row an attempt
 (except the first), so a long task spanning several segments can reach the cap with no model failure:
 such a row is masked, never scored as the model's, and a resubmit does not revive it. `--max-walltime`
 takes `--walltime-reason`; `--extend-retries` and `--extend-attempts` take none, and their journal line
@@ -365,9 +367,9 @@ Retries happen in three layers before a failure reaches you: **in a call** (the 
 HTTP 429, 502, 503, 504, 520, 404, 408 and 500; the judge client 408, 429, any 5xx, a timeout or a lost
 connection, three attempts in all; the sandbox client 408, 409, 425, 429 and the 5xx codes); **in a run**
 (a resumed segment dispatches every unsettled identity again, within the attempt cap); **in the chain**
-(`PREEMPTED`, `NODE_FAIL` and `BOOT_FAIL` spend an infra retry, `TIMEOUT` continues, `FAILED` goes by its
-saved evidence (section 2), `OUT_OF_MEMORY`, `DEADLINE` and `CANCELLED` stop it; `--recover` is the way on
-and dispatches only the missing and retriable identities).
+(`NODE_FAIL`, `BOOT_FAIL` and a `PREEMPTED` job that saved no result spend an infra retry, `TIMEOUT` and any other
+`PREEMPTED` job continue, `FAILED` goes by its saved evidence (section 2), `OUT_OF_MEMORY`, `DEADLINE` and
+`CANCELLED` stop it; `--recover` is the way on and dispatches only the missing and retriable identities).
 
 - **A judge failure** (`judge_failed`) or a verify call lost in transport is re-verified from its saved
   answer, never regenerated, and is never the model's zero: it is masked, out of the score, counted on the

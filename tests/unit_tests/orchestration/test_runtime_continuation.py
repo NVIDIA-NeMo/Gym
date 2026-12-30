@@ -16,7 +16,7 @@ from nemo_gym.orchestration.executors.slurm.script import build_sbatch_script
 from nemo_gym.rollouts.rollout_recovery import RunManifest
 from nemo_gym.rollouts.rollout_store import RolloutStore
 from tests.helpers.recovery_store_runs import save_store_run
-from tests.unit_tests.orchestration.test_resume_script import _run_prologue
+from tests.unit_tests.orchestration.test_resume_script import _results_at_start, _run_prologue
 from tests.unit_tests.rollouts.test_rollout_recovery import runner_config as runner_config
 
 
@@ -121,9 +121,8 @@ def test_mixed_saved_judge_and_missing_resumes_the_missing_work(tmp_path):
     assert "REACHED_WORK" in result.stdout
 
 
-def test_generated_container_command_invokes_preinstalled_reader_before_services(tmp_path, monkeypatch):
-    monkeypatch.setenv("SLURM_JOB_ID", "100")
-    save_store_run(tmp_path, "missing", n=2)
+def _generated_reader(tmp_path) -> tuple[str, str]:
+    """The generated job script and its reader command, with only the srun/container transport substituted."""
     config = SubmitConfig.model_validate(
         {
             "services": {},
@@ -136,8 +135,8 @@ def test_generated_container_command_invokes_preinstalled_reader_before_services
     script = build_sbatch_script(config, "task", bench, config.compute["cluster"], tmp_path)
     start = script.index("_gym_admission_output=$(") + len("_gym_admission_output=$(")
     command = script[start : script.index(") || _gym_stop_incomplete", start)]
-    # The generated command and entrypoint are unchanged. Only srun/container transport is substituted;
-    # this process is the preinstalled Gym image boundary and imports the candidate source.
+    # The generated command and entrypoint are unchanged: this process is the preinstalled Gym image boundary and
+    # imports the candidate source.
     stub = tmp_path / "srun-stub"
     stub.write_text(
         "#!/bin/bash\nwhile [[ $1 == --* ]]; do shift; done\nexport PATH="
@@ -147,7 +146,13 @@ def test_generated_container_command_invokes_preinstalled_reader_before_services
         + '\nexec "$@"\n'
     )
     stub.chmod(0o755)
-    command = command.replace(" srun ", f" {shlex.quote(str(stub))} ", 1)
+    return script, command.replace(" srun ", f" {shlex.quote(str(stub))} ", 1)
+
+
+def test_generated_container_command_invokes_preinstalled_reader_before_services(tmp_path, monkeypatch):
+    monkeypatch.setenv("SLURM_JOB_ID", "100")
+    save_store_run(tmp_path, "missing", n=2)
+    script, command = _generated_reader(tmp_path)
     result = _run_prologue(
         tmp_path, ResumeConfig(max_retries=3), "FAILED", exit_code="75:0", admission_command=command
     )
@@ -155,6 +160,17 @@ def test_generated_container_command_invokes_preinstalled_reader_before_services
     assert not (tmp_path / ".gym_infra_retries").exists()
     assert "--container-image=installed-gym:test" in script
     assert "--container-mounts=" in command
+
+
+def test_generated_reader_admits_a_preempted_run_that_saved_results_with_every_retry_spent(tmp_path, monkeypatch):
+    monkeypatch.setenv("SLURM_JOB_ID", "100")
+    save_store_run(tmp_path, "missing", n=2)
+    _results_at_start(tmp_path, "100", 0)
+    (tmp_path / ".gym_infra_retries").write_text("3\n")
+    _, command = _generated_reader(tmp_path)
+    result = _run_prologue(tmp_path, ResumeConfig(max_retries=3), "PREEMPTED", admission_command=command)
+    assert "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    assert (tmp_path / ".gym_infra_retries").read_text() == "3\n"
 
 
 def test_exit75_without_installed_runtime_cannot_authorize_work(tmp_path):

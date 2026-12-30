@@ -246,7 +246,7 @@ Submit sets a few defaults on `run` that you can override:
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `max_retries` | `3` | How many times a non-timeout failure is resubmitted, so a broken benchmark does not requeue forever. |
+| `max_retries` | `3` | How many times a non-timeout failure is resubmitted, so a broken benchmark does not requeue forever. A preemption after the job saved a result does not count, unless the value is `0`. |
 | `max_walltime` | `null` | Cap on the chain's total accumulated walltime as a Slurm-style duration (`MM`, `MM:SS`, `HH:MM:SS`, `D-HH`, `D-HH:MM`, `D-HH:MM:SS`). `null` means no cap. |
 
 Asking for `resumable` on an executor that does not support it is an error rather than a silent no-op.

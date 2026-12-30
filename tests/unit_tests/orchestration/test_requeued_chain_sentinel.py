@@ -33,7 +33,7 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
     render_resume_prologue,
 )
 from tests.helpers.recovery_cut_runs import _cut_run, _digests
-from tests.unit_tests.orchestration.test_resume_script import _run_prologue, _sbatch_calls
+from tests.unit_tests.orchestration.test_resume_script import _results_at_start, _run_prologue, _sbatch_calls
 
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
@@ -81,6 +81,29 @@ def _sentinel(job: Path, resume: ResumeConfig = _RESUME, *, parent: str = "100",
         prev_job_id=parent,
         extra_env={"GYM_FOLLOWUP_SENTINEL": followup, "FAKE_FOLLOWUP": followup, "FAKE_FOLLOWUP_ELAPSED": "16"},
     )
+
+
+def _second_requeue(job: Path, *, retries: int, results_at_start: int | None = None) -> None:
+    """100's requeue was reconciled before and the chain went on; 102 ran the Store (3 results) and was requeued."""
+    _requeued_chain(
+        job,
+        _TWICE_REQUEUED,
+        chain="100\n101\n102\n103\n",
+        allocation="102",
+        followup="103",
+        stored_walltime=15030,
+        retries=retries,
+    )
+    if results_at_start is not None:
+        _results_at_start(job, "102", results_at_start)
+
+
+def _run_queued_recovery(job: Path) -> str:
+    """Start the recovery the sentinel queued, with the variables sbatch passed on: it reaches the work."""
+    queued = dict(line.split("=", 1) for line in (job / "queued_job_env").read_text().splitlines())
+    result = _run_prologue(job, _RESUME, None, job_id="999", extra_env=queued)
+    assert result.returncode == 0 and "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    return result.stdout
 
 
 def _chain_polls(job: Path) -> int:
@@ -170,17 +193,62 @@ def test_a_last_incarnation_still_requeued_does_not_settle(tmp_path):
     _assert_stopped_as_before(tmp_path, before)
 
 
+def test_a_preempted_job_that_saved_results_continues_with_every_retry_spent(tmp_path):
+    _second_requeue(tmp_path, retries=3, results_at_start=1)
+
+    result = _sentinel(tmp_path, parent="102", followup="103")
+
+    assert result.returncode == 0 and len(_sbatch_calls(tmp_path)) == 1, result.stdout + result.stderr
+    assert "spends no infra retry (3 of 3 used)" in _run_queued_recovery(tmp_path)
+    assert (tmp_path / ".gym_infra_retries").read_text() == "3\n"
+    # The follow-up that the recovery queued is an ordinary hop again.
+    assert (tmp_path / "queued_job_env").read_text() == ""
+
+
+@pytest.mark.parametrize("results_at_start", [3, None], ids=["saved-nothing", "no-record"])
+def test_a_preempted_job_not_known_to_have_saved_a_result_spends_a_retry(tmp_path, results_at_start):
+    _second_requeue(tmp_path, retries=1, results_at_start=results_at_start)
+
+    result = _sentinel(tmp_path, parent="102", followup="103")
+
+    assert result.returncode == 0 and len(_sbatch_calls(tmp_path)) == 1, result.stdout + result.stderr
+    _run_queued_recovery(tmp_path)
+    assert (tmp_path / ".gym_infra_retries").read_text() == "2\n"
+
+
+def test_a_preempted_job_that_saved_nothing_stops_the_chain_once_every_retry_is_spent(tmp_path):
+    _second_requeue(tmp_path, retries=3, results_at_start=3)
+    before = _budget_files(tmp_path)
+
+    result = _sentinel(tmp_path, parent="102", followup="103")
+
+    assert result.returncode == 0 and "the stored infra-retry budget is used (3 of 3)" in result.stdout
+    _assert_stopped_as_before(tmp_path, before)
+
+
+@pytest.mark.parametrize(
+    ("accounting", "stored_walltime"),
+    [
+        ("100|NODE_FAIL|15000|0\n100|FAILED|14|1\n777|FAILED|16|0\n", None),
+        ("100|REQUEUED|15000|0\n100|FAILED|14|1\n777|FAILED|16|0\n", None),
+        # 100 was preempted, and then its follow-up was requeued for another cause.
+        ("100|PREEMPTED|15000|0\n100|FAILED|14|1\n777|REQUEUED|36|0\n777|FAILED|14|1\n", 15014),
+    ],
+    ids=["node-failure", "manual-requeue", "requeued-follow-up"],
+)
+def test_a_requeue_for_another_cause_spends_a_retry_whatever_the_job_saved(tmp_path, accounting, stored_walltime):
+    _requeued_chain(tmp_path, accounting, stored_walltime=stored_walltime)
+    _results_at_start(tmp_path, "100", 0)
+
+    result = _sentinel(tmp_path)
+
+    assert result.returncode == 0 and len(_sbatch_calls(tmp_path)) == 1, result.stdout + result.stderr
+    _run_queued_recovery(tmp_path)
+    assert (tmp_path / ".gym_infra_retries").read_text() == "1\n"
+
+
 def test_a_second_requeue_is_reconciled_from_every_allocation(tmp_path):
-    # 100's requeue was reconciled before and the chain went on; 102 ran the Store and was requeued.
-    _requeued_chain(
-        tmp_path,
-        _TWICE_REQUEUED,
-        chain="100\n101\n102\n103\n",
-        allocation="102",
-        followup="103",
-        stored_walltime=15030,
-        retries=1,
-    )
+    _second_requeue(tmp_path, retries=1)
 
     result = _sentinel(tmp_path, parent="102", followup="103")
 

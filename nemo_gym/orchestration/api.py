@@ -493,10 +493,11 @@ ComputeConfig = Annotated[
 
 
 class ResumeConfig(_StrictModel):
-    # Infrastructure retries the chain admits, at most this many: preemption, node failure and boot failure, or a
-    # retry the saved evidence names after another stop. A generic FAILED, an out-of-memory kill or a deadline stops
-    # the chain instead.
-    # Scheduler TIMEOUT continues planned segments within max_walltime; it is not a model timeout.
+    # Infrastructure retries the chain admits, at most this many: node failure, boot failure and a preemption that
+    # saved no result, or a retry the saved evidence names after another stop. A generic FAILED, an out-of-memory
+    # kill or a deadline stops the chain instead.
+    # Scheduler TIMEOUT continues planned segments within max_walltime; it is not a model timeout. So does a
+    # preemption after the job saved a result, unless max_retries is 0.
     max_retries: int = Field(default=3, ge=0)
     # Optional cap on the chain's total accumulated walltime, as a Slurm-style
     # duration string (e.g. "48:00:00"). None means resume until max_retries is
