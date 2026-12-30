@@ -426,7 +426,7 @@ def judge_job_config(
     the policy's dropped pool, is set to ``DROPPED_POOL_HOST`` in the driver's env, so the run's arguments compose and
     any call to those hosts fails at once; a value the run's driver env sets wins."""
     original = config.driver.benchmarks[benchmark]
-    bench = original.model_copy(update={"run": {}, "command": command, "resumable": False})
+    bench = original.model_copy(update={"run": {}, "deferred_hosts": [], "command": command, "resumable": False})
     install = config.driver.gym_install
     if gym_ref is not None and install is not None:
         install = install.model_copy(update={"ref": gym_ref})
