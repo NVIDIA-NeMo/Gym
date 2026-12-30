@@ -245,7 +245,8 @@ def _observe(
     if acct_error:
         return ObservedStatus(state=JobState.UNKNOWN, detail=f"sacct failed: {acct_error}", job_id=newest, **common)
     said = None
-    if ref.job.job_id is None and ref.job.error:
+    # A job with an id was queued after whatever the record says went wrong, so the old error does not describe it.
+    if ref.job.job_id is None and ref.job.error and not job_ids:
         if not is_sbatch_unanswered(ref.job.error):
             return ObservedStatus(state=JobState.FAILED, detail=ref.job.error, **common)
         said = ref.job.error

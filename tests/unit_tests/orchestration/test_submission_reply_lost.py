@@ -461,6 +461,23 @@ def test_a_resubmit_adds_its_answer_to_the_earlier_ones(
         assert [(job.state, job.job_id) for job in found.jobs] == [(JobState.SUCCEEDED, "4201")]
 
 
+def test_a_recorded_refusal_does_not_describe_a_job_queued_later(
+    tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REFUSE", "Invalid qos")
+    record = api.submit(_config(tmp_path, "gsm8k"))
+    monkeypatch.delenv("REFUSE")
+    # The resubmit's reply is lost, so the record keeps the refusal and only the cluster has the new id.
+    script = Path(record.run_dir) / "gsm8k" / "job.sh"
+    LocalConnection().run([_sbatch_command("gsm8k", script, keep_answer=True)])
+    _finish(cluster)
+    (tmp_path / "bin" / "sacct").write_text("#!/bin/bash\n")
+
+    (found,) = api.status([record.gym_job_id])
+
+    assert [(job.state, job.job_id) for job in found.jobs] == [(JobState.UNKNOWN, "4201")]
+
+
 def test_a_resubmitted_job_with_a_lower_id_is_the_newest(
     tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
