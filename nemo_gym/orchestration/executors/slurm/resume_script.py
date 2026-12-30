@@ -826,7 +826,7 @@ if [[ "$_gym_needs_retry" == 1 && $_retries -ge $_gym_max_retries ]]; then
     _gym_stop_incomplete "Infra retry limit ($_gym_max_retries) reached. Stopping."
 fi
 {max_walltime_check}
-# Counting the results can take as long as its bound, so every stop that does not depend on them comes first.
+# Counting the results can take as long as its bound, so the stops above, which need no count, come first.
 if [[ "$_prev_state" == PREEMPTED ]] && ! _gym_continue_uncharged "$_prev_slurm_job_id"; then
     _gym_needs_retry=1
     (( _retries < _gym_max_retries )) || _gym_stop_incomplete "Infra retry limit ($_gym_max_retries) reached. Stopping."
