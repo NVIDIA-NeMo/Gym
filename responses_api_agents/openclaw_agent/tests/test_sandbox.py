@@ -366,10 +366,6 @@ def test_http_sandbox_flow_runs_openclaw_in_borrowed_sandbox(setup, model_timeou
                 "supportsUsageInStreaming": True,
                 "requiresReasoningContentOnAssistantMessages": True,
             }
-            assert (
-                models["models"]["providers"]["nemo"]["baseUrl"]
-                == f"http://model.example:9000/ng-rollout/openclaw-smoke-a2{capture_suffix}/v1"
-            )
             assert models["plugins"] == {
                 "enabled": True,
                 "allow": ["nemo-gym"],
@@ -380,6 +376,13 @@ def test_http_sandbox_flow_runs_openclaw_in_borrowed_sandbox(setup, model_timeou
             assert closed.status_code == 200, closed.text
             observations = closed.json()["agent_observations"]
             assert observations["source"] == "openclaw"
+            instance = observations["records"][0]["agent_instance"]
+            assert instance.startswith("openclaw.")
+            route = capture_suffix or f"/ng-agent-instance/{instance}"
+            assert (
+                models["models"]["providers"]["nemo"]["baseUrl"]
+                == f"http://model.example:9000/ng-rollout/openclaw-smoke-a2{route}/v1"
+            )
             assert "no_sandbox_runtime" not in [gap["code"] for gap in observations["gaps"]]
             # Interrupted auxiliary calls need not persist a compaction event,
             # so a plain transcript cannot establish full usage coverage either.
@@ -711,6 +714,7 @@ def test_default_config_unseeded_responses_run_local_cli(setup, path: str) -> No
     agent, sandbox = setup
     config = OmegaConf.load(Path(__file__).parents[1] / "configs/openclaw_agent.yaml")
     config.policy_model_name = "local-model"
+    agent.server_client.global_config_dict["policy_model"] = agent.server_client.global_config_dict["policy"]
     agent.config = OpenClawAgentConfig.model_validate(
         OmegaConf.to_container(config.openclaw_agent.responses_api_agents.openclaw_agent, resolve=True)
         | {"host": "localhost", "port": 8001, "name": "openclaw"}
@@ -745,7 +749,12 @@ def test_default_config_unseeded_responses_run_local_cli(setup, path: str) -> No
     assert response.json()["usage"]["total_tokens"] == 5
     local.assert_awaited_once()
     assert local.call_args.args == ("task", "")
-    assert local.call_args.kwargs["rollout_id"] == ("local-smoke" if "ng-rollout" in path else None)
+    if "ng-rollout" in path:
+        instance = response.json()["_ng_agent_observations"]["records"][0]["agent_instance"]
+        url = local.call_args.kwargs["model_base_url"]
+        assert url.endswith(f"/ng-rollout/local-smoke/ng-agent-instance/{instance}/v1")
+    else:
+        assert "_ng_agent_observations" not in response.json()
     provider.assert_not_called()
     sandbox.launch.assert_not_awaited()
 
@@ -1451,11 +1460,15 @@ async def test_two_sessions_keep_workspaces_model_routes_and_observations_separa
     assert result2.output[-1].content[0].text == "Second result"
     assert first.directory != second.directory
     assert created1.agent_session_id != created2.agent_session_id
-    for sandbox, route in [(first, "openclaw-smoke-a2"), (second, "second-a2")]:
+    instances = set()
+    for sandbox, route, session in [(first, "openclaw-smoke-a2", created1), (second, "second-a2", created2)]:
         config = json.loads(sandbox.files[f"{sandbox.directory}/home/.openclaw/openclaw.json"])
         provider = config["models"]["providers"]["nemo"]
-        assert provider["baseUrl"].endswith(f"/ng-rollout/{route}/v1")
+        instance = agent._require_agent_session(session.agent_session_id).observations.records[0].agent_instance
+        instances.add(instance)
+        assert provider["baseUrl"].endswith(f"/ng-rollout/{route}/ng-agent-instance/{instance}/v1")
         assert provider["headers"]["x-session-id"] == sandbox.directory.rsplit("/", 1)[-1]
+    assert len(instances) == 2
     await agent.close_agent_session(request1, AgentCloseSessionRequest(**close_body(created1.agent_session_id)))
     await agent.close_agent_session(
         request2, AgentCloseSessionRequest(agent_session_id=created2.agent_session_id, episode_id=seed2.episode_id)

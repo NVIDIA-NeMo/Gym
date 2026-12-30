@@ -455,29 +455,30 @@ class TestBuildOpenclawConfig:
         assert cfg["extra"] == {"k": "v"}
         assert cfg["gateway"]["mode"] == "local"
 
-    def test_model_server_replaces_provider_base_url_for_rollout(self) -> None:
+    async def test_local_model_url_matches_each_invocation_on_the_same_rollout(self, tmp_path: Path) -> None:
         agent = _make_agent(
-            model_server=ModelServerRef(type="responses_api_models", name="policy"),
+            model_server=ModelServerRef(type="responses_api_models", name="policy"), workspace_root=str(tmp_path)
         )
-        with patch.object(
-            OpenClawAgent,
-            "resolve_model_base_url",
-            return_value="http://policy/ng-rollout/7-2/v1",
-        ):
-            cfg = agent._build_openclaw_config({}, "7-2")
+        agent.server_client.global_config_dict = {"policy": {"responses_api_models": {"openai_model": {}}}}
+        agent.server_client._build_server_base_url.return_value = "http://policy"
+        urls = []
 
-        assert cfg["models"]["providers"]["nemo"]["baseUrl"] == "http://policy/ng-rollout/7-2/v1"
-
-    def test_responses_propagates_rollout_path(self) -> None:
-        agent = _make_agent()
-
-        async def run_openclaw(*args, **kwargs):
-            assert kwargs["rollout_id"] == "7-2"
-            return [], {"input_tokens": 0, "output_tokens": 0}, "model"
+        async def run_exec(cmd, *, cwd, env, timeout):
+            config = Path(env["HOME"]) / ".openclaw" / "openclaw.json"
+            if "onboard" in cmd:
+                config.parent.mkdir()
+                config.write_text("{}")
+            else:
+                urls.append(json.loads(config.read_text())["models"]["providers"]["nemo"]["baseUrl"])
+            return 0, "", ""
 
         request = MagicMock(path_params={"rollout_id": "7-2"})
-        with patch.object(agent, "_run_openclaw", run_openclaw):
-            response = asyncio.run(agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="solve")))
+        with patch.object(agent, "_run_exec", run_exec):
+            for _ in range(2):
+                response = await agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="solve"))
+                instance = response.model_dump()["_ng_agent_observations"]["records"][0]["agent_instance"]
+                assert urls[-1] == f"http://policy/ng-rollout/7-2/ng-agent-instance/{instance}/v1"
+        assert len(set(urls)) == 2
 
         # No cache reads were reported, so the response does not claim zero.
         assert response.usage.input_tokens_details.cached_tokens is None

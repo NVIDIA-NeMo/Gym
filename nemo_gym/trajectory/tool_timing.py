@@ -334,7 +334,6 @@ def normalize_tool_calls(
             "source_model_ref",
             "native_tool_call_id",
             "parent_span_id",
-            "failure_id",
         ):
             if getattr(existing, name) is None:
                 setattr(existing, name, getattr(tool, name))
@@ -346,6 +345,8 @@ def normalize_tool_calls(
             gap(tool, "tool_outcome_conflict")
         if existing.error_type is None and existing.status == tool.status:
             existing.error_type = tool.error_type
+        if existing.failure_id is None and existing.status == tool.status:
+            existing.failure_id = tool.failure_id
         if tool.output is not None and (advances or compatible):
             if advances or existing.output is None or existing.output == tool.output:
                 existing.output = tool.output
