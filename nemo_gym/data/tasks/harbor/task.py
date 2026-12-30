@@ -274,6 +274,8 @@ class HarborTask:
     python_verifier: Path | None = None
     # Harbor's seed trajectory, relative to the task folder, when the task ships one (see the class docstring).
     seed_trajectory: Path | None = None
+    # Original FROM reference when the task runs the image pinned by that record.
+    image_record_ref: str | None = None
 
     @property
     def needs_sandbox(self) -> bool:
@@ -564,6 +566,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
 
     environment = config.environment
     image = environment.docker_image
+    image_record_ref = None
     workdir = environment.workdir
     env = dict(environment.env)
     user: str | None = None
@@ -687,7 +690,9 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
                         entrypoint, entrypoint_user, entrypoint_workdir = base.entrypoint, base.user, base.workdir
                         image_healthcheck, image_shell = base.healthcheck, base.shell
             if resolved is not None:
-                image = image or pinned_image or resolved.image
+                if not image:
+                    image_record_ref = parsed.image
+                    image = pinned_image or resolved.image
                 # The FROM image's record only stands in for a WORKDIR the task starts without. A declared
                 # docker_image that runs as is keeps its own directory (the provider reports it) unless the
                 # Dockerfile sets one.
@@ -802,6 +807,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
         digest=digest,
         folder_digest=folder_digest,
         image=image,
+        image_record_ref=image_record_ref,
         workdir=workdir,
         env=env,
         user=user,

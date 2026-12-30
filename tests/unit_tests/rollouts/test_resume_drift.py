@@ -9,6 +9,7 @@ its digest keeps the earlier digest-and-alias rule.
 """
 
 import json
+import shutil
 import warnings
 from pathlib import Path
 
@@ -493,18 +494,17 @@ def base_record(**config: object) -> dict:
     }
 
 
-def prepared_harbor_config(root: Path, base: dict, output_root: Path) -> dict:
-    """The run config prepare writes into ``output_root`` for a dataset at ``root``: one task that declares a digest-pinned image beside a
-    pull-mode Dockerfile (``FROM python:3.12`` then ``WORKDIR project``), with ``base`` recorded for ``python:3.12``."""
-    folder = root / "demo"
+def write_harbor_task(folder: Path) -> Path:
     task = folder / "task-a"
     (task / "environment").mkdir(parents=True)
     (task / "tests").mkdir()
     (task / "task.toml").write_text(f'schema_version = "1.4"\n\n[environment]\ndocker_image = "{PINNED_TASK_IMAGE}"\n')
     (task / "instruction.md").write_text("Do the thing.\n")
     (task / "tests" / "test.sh").write_text("#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n")
-    (task / "environment" / "Dockerfile").write_text("FROM python:3.12\nWORKDIR project\n")
-    (folder / IMAGE_CONFIGS_FILE).write_text(json.dumps({"python:3.12": base}))
+    return task
+
+
+def prepared_harbor_config(folder: Path, output_root: Path) -> dict:
     prepared = prepare_target(str(folder), output_root=output_root, build=BuildOptions(enabled=False))
     agent = AgentSelection(output_root / "agent.yaml", "hermes_agent", "hermes_agent")
     config_path, _ = write_run_configs(prepared, agent, sandbox=None, benchmark_run=False)
@@ -514,10 +514,16 @@ def prepared_harbor_config(root: Path, base: dict, output_root: Path) -> dict:
 
 def test_a_moved_folder_resumes_the_same_environment_and_refuses_a_changed_launch_directory(tmp_path: Path) -> None:
     # Each job reads the dataset from a new checkout and writes into the same output folder.
-    out = tmp_path / "out"
-    saved = prepared_harbor_config(tmp_path / "a", base_record(WorkingDir="/a"), out)
-    same = prepared_harbor_config(tmp_path / "b", base_record(WorkingDir="/a"), out)
-    moved = prepared_harbor_config(tmp_path / "c", base_record(WorkingDir="/b"), out)
+    def prepare(checkout: str, workdir: str) -> dict:
+        folder = tmp_path / checkout / "demo"
+        task = write_harbor_task(folder)
+        (task / "environment" / "Dockerfile").write_text("FROM python:3.12\nWORKDIR project\n")
+        (folder / IMAGE_CONFIGS_FILE).write_text(json.dumps({"python:3.12": base_record(WorkingDir=workdir)}))
+        return prepared_harbor_config(folder, tmp_path / "out")
+
+    saved = prepare("a", "/a")
+    same = prepare("b", "/a")
+    moved = prepare("c", "/b")
     tasksets = [
         config["harbor_demo_environment"]["environment_servers"]["harbor"]["tasksets"]["demo"]
         for config in (saved, same, moved)
@@ -534,3 +540,67 @@ def test_a_moved_folder_resumes_the_same_environment_and_refuses_a_changed_launc
     # `WORKDIR project` now resolves to /b/project rather than /a/project.
     with pytest.raises(ConfigError, match=r"semantic settings differ: .*tasksets\.demo\.folder"):
         validate_resume(path, current_manifest(tmp_path, moved), materialized)
+
+
+def test_moved_folder_checks_the_record_for_a_dockerfile_only_image(tmp_path: Path) -> None:
+    def prepare(checkout: str, digest: str) -> dict:
+        folder = tmp_path / checkout / "demo"
+        task = write_harbor_task(folder)
+        (task / "task.toml").write_text('schema_version = "1.4"\n[environment]\n')
+        (task / "environment" / "Dockerfile").write_text("FROM python:3.12\n")
+        # The tag resolves to the same image index but the selected image config changed.
+        record = {**base_record(), "config_digest": "sha256:" + digest * 64}
+        (folder / IMAGE_CONFIGS_FILE).write_text(json.dumps({"python:3.12": record}))
+        return prepared_harbor_config(folder, tmp_path / "out")
+
+    saved = prepare("a", "c")
+    changed = prepare("b", "d")
+    path, materialized = saved_run(tmp_path, saved)
+    with pytest.raises(ConfigError, match="tasksets.demo.folder"):
+        validate_resume(path, current_manifest(tmp_path, changed), materialized)
+
+
+def write_compose_task(folder: Path) -> Path:
+    task = write_harbor_task(folder)
+    (task / "environment" / "docker-compose.yaml").write_text(
+        "services:\n  main: {}\n  worker:\n    image: python:3.12\n"
+    )
+    return task
+
+
+def test_moved_folder_compares_only_the_compose_reference_in_use(tmp_path: Path, fake_registry) -> None:
+    # Both tags name the same multi-platform image, but only python:3.12 is used by this service.
+    unused = {**base_record(WorkingDir="/other"), "architecture": "arm64", "config_digest": "sha256:" + "d" * 64}
+
+    def prepare(checkout: str, records: dict) -> dict:
+        folder = tmp_path / checkout / "demo"
+        write_compose_task(folder)
+        (folder / IMAGE_CONFIGS_FILE).write_text(json.dumps(records))
+        return prepared_harbor_config(folder, tmp_path / "out")
+
+    used = base_record(WorkingDir="/a")
+    saved = prepare("a", {"python:3.12": used, "python:latest": unused})
+    same = prepare("b", {"python:3.12": used})
+    changed = prepare("c", {"python:3.12": base_record(WorkingDir="/b"), "python:latest": unused})
+    path, materialized = saved_run(tmp_path, saved)
+    with pytest.warns(UserWarning, match="tasksets.demo.folder"):
+        assert validate_resume(path, current_manifest(tmp_path, same), materialized) is not None
+    with pytest.raises(ConfigError, match="tasksets.demo.folder"):
+        validate_resume(path, current_manifest(tmp_path, changed), materialized)
+
+
+def test_moved_folder_can_reuse_the_verifier_record_written_by_compose(tmp_path: Path, fake_registry) -> None:
+    folder = tmp_path / "a" / "demo"
+    task = write_compose_task(folder)
+    with (task / "task.toml").open("a") as config:
+        config.write(
+            '\n[verifier]\nenvironment_mode = "separate"\n[verifier.environment]\ndocker_image = "python:3.12"\n'
+        )
+
+    # The first prepare records the service image after discovering the verifier. Both runs start with that record.
+    saved = prepared_harbor_config(folder, tmp_path / "out")
+    copied = shutil.copytree(folder, tmp_path / "b" / "demo")
+    same = prepared_harbor_config(copied, tmp_path / "out")
+    path, materialized = saved_run(tmp_path, saved)
+    with pytest.warns(UserWarning, match="tasksets.demo.folder"):
+        assert validate_resume(path, current_manifest(tmp_path, same), materialized) is not None

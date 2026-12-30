@@ -460,7 +460,7 @@ def prepare_target(
     # Every distinct image a run starts, for pre-pulling onto the sandbox hosts before it: the task images, the
     # Compose sidecars' (as recorded, the pinned reference the sandbox gets) and the separate verifiers'.
     image_configs = read_image_configs(dataset_root)
-    pins = run_image_pins(tasks, image_configs, overlay=compose_overlay)
+    pins, references = _run_image_pins_and_references(tasks, image_configs, overlay=compose_overlay)
     built = {
         image
         for entry in read_built_images(dataset_root).values()
@@ -481,7 +481,7 @@ def prepare_target(
         skipped={task_id: str(error) for task_id, error in errors.items()},
         images=distinct,
         image_pins=pins,
-        image_identities=run_image_identities(tasks, image_configs, pins, built_images=built),
+        image_identities=run_image_identities(tasks, image_configs, references, built_images=built),
         dataset_digest=identity.digest,
         dataset_toml_digest=identity.dataset_toml_digest,
         dataset=dataset or GymDatasetConfig(),
@@ -798,7 +798,16 @@ def run_image_pins(
     verifier's (``steps.<name>.verifier``) and every Compose service's (``services.<name>``, the job-level
     ``overlay``'s services included), the last as the recorded configuration pins it (``compose-images.json``, what
     ``resolve_compose`` hands the sandbox), else as written when it has no record."""
+    pins, _ = _run_image_pins_and_references(tasks, image_configs, overlay=overlay)
+    return pins
+
+
+def _run_image_pins_and_references(
+    tasks: list[HarborTask], image_configs: Mapping[str, Any], *, overlay: HarborComposeOverlay | None
+) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+    """Return the pull targets and the original references used to look up each role's launch configuration."""
     pins: dict[str, dict[str, str]] = {}
+    references: dict[str, dict[str, str]] = {}
     for task in tasks:
         roles: dict[str, str] = {}
         if task.image:
@@ -822,6 +831,9 @@ def run_image_pins(
             and verifier_environment.docker_image
         ):
             roles["verifier.environment"] = verifier_environment.docker_image
+        references[task.task_id] = roles.copy()
+        if task.image_record_ref:
+            references[task.task_id]["task"] = task.image_record_ref
         document = load_compose_document(task, overlay=overlay)
         services = dict((document or {}).get("services") or {})
         if document is not None:
@@ -830,17 +842,19 @@ def run_image_pins(
         for name, service in services.items():
             reference = (service or {}).get("image")
             if reference:
+                # resolve_compose looks up the original reference. Different tags can share one index pin.
+                references[task.task_id][f"services.{name}"] = reference
                 record = image_configs.get(reference)
                 roles[f"services.{name}"] = (
                     str(record.get("image") or reference) if isinstance(record, dict) else reference
                 )
         pins[task.task_id] = roles
-    return pins
+    return pins, references
 
 
 # The task fields the loader resolves from the records next to the tasks, beside task.toml's own settings: the
 # Dockerfile's WORKDIR, ENV and USER against its base image's recorded configuration, and what Docker starts the
-# image with (entrypoint, healthcheck, shell, each separate verifier's image configuration).
+# image with (entrypoint, healthcheck, shell).
 LAUNCH_FIELDS = (
     "workdir",
     "env",
@@ -853,38 +867,32 @@ LAUNCH_FIELDS = (
     "entrypoint_workdir",
     "image_shell",
     "image_healthcheck",
-    "verifier_image_config",
 )
 
 
 def run_image_identities(
     tasks: list[HarborTask],
     image_configs: Mapping[str, Any],
-    image_pins: Mapping[str, Mapping[str, str]],
+    references: Mapping[str, Mapping[str, str]],
     *,
     built_images: Collection[str],
 ) -> dict[str, dict[str, Any]] | None:
-    """What each task starts with beyond the references of ``image_pins`` (:func:`run_image_pins`), which no task
+    """What each task starts with beyond the pull targets of :func:`run_image_pins`, which no task
     digest covers because it comes from the records next to the tasks (``compose-images.json``,
     ``built-images.json``), and a new checkout resolves them again: by task id, the settings the task resolved from
-    them (``launch``, :data:`LAUNCH_FIELDS`, each step's separate verifier image configuration included) and, by
-    role, each pinned image's recorded identity (``records``: its ``config_digest`` and configuration).
+    them (``launch``, :data:`LAUNCH_FIELDS`) and, by role, the final record for each original image reference
+    (``records``: its ``config_digest`` and configuration).
 
     ``None`` when the identity of an image prepare built (``built_images``) is not established: a tag without a
     registry digest whose record names no ``config_digest``. A resume then refuses a moved folder.
     """
-    by_pin = {
-        str(record["image"]): record
-        for record in image_configs.values()
-        if isinstance(record, dict) and record.get("image")
-    }
     identities: dict[str, dict[str, Any]] = {}
     for task in tasks:
         launch: dict[str, Any] = {name: getattr(task, name) for name in LAUNCH_FIELDS}
-        launch["steps"] = {turn.name: turn.verifier_image_config for turn in task.turns if turn.verifier_image_config}
+        # Discovery precedes Compose recording. The server loads verifier and step images from the final records.
         records: dict[str, dict[str, Any]] = {}
-        for role, image in (image_pins.get(task.task_id) or {}).items():
-            record = image_configs.get(image) or by_pin.get(image)
+        for role, image in references[task.task_id].items():
+            record = image_configs.get(image)
             config_digest = record.get("config_digest") if isinstance(record, dict) else None
             if image in built_images and "@" not in image and not config_digest:
                 return None

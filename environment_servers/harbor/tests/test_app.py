@@ -2819,6 +2819,26 @@ class TestComposeAndRouting:
         monkeypatch.setattr(server, "_create_verifier_sandbox", create_verifier)
         return server, task, compose, documents, verifier
 
+    def test_sidecar_user_comes_from_the_requested_tag_even_when_an_alias_shares_its_pin(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}}
+        )
+        server, task, _, _ = make_server(tmp_path, monkeypatch)
+        (task.path / "task.toml").write_text(COMPOSE_TOML)
+        (task.path / "environment" / "docker-compose.yaml").write_text(COMPOSE_YAML)
+        records = {
+            **IMAGE_CONFIGS,
+            "org/api:latest": {**IMAGE_CONFIGS["org/api:1"], "architecture": "arm64", "config": {"User": "1000"}},
+            "org/kafka:latest": {**IMAGE_CONFIGS["org/kafka:1"], "architecture": "arm64", "config": {}},
+        }
+        (task.path.parent / "compose-images.json").write_text(json.dumps(records))
+
+        services = server._compose_document(load_task(task.path))["services"]
+        # Only the selected Kafka image runs as a non-root user and needs host injection disabled.
+        assert "hosts" not in services["api"].get("x-sandbox", {})
+        assert services["kafka"]["x-sandbox"]["hosts"] == []
+        assert "user" not in services["kafka"]
+
     def test_compose_document_follows_the_requested_sandbox_platform(self, tmp_path, monkeypatch):
         """arm64 acceptance defect: a deployment asking for arm64 pods (``sandbox_provider_options.platform``)
         runs the arm64 images prepare built; the default deployment still runs amd64 ones and refuses the rest."""

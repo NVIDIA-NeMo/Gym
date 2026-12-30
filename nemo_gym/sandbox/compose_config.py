@@ -496,7 +496,7 @@ def non_root_sidecar_users(document: dict, image_configs: dict) -> dict[str, str
     for name, service in document["services"].items():
         if name == "main" or not isinstance(service, dict):
             continue
-        record = by_image.get(service.get("image")) or image_configs.get(service.get("image")) or {}
+        record = image_configs.get(service.get("image")) or by_image.get(service.get("image")) or {}
         user = str((record.get("config") or {}).get("User") or "")
         if user and user not in ("root", "0"):
             users[name] = user
@@ -519,18 +519,20 @@ def check_sidecar_extra_hosts(document: dict, image_configs: dict) -> None:
             )
 
 
-def adapt_non_root_sidecars(document: dict, image_configs: dict) -> dict:
+def adapt_non_root_sidecars(document: dict, image_configs: dict, *, source_document: dict | None = None) -> dict:
     """Keep a sidecar on its image's default non-root user without host-file injection.
 
     A non-root process cannot edit ``/etc/hosts``, so peer names are resolved into the
     environment variables that carry ``http://<service>`` URLs instead, and the explicit
     ``user`` copied from image metadata is dropped so the provider does not try to ``su``
     to the user it already runs as. Such a sidecar cannot take ``extra_hosts``
-    (:func:`check_sidecar_extra_hosts` raises first). Mutates and returns ``document``.
+    (:func:`check_sidecar_extra_hosts` raises first). Mutates and returns ``document``. Pass the pre-resolution
+    ``source_document`` to look up each selected tag even if other records share its pinned image.
     """
-    check_sidecar_extra_hosts(document, image_configs)
+    source = document if source_document is None else source_document
+    check_sidecar_extra_hosts(source, image_configs)
     services = document["services"]
-    for name in non_root_sidecar_users(document, image_configs):
+    for name in non_root_sidecar_users(source, image_configs):
         service = services[name]
         service.pop("user", None)
         peers = [key for key, value in (service.get("environment") or {}).items() if _peer_url(value, services)]
