@@ -84,7 +84,9 @@ Other harnesses that meet both conditions above, such as `claude_code_agent`, al
 harnesses with `allowed_agents` in its `dataset.toml`; `--allow-unsupported-pairing` waives the check. A task that
 declares its own MCP servers needs a harness that takes required MCP tool grants or reads the task's tool context,
 which `terminus_2_sandboxed_agent` does not; see
-[A task with its own MCP tool](/main/data/task-folders/task-folder-patterns#a-task-with-its-own-mcp-tool).
+[A task with its own MCP tool](/main/data/task-folders/task-folder-patterns#a-task-with-its-own-mcp-tool). A task
+with a `skills_dir` needs a harness that declares `supports_task_tool_context` or `supports_task_skills`, as
+`claude_code_agent` and `codex_agent` do; see [Agent Skills](/main/agent-server/agent-skills).
 
 ### A benchmark config that names a target
 
