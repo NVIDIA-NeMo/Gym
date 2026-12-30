@@ -131,6 +131,24 @@ class Projection:
         items.extend(self._mcp_items(lambda call: call.get("tool_call_id") not in owners))
         return items
 
+    @property
+    def last_response_id(self) -> str | None:
+        """The id of the last model call whose text or tool call is in ``output()``, or of the last call when none is.
+
+        Token capture ignores reasoning when it matches the end of ``output()`` to a call, so it does not count here.
+        A run that ends on a reply mini-SWE rejected without text therefore ends, for training, on the call before it.
+        """
+        ids = [
+            response.id
+            for index, response in enumerate(self.responses, start=1)
+            if index not in self.compactions
+            and any(
+                item.type != "reasoning" and (index not in self.rejected or item.type != "function_call")
+                for item in response.output
+            )
+        ] or [response.id for response in self.responses]
+        return ids[-1] if ids else None
+
     def _mcp_items(self, selected: Callable[[dict], bool]) -> list:
         items = []
         for number, call in enumerate(self.mcp_calls):

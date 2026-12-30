@@ -17,8 +17,10 @@ from nemo_gym.models.token_capture.staging.digest import (
     hash_token_ids,
 )
 from nemo_gym.models.token_capture.staging.rebuild import (
+    RebuildError,
     ReceiptVerificationError,
     verify_and_linearize,
+    verify_and_linearize_segments,
 )
 from nemo_gym.models.token_capture.staging.records import (
     CallRecord,
@@ -547,3 +549,67 @@ def test_a_finish_reason_disagreement_in_the_attribution_trail_withholds_the_ver
         assert row.incomplete_reason is None
     # A receipt without a trail, from a framework that records none, resolves as before.
     assert verify_and_linearize(receipt_for("main", None), snapshots).finish_reason_resolved is True
+
+
+def _compacted() -> tuple[RolloutReceipt, list[StagedCallBaseSnapshot]]:
+    """Three segments of two calls, each with a childless sibling the harness rejected. ``s0`` and ``s1`` summarize."""
+    snapshots = []
+    for number, (first, last) in enumerate([("a0", "s0"), ("a1", "s1"), ("a2", "end")]):
+        start = 100 * number
+        root = _snapshot(first, token_ids=[start, start + 1], masks=[0.0, 1.0], logprobs=[0.0, -0.1])
+        snapshots.append(root)
+        for offset, call_id in ((10, f"rejected{number}"), (20, last)):
+            snapshots.append(
+                _snapshot(
+                    call_id,
+                    parent_call_id=first,
+                    prev_len=2,
+                    token_ids=[start + offset, start + offset + 1],
+                    masks=[0.0, 1.0],
+                    logprobs=[0.0, -0.2],
+                    parent=root,
+                )
+            )
+    return _receipt(snapshots, terminal="end"), snapshots
+
+
+def test_a_compacted_rollout_yields_one_row_per_segment_in_order() -> None:
+    receipt, snapshots = _compacted()
+    rows = verify_and_linearize_segments(receipt, snapshots, summary_response_ids=["chatcmpl-s0", "chatcmpl-s1"])
+    assert [row.model_call_ids for row in rows] == [["a0", "s0"], ["a1", "s1"], ["a2", "end"]]
+    assert [row.token_ids for row in rows] == [[0, 1, 20, 21], [100, 101, 120, 121], [200, 201, 220, 221]]
+    assert rows[-1] == verify_and_linearize(receipt, snapshots)
+    assert verify_and_linearize_segments(receipt, snapshots, summary_response_ids=[]) == rows[-1:]
+
+
+def test_a_run_that_stopped_after_its_last_summary_trains_that_segment_once() -> None:
+    receipt, snapshots = _compacted()
+    # The terminal is a call before the summary, or the summary itself.
+    for terminal, last in (("a1", ["a1"]), ("s1", ["a1", "s1"])):
+        rows = verify_and_linearize_segments(
+            receipt.model_copy(update={"terminal_model_call_id": terminal}),
+            snapshots,
+            summary_response_ids=["chatcmpl-s0", "chatcmpl-s1"],
+        )
+        assert [row.model_call_ids for row in rows] == [["a0", "s0"], last]
+
+
+def test_segments_of_a_compacted_rollout_fail_closed() -> None:
+    receipt, snapshots = _compacted()
+    with pytest.raises(RebuildError, match="unresolved_summary"):
+        verify_and_linearize_segments(receipt, snapshots, summary_response_ids=["chatcmpl-gone"])
+    repeated = [row.model_copy(update={"response_id": "chatcmpl-s0"}) for row in receipt.manifest]
+    with pytest.raises(RebuildError, match="unresolved_summary"):
+        verify_and_linearize_segments(
+            receipt.model_copy(update={"manifest": repeated}), snapshots, summary_response_ids=["chatcmpl-s0"]
+        )
+    guessed = receipt.model_copy(update={"terminal_selection": "heuristic"})
+    with pytest.raises(RebuildError, match="ambiguous_terminal"):
+        verify_and_linearize_segments(guessed, snapshots, summary_response_ids=["chatcmpl-s0"])
+
+
+def test_only_the_last_segment_reports_a_finish_reason_disagreement() -> None:
+    receipt, snapshots = _compacted()
+    receipt = receipt.model_copy(update={"terminal_attribution_reason": "finish_reason_disagreement"})
+    rows = verify_and_linearize_segments(receipt, snapshots, summary_response_ids=["chatcmpl-s0", "chatcmpl-s1"])
+    assert [row.finish_reason_resolved for row in rows] == [True, True, False]

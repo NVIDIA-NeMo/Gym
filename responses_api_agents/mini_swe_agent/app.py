@@ -773,7 +773,9 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             raise RuntimeError(f"mini-SWE stopped with {exit_status}: {error[:2000]}")
 
         response = NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            # Token capture finds the end of the run by this id and by the last items of ``output``, so both must name
+            # the same call. The id also settles which of two calls came last when mini-SWE rejected one of them.
+            id=projection.last_response_id or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=self._model_name(),
             object="response",

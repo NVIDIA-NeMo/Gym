@@ -343,3 +343,25 @@ def test_no_trajectory_projects_to_nothing() -> None:
     projection = project(None, [])
 
     assert projection.responses == [] and projection.output() == [] and projection.usage is None
+
+
+def test_the_last_response_id_names_a_call_whose_items_reach_the_output() -> None:
+    """Token capture reads the end of the run from this id and from the last output item, so both must agree."""
+    trajectory = native_trajectory()
+    assert project(trajectory, []).last_response_id == "resp_2"
+
+    # A rejected reply that held only a call leaves nothing in the output.
+    only_a_call = model_response("resp_only_a_call", call_id="call_never_ran")
+    only_a_call["output"] = [item for item in only_a_call["output"] if item["type"] == "function_call"]
+    feedback = {"role": "user", "content": "format error", "extra": {"response": only_a_call}}
+    trajectory["messages"].append(feedback)
+    projection = project(trajectory, [])
+    assert projection.responses[-1].id == "resp_only_a_call"
+    assert projection.last_response_id == "resp_2"
+
+    # Nor does a reply of only reasoning count, which token capture cannot match.
+    only_a_call["output"] = [{"type": "reasoning", "id": "rs_1", "summary": []}]
+    assert project(trajectory, []).last_response_id == "resp_2"
+
+    assert project({"messages": [feedback]}, []).last_response_id == "resp_only_a_call"
+    assert project(None, []).last_response_id is None

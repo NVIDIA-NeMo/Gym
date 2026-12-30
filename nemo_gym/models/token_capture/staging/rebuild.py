@@ -427,6 +427,38 @@ def verify_and_linearize(
     )
 
 
+def verify_and_linearize_segments(
+    receipt: RolloutReceipt,
+    snapshots: Sequence[StagedCallBaseSnapshot],
+    *,
+    summary_response_ids: Sequence[str],
+) -> list[LinearizedRow]:
+    """Verify like ``verify_and_linearize`` and return one row per segment of a compacted rollout, in order.
+
+    A compaction replaces the conversation with a summary the model wrote, so the next call starts a new root that
+    shares no tokens with the calls before it. ``summary_response_ids`` names the calls that wrote the summaries, in
+    order: the ``model_calls`` of the agent's ``ContextCompactionObservation`` records whose outcome is ``completed``.
+    Each of those calls ends one row and the terminal call ends the last. When the run stopped before it continued from
+    its last summary, the terminal row already holds that segment and the summary ends no row. Any failure raises.
+    """
+    if summary_response_ids and receipt.terminal_selection == "heuristic":
+        # Parent links do not order the roots of different segments, so the terminal may be in any of them.
+        raise RebuildError("ambiguous_terminal", "a compacted rollout needs a terminal call the response names")
+    rows = [verify_and_linearize(receipt, snapshots)]
+    roots = {rows[0].model_call_ids[0]}
+    for response_id in reversed(summary_response_ids):
+        matches = [record.model_call_id for record in receipt.manifest if record.response_id == response_id]
+        if len(matches) != 1:
+            raise RebuildError("unresolved_summary", f"{len(matches)} captured calls have response id {response_id}")
+        # The attribution trail describes the terminal call only.
+        update = {"terminal_model_call_id": matches[0], "terminal_attribution_reason": None}
+        row = verify_and_linearize(receipt.model_copy(update=update), snapshots)
+        if row.model_call_ids[0] not in roots:
+            roots.add(row.model_call_ids[0])
+            rows.append(row)
+    return rows[::-1]
+
+
 def linearize(
     rollout_id: str,
     snapshots: list[StagedCallBaseSnapshot],

@@ -667,6 +667,8 @@ async def test_a_submitted_run_is_completed_with_usage_and_observations(agent) -
     assert response.usage.total_tokens == 45
     assert response.metadata["mini_swe_termination"] == "completed"
     assert response.metadata["harness_pid"] == "7"
+    # Token capture finds the end of the run by this id.
+    assert response.id == state.observations.records[0].model_calls[-1].response_id
     assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
     bundle = state.observations
     invocation, *tools, sandbox_record = bundle.records
@@ -674,6 +676,23 @@ async def test_a_submitted_run_is_completed_with_usage_and_observations(agent) -
     assert len(invocation.model_calls) == 3
     assert [tool.tool_call_id for tool in tools] == ["call_1", "call_2"]
     assert (sandbox_record.outcome, sandbox_record.exit_code, sandbox_record.error_type) == ("completed", 0, None)
+
+
+@pytest.mark.parametrize("ends_rejected", [False, True])
+async def test_a_run_with_a_rejected_reply_returns_the_id_of_its_last_model_call(agent, ends_rejected) -> None:
+    """A rejected reply and the call after it are siblings in token capture; the returned id says which came last."""
+    trajectory = native_trajectory()
+    if ends_rejected:
+        at = next(i for i, m in enumerate(trajectory["messages"]) if "response" in m.get("extra", {}))
+        del trajectory["messages"][at + 1 :]
+        trajectory["info"]["exit_status"] = "LimitsExceeded"
+    state = state_for(agent)
+    finish_run(state, trajectory=trajectory)
+
+    response = await agent._activate(state, body())
+
+    assert response.id == ("resp_rejected" if ends_rejected else "resp_2")
+    assert response.id == state.observations.records[0].model_calls[-1].response_id
 
 
 @pytest.mark.parametrize(
