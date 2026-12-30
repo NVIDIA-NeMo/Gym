@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# What `gym eval prepare` runs to write the ComputeEval task folders, for a launcher that starts from a clean Gym
+# checkout. The run itself is `gym eval run compute_eval ...`, which reads the folders (see README.md):
+#
+#   gym eval prepare --config benchmarks/compute_eval/prepare.yaml \
+#     ++prepare_script_args.image=<grader image> \
+#     ++prepare_script_args.gpu_compute_capability=9.0 ++prepare_script_args.datacenter_gpu=true
+config_paths:
+  - responses_api_agents/mini_swe_agent/configs/mini_swe_agent_sandboxed.yaml
+
+mini_swe_agent:
+  responses_api_agents:
+    mini_swe_agent:
+      datasets:
+        # prepare.py exports the task folders into environments/harbor/compute_eval and lists them in this file.
+        # It runs in this folder's locked environment, which pins compute-eval.
+        - name: compute_eval
+          taskset: compute_eval
+          type: benchmark
+          jsonl_fpath: benchmarks/compute_eval/data/tasks.jsonl
+          prepare_script: benchmarks/compute_eval/prepare.py
+          prepare_project: benchmarks/compute_eval
+          prompt_config: null
+          num_repeats: 1

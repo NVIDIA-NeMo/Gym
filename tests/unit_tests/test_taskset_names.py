@@ -45,6 +45,7 @@ _SUITE = "a suite: its config only combines other entries' configs, whose datase
 # longer needed fails the check.
 UNNAMED_MANIFESTS = {
     "agentic_if_realworld": _INCLUDED,
+    "compute_eval": _TASK_FOLDERS,
     "example_single_tool_call": _INCLUDED,
     "litmus-bench": _SUITE,
     "mm_coding_single": _INCLUDED,

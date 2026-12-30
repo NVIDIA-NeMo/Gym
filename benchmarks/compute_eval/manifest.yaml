@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: compute_eval
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-agent-loop
+domain: coding
+description: The 591 CUDA coding problems of ComputeEval release 2026-2 as Harbor task folders, run through the
+  Harbor environment server and graded by compute-eval's hidden tests in a separate GPU sandbox.
+modality:
+- text
+licensing: LicenseRef-NVIDIA-Evaluation
+authors:
+- NVIDIA Corporation
+maintainers:
+- christiancosgrove
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+- tool_and_computer_use/file_operations
+- tool_and_computer_use/multi_step_tool_use
+- coding
+- coding/code_generation
+- coding/debugging_and_testing
+- coding/systems_coding
+domains:
+- computer_science
+primary_metric: mean/reward
+requirements:
+  gpu: true
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+config_path: config.yaml
+harbor_target: compute_eval
+resources_server: null
+agent_server: mini_swe_agent
+datasets: []
+model_server: policy_model
+canonical_split: full
+prompt_source: agent
+adopted_from:
+  source: https://huggingface.co/datasets/nvidia/compute-eval
+  ref: aa0a36ec78820e7d1574b7ec8a21551f39ee5753  # pragma: allowlist secret
+  reconciled: '2026-12-22'
+lifecycle: active

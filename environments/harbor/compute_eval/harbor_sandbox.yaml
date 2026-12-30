@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Deployment overlay for ComputeEval on the Harbor task shape (the generic `harbor` environment server).
+# Pass it after `--sandbox opensandbox`:
+#
+#   gym eval run compute_eval --agent mini_swe_agent/mini_swe_agent_sandboxed \
+#     --sandbox opensandbox --config environments/harbor/compute_eval/harbor_sandbox.yaml ...
+#
+# Every ComputeEval task declares `gpus = 1` (agent and separate verifier), so every sandbox routes to the
+# `sandbox_gpu` block. It reuses the shipped OpenSandbox block, metadata included; a deployment whose GPU pool
+# has its own endpoint, key or metadata overrides `sandbox_gpu` here or in env.yaml.
+#
+# This file holds only what any GPU pool needs. Settings that belong to one pool (labels that size a sandbox or
+# leave out a shared mount, registry credentials) go in `sandbox.default_metadata` and `sandbox.opensandbox` of
+# your env.yaml; the `sandbox_gpu` block below picks them up. See README.md, "Pool settings".
+#
+# The status-poll cadence is Terminal Bench 4's (see environments/harbor/terminal_bench_4/harbor_sandbox.yaml):
+# a run holds at most a few hundred sandboxes, not the ~1,500 the shipped 30 s cap is tuned for.
+#
+# A shared GPU pool is often full. The shipped limits (10 create retries, 900 s to become ready) then drop tasks
+# that only had to queue for a GPU. Here a sandbox may wait up to an hour for one (sandbox_ready_timeout_s, below)
+# and a refused create is retried up to 200 times. create.timeout_s covers the create request (1200 s) plus that
+# hour, with some slack.
+sandbox:
+  opensandbox:
+    create:
+      timeout_s: 4900
+      retries: 200
+    operations:
+      background_poll_initial_s: 0.25
+      background_poll_interval_s: 2.0
+
+sandbox_gpu:
+  default_metadata: ${sandbox.default_metadata}
+  opensandbox: ${sandbox.opensandbox}
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      gpu_sandbox_provider: sandbox_gpu
+      # Wait up to an hour for a GPU sandbox to become ready (see the note on create above).
+      sandbox_ready_timeout_s: 3600
+      # No open internet for the agent or the grader: the hidden tests and baseline solutions of
+      # nvidia/compute-eval are public on Hugging Face. Only the host the model server listens on stays
+      # reachable (`compute_eval_model_host`, below), which a harness in the sandbox calls for the model.
+      # mini_swe_agent needs nothing else: the agent server uploads its runtime. A harness that installs itself
+      # inside the sandbox adds its hosts here.
+      sandbox_provider_options:
+        network_policy:
+          defaultAction: deny
+          egress:
+            - {action: allow, target: "${compute_eval_model_host}"}
+
+# The address a sandbox calls the model server on: an explicit `default_host`, else the host Gym gave the policy
+# model server. `use_absolute_ip` sets only that host and leaves `default_host` unset, so a rule that read
+# `default_host` alone allowed 127.0.0.1 and cut the agent off from the model. One entry per model server type.
+compute_eval_model_host: ${oc.select:default_host,${oc.select:policy_model.responses_api_models.vllm_model.host,${oc.select:policy_model.responses_api_models.openai_model.host,${oc.select:policy_model.responses_api_models.inference_provider.host,${oc.select:policy_model.responses_api_models.local_vllm_model.host,${oc.select:policy_model.responses_api_models.local_vllm_model_proxy.host,${oc.select:policy_model.responses_api_models.litellm_model.host,${oc.select:policy_model.responses_api_models.azure_openai_model.host,${oc.select:policy_model.responses_api_models.switchyard_model.host,${oc.select:policy_model.responses_api_models.genrm_model.host,${oc.select:policy_model.responses_api_models.mm_aegis_model.host,${oc.select:policy_model.responses_api_models.base_model.host,127.0.0.1}}}}}}}}}}}}

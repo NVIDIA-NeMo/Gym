@@ -171,6 +171,14 @@ loader and the hint block (`eval/tasks/summarization.py`, `eval/tasks/diagnosis.
 SQLite database. Each file names its source and its changes. The database itself is downloaded at preparation time
 and is not included in this repository.
 
+## ComputeEval
+
+`benchmarks/compute_eval/` installs [nvidia-compute-eval](https://github.com/NVIDIA/compute-eval) (Apache-2.0,
+NVIDIA Corporation) at the version pinned in its `pyproject.toml`, and exports the problems of the
+[nvidia/compute-eval](https://huggingface.co/datasets/nvidia/compute-eval) dataset with it. The dataset is under
+the NVIDIA Evaluation Dataset License Agreement, for evaluation only. It is downloaded at preparation time and is
+not included in this repository.
+
 ## Python Package Dependencies
 
 | Component | Version | License | URL |
@@ -370,6 +378,7 @@ statically linked into NVIDIA proprietary code.
 |-----------|------|---------|--------|-----|
 | BBQ resources server | Resources server | [Apache-2.0](resources_servers/bbq/LICENSE) | NVIDIA CORPORATION & AFFILIATES | [resources_servers/bbq/](resources_servers/bbq/) |
 | verifiable-instructions | Library | NVIDIA internal | NVIDIA Corporation | https://github.com/abukharin-nv/verifiable-instructions |
+| nvidia-compute-eval | Library | Apache-2.0 | NVIDIA Corporation | https://github.com/NVIDIA/compute-eval |
 
 ---
 

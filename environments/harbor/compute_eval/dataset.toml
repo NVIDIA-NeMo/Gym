@@ -1,0 +1,15 @@
+# ComputeEval on the Harbor task shape. The task folders are not committed: compute-eval's exporter writes them
+# into this folder (`benchmarks/compute_eval/prepare.py`, see README.md), and `gym dataset validate compute_eval`
+# and `gym eval run compute_eval ...` then resolve the entry name to this folder.
+[dataset]
+name = "nvidia/compute-eval"
+
+[gym]
+# Evaluation only: with the type set, the tasks enter the benchmark split alone and never a training split.
+license = "NVIDIA Evaluation Dataset License Agreement"
+type = "benchmark"
+domain = "coding"
+verified = false
+
+[gym.defaults]
+num_repeats = 1
