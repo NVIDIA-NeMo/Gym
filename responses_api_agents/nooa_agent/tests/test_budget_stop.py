@@ -20,7 +20,6 @@ import shutil
 import signal
 import socket
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -145,8 +144,6 @@ def _write_input(tmp_path: Path, port: int, agent: str) -> tuple[Path, Path]:
 class _Supervised:
     receipt: dict
     code: int
-    started_at: float
-    finished_at: float
     result: Path
 
 
@@ -164,12 +161,11 @@ async def _supervised_worker(
         timeout=budget,
         cleanup_timeout=grace,
     )
-    started_at = time.time()
     process = await asyncio.create_subprocess_exec("bash", "-c", command, env=_worker_env(), cwd=tmp_path)
     async with asyncio.timeout(budget + 4 * grace + 60):
         code = await process.wait()
     receipt = parse_cleanup_receipt(json.loads((session_dir / CLEANUP_RECEIPT_FILE).read_text()))
-    return _Supervised(dict(receipt), code, started_at, time.time(), result)
+    return _Supervised(dict(receipt), code, result)
 
 
 @dataclass
@@ -262,9 +258,8 @@ async def test_slow_agent_cleanup_cannot_defeat_the_checkpoint(tmp_path, monkeyp
     assert len(log) == 2  # the probe ran a full turn before the stop
     assert run.receipt["timed_out"] is True and run.receipt["cleanup_confirmed"] is True
     assert run.receipt["return_code"] not in (0, None)  # killed during its 15 s teardown
-    # The result landed at the budget, not after the teardown.
-    written_after = run.result.stat().st_mtime - run.started_at
-    assert 15 <= written_after < 15 + 3, written_after
+    # The probe captured this checkpoint before its teardown, and SIGKILL left it intact.
+    assert (tmp_path / "checkpoint-before-cleanup.json").read_bytes() == run.result.read_bytes()
     episode = GymEpisode.from_json(run.result.read_text())
     assert episode.stop_reason == "timeout_exceeded" and [r.status_code for r in episode.model_calls] == [200, None]
     state, response = await _collect_through_the_agent(run, monkeypatch)
