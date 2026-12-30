@@ -1329,6 +1329,10 @@ class TestHarnessOutcomes:
         assert response.metadata["terminus2_completed"] == "false"
         assert response.metadata["terminus2_error_type"] == "TimeoutError"
         assert metrics["terminus2_completed"] is False
+        # Named as the other harnesses name their deadline, so recovery can read the faults of its window.
+        assert response.status == "incomplete"
+        assert response.metadata["ng_agent_outcome"] == '{"failure_kind":"agent_timeout"}'
+        assert response.metadata["agent_timeout_sec"] == "0.01"
 
     @pytest.mark.asyncio
     async def test_step_limit_is_verified(self, monkeypatch):
@@ -1570,6 +1574,8 @@ class TestAgentTimeout:
         # Config allows 10 s; the task declares 0.01 s, so the run times out under the task's budget.
         _, _, (response, _) = await _execute_with_harness(monkeypatch, run, metadata={"agent_timeout_sec": "0.01"})
         assert response.metadata["terminus2_outcome"] == "timeout"
+        # The budget the run was held to, echoed as the other harnesses echo it.
+        assert response.metadata["agent_timeout_sec"] == "0.01"
 
 
 @pytest.mark.parametrize(("legacy_run", "worker"), [(True, False), (False, False), (True, True)])

@@ -152,7 +152,8 @@ def _sbatch_command(benchmark: str, script: Path) -> str:
             "so they can be reported back from the submit script."
         )
     return (
-        f"out=$(sbatch --parsable {shlex.quote(str(script))} 2>&1); rc=$?; "
+        # A job that inherits PWD keeps the symlinked path, while the first job of the run resolved it.
+        f"out=$(env -u PWD sbatch --parsable {shlex.quote(str(script))} 2>&1); rc=$?; "
         "out=$(echo \"$out\" | tr '\\n' ' '); "
         f'echo "{_MARKER}{benchmark}:$rc:$out"'
     )

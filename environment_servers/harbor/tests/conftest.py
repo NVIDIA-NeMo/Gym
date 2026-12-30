@@ -27,6 +27,7 @@ from omegaconf import OmegaConf
 from pydantic import ConfigDict
 from pytest import MonkeyPatch
 
+import environment_servers.harbor.sandboxes as harbor_sandboxes
 from environment_servers.harbor.app import (
     HarborEnvironmentServer,
     HarborEnvironmentServerConfig,
@@ -36,7 +37,7 @@ from environment_servers.harbor.app import (
 from environment_servers.harbor.verifier import EXIT_RECORD_NAME
 from nemo_gym.agents import AGENT_ACTIVATION_HEADER, AgentSeedSessionRequest
 from nemo_gym.client import ServerClient
-from nemo_gym.config import BaseServerConfig
+from nemo_gym.config import BaseServerConfig, get_global_config_dict
 from nemo_gym.core import NeMoGymResponse
 from nemo_gym.data.tasks.harbor import (
     BUILT_IMAGES_FILE,
@@ -497,6 +498,10 @@ def make_server(
         return sandbox
 
     monkeypatch.setattr(server, "_create_sandbox", create)
+    if harbor_sandboxes.get_global_config_dict is get_global_config_dict:
+        # Recording a graded episode reads the selected provider's configuration; a test that supplies none, before
+        # or after this call, runs on a plain one.
+        monkeypatch.setattr(harbor_sandboxes, "get_global_config_dict", lambda: {"sandbox": {"docker": {}}})
     return server, task, sandbox, created
 
 
