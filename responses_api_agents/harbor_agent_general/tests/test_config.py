@@ -189,7 +189,6 @@ def test_reject_mixed_native_and_legacy_settings(tmp_path: Path) -> None:
             "harbor_agent_general",
             "singularity",
         ),
-        ("benchmarks/biomnibench_da/config.yaml", "biomnibench_da", "singularity"),
         ("benchmarks/genebench_pro/config.yaml", "genebench_pro", "singularity"),
         ("benchmarks/labbench2_pdf/harbor_docker.yaml", "harbor_agent_general", "docker"),
         ("benchmarks/labbench2_pdf/harbor_singularity.yaml", "harbor_agent_general", "singularity"),
@@ -227,11 +226,9 @@ def test_shipped_configs_resolve_native_job(
         assert config.harbor_worker_env["JUDGE_MODEL"] == ""
     else:
         assert job.agents[0].model_name == "test-model"
-    if server_name in {"biomnibench_da", "genebench_pro"}:
+    if server_name == "genebench_pro":
         assert job.retry.max_retries == 3
         assert job.jobs_dir == tmp_path / "harbor"
-    if server_name == "biomnibench_da":
-        assert config.harbor_reward_key == "score"
 
 
 def _make_config(tmp_path: Path, harbor_jobs_dir: Path, **config_overrides: object) -> HarborAgentConfig:
