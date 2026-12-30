@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The pre-commit hook that rejects history containing the ``.lineage`` marker."""
 
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -55,12 +57,42 @@ PUSH_GITHUB = {"PRE_COMMIT_REMOTE_URL": "git@github.com:someone/Gym.git"}
 PUSH_OTHER = {"PRE_COMMIT_REMOTE_URL": "https://example.com/Gym.git"}
 
 
+def test_default_install_includes_pre_push(repo: Path) -> None:
+    shutil.copy(REPO_ROOT / ".pre-commit-config.yaml", repo)
+    subprocess.run(
+        [sys.executable, "-m", "pre_commit", "install"],
+        cwd=repo,
+        env={**os.environ, "PRE_COMMIT_HOME": str(repo / "hook-cache")},
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    for hook in ("pre-commit", "pre-push"):
+        assert os.access(repo / ".git" / "hooks" / hook, os.X_OK)
+
+
+def test_first_push_checks_outgoing_branch_when_head_is_clean(repo: Path) -> None:
+    _git(repo, "checkout", "-q", "-b", "side")
+    _commit(repo, ".lineage")
+    _git(repo, "checkout", "-q", "main")
+    result = _run(repo, {**PUSH_GITHUB, "PRE_COMMIT_LOCAL_BRANCH": "refs/heads/side"})
+    assert result.returncode == 1
+    assert "touch .lineage" in result.stderr
+
+
+def test_push_checks_exact_outgoing_commit_when_branch_has_advanced(repo: Path) -> None:
+    clean = _git(repo, "rev-parse", "HEAD")
+    _commit(repo, ".lineage")
+    result = _run(repo, {**PUSH_GITHUB, "PRE_COMMIT_LOCAL_BRANCH": "refs/heads/main", "PRE_COMMIT_TO_REF": clean})
+    assert result.returncode == 0
+
+
 @pytest.mark.parametrize("env", [GITHUB_ACTIONS, PUSH_GITHUB, PUSH_OTHER, {}])
 def test_clean_history_passes(repo, env):
     assert _run(repo, env).returncode == 0
 
 
-@pytest.mark.parametrize("env", [GITHUB_ACTIONS, PUSH_GITHUB])
+@pytest.mark.parametrize("env", [GITHUB_ACTIONS, PUSH_GITHUB, {"PRE_COMMIT_REMOTE_URL": "https://GitHub.com/u/Gym"}])
 def test_marker_added_then_deleted_is_rejected_for_github(repo, env):
     _commit(repo, ".lineage")
     _commit(repo, ".lineage", delete=True)

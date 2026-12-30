@@ -13,14 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Keep formatters off the push path. Only the history check opts in to pre-push.
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit, manual]
+
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.4.0
     hooks:
     - id: end-of-file-fixer
+      stages: [pre-commit, manual]
       # only include python files
       files: \.py$
     - id: trailing-whitespace
+      stages: [pre-commit, manual]
       # only include python files
       files: \.py$
 
