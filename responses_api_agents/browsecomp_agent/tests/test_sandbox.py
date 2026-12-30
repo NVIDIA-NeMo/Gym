@@ -15,6 +15,9 @@ import pytest
 from aiohttp import web
 
 from nemo_gym.core import NeMoGymResponse, NgFailureEvent
+from nemo_gym.rollouts.rollout_health import evaluate_record
+from nemo_gym.rollouts.trajectory_builder import _build_trajectory_record
+from responses_api_agents.browsecomp_agent.app import BrowsecompAgentSessionState
 from responses_api_agents.browsecomp_agent.sandbox import BrowsecompSandboxSession, _write_sources
 from responses_api_agents.browsecomp_agent.tests.test_agent_sessions import (
     EPISODE,
@@ -165,7 +168,104 @@ async def test_close_retains_cookies_and_an_explicit_evidence_gap(monkeypatch: p
     result = await agent._close_agent_session_state(state)
     state.session.close.assert_awaited_once()
     assert result.resources_cookies == {"harness": "final-cookie"}
-    assert result.agent_observations.gaps[0].code == "native_turn_evidence_unavailable"
+    assert result.agent_observations.records == []
+    assert result.agent_observations.gaps[0].code == "observation_capture_failed"
+
+
+async def test_close_reports_the_model_calls_in_the_runners_receipt(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _, _ = _agent([], monkeypatch)
+    agent = next(route.endpoint.__self__ for route in client.app.routes if route.path == "/v1/browsecomp/token_count")
+    state = await agent._seed_agent_session_state(_seed())
+    loop_state = BrowsecompAgentSessionState(request=_seed(), tool_access=None, resources_cookies={})
+    loop_state.record_turn(agent.config.model_server, "resp-1")
+    observations = loop_state.observations()
+    state.session.artifacts = {"agent_observations": observations.model_dump(mode="json")}
+    assert (await agent._close_agent_session_state(state)).agent_observations == observations
+
+
+def _session_reply(client) -> tuple[dict, list[str], list[str]]:
+    """Run one activation: its invocation record, the response IDs it references and its gap codes."""
+    assert client.post("/v1/agent_sessions", json=_seed().model_dump(mode="json")).status_code == 200
+    reply = client.post(ROUTE, json=QUESTION)
+    assert reply.status_code == 200, reply.text
+    closed = client.post(
+        "/v1/agent_sessions/close",
+        json={"agent_session_id": "agent-session", "episode_id": EPISODE.model_dump(mode="json")},
+    )
+    assert closed.status_code == 200, closed.text
+    observations = closed.json()["agent_observations"]
+    [invocation] = observations["records"]
+    return (
+        invocation,
+        [call["response_id"] for call in invocation["model_calls"]],
+        [gap["code"] for gap in observations["gaps"]],
+    )
+
+
+@pytest.mark.parametrize(
+    ("replies", "config", "response_ids", "status", "stop_reason", "gaps"),
+    [
+        (
+            [_model_response(_tool_call("ls"), response_id="a"), _model_response(_message("Paris"), response_id="b")],
+            {},
+            ["a", "b"],
+            "completed",
+            "answered",
+            ["tool_timing_unavailable"],
+        ),
+        (
+            [_model_response(_tool_call("ls"), response_id="a")],
+            {"max_steps": 1},
+            ["a"],
+            "incomplete",
+            "max_iterations",
+            ["tool_timing_unavailable"],
+        ),
+        (
+            [_model_response(_tool_call("ls"), response_id="a"), 400],
+            {},
+            ["a"],
+            "failed",
+            None,
+            ["tool_timing_unavailable"],
+        ),
+        (
+            [_model_response(_message(""), response_id="a"), _model_response(_message("Paris"), response_id="b")],
+            {"max_run_retries": 2},
+            ["b"],
+            "completed",
+            "answered",
+            ["tool_timing_unavailable", "turn_model_call_scope_incomplete"],
+        ),
+    ],
+    ids=["answered", "step limit", "model error", "empty answer retried"],
+)
+def test_the_session_records_the_model_calls_behind_its_reply(
+    monkeypatch: pytest.MonkeyPatch, replies, config, response_ids, status, stop_reason, gaps
+) -> None:
+    client, _, _ = _agent(list(replies), monkeypatch, **config)
+    invocation, recorded, codes = _session_reply(client)
+    assert recorded == response_ids
+    assert (invocation["status"], invocation["stop_reason"]) == (status, stop_reason)
+    assert codes == gaps
+
+
+def test_a_model_call_dropped_by_a_context_reset_is_reported_as_a_gap(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The reset drops the call's output and its usage, so counting it as a turn would contradict the reply's usage.
+    usage = {
+        "input_tokens": 100,
+        "output_tokens": 1,
+        "total_tokens": 101,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": 0},
+    }
+    dropped = _model_response(_tool_call("ls"), response_id="dropped") | {"usage": usage}
+    client, _, _ = _agent(
+        [dropped, _model_response(_message("Paris"), response_id="kept")], monkeypatch, context_reset_tokens=50
+    )
+    _, recorded, codes = _session_reply(client)
+    assert recorded == ["kept"]
+    assert "turn_model_call_scope_incomplete" in codes
 
 
 def test_source_bundle_contains_only_runtime_code(tmp_path: Path) -> None:
@@ -182,12 +282,34 @@ def test_source_bundle_contains_only_runtime_code(tmp_path: Path) -> None:
 async def test_runner_process_uses_scoped_model_and_tool_urls(tmp_path: Path) -> None:
     """Run the actual shim/loop in another interpreter, driving a real HTTP model and tool stub."""
     calls = []
+    captured = []
+    model_ref = {"type": "responses_api_models", "name": "policy"}
 
     async def model(request: web.Request) -> web.Response:
         calls.append(await request.json())
-        return web.json_response(
-            _model_response(_tool_call("ls")) if len(calls) == 1 else _model_response(_message("Paris"))
+        output = _tool_call("ls") if len(calls) == 1 else _message("Paris")
+        reply = _model_response(output, response_id=f"resp-{len(calls)}")
+        reply["usage"] = {
+            "input_tokens": 10 * len(calls),
+            "output_tokens": 2,
+            "total_tokens": 10 * len(calls) + 2,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        }
+        captured.append(
+            {
+                "model_call_id": f"call-{len(calls)}",
+                "model_ref": model_ref,
+                "response_id": reply["id"],
+                "status_code": 200,
+                "response_status": "completed",
+                "tokens_in": reply["usage"]["input_tokens"],
+                "tokens_out": reply["usage"]["output_tokens"],
+                "request": calls[-1],
+                "response": reply,
+            }
         )
+        return web.json_response(reply)
 
     async def tool(request: web.Request) -> web.Response:
         assert request.headers["x-grant"] == "1"
@@ -216,7 +338,7 @@ async def test_runner_process_uses_scoped_model_and_tool_urls(tmp_path: Path) ->
             "host": "0.0.0.0",
             "port": 1,
             "entrypoint": "app.py",
-            "model_server": {"type": "responses_api_models", "name": "policy"},
+            "model_server": model_ref,
             "nudge_steps": False,
         },
         "seed": _seed().model_dump(mode="json"),
@@ -247,6 +369,19 @@ async def test_runner_process_uses_scoped_model_and_tool_urls(tmp_path: Path) ->
         assert result["response"]["output"][1]["output"] == "manifest.tsv\npages"
         assert result["response"]["stop_reason"] == "answered"
         assert len(calls) == 2
+
+        # Rollout collection joins the receipt's references with the captured calls, so health checks have turns.
+        row = {"_ng_task_index": 7, "_ng_rollout_index": 0}
+        evidence = {"response": result["response"], "ng_model_call_capture": {"calls": captured}}
+        trajectory = _build_trajectory_record(
+            row, evidence | {"ng_agent_observations": result["agent_observations"]}
+        ).model_dump(mode="json")
+        assert [[call["response_id"] for call in turn["model_calls"]] for turn in trajectory["turns"]] == [
+            ["resp-1"],
+            ["resp-2"],
+        ]
+        digest = evaluate_record(row | evidence | {"ng_trajectory": trajectory}, frozenset())
+        assert (digest.verdict, digest.findings, digest.unobserved) == ("healthy", [], [])
     finally:
         if process is not None and process.returncode is None:
             process.kill()

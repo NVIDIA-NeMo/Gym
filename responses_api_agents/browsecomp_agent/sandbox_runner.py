@@ -126,6 +126,7 @@ async def run(input_path: Path, output_path: Path) -> None:
         token_count_url=payload.get("token_count_url"),
         agent_cookies=payload.get("agent_cookies", {}),
     )
+    observations = None
     receipt = {"runtime": {"hostname": socket.gethostname(), "pid": os.getpid(), "python": sys.executable}}
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
@@ -137,15 +138,20 @@ async def run(input_path: Path, output_path: Path) -> None:
         body = NeMoGymResponseCreateParamsNonStreaming.model_validate(payload["body"])
         http_request = Request({"type": "http", "headers": [], "path": "/v1/responses"})
         result = await agent._run_session_loop(http_request, Response(), body, state, started_at=started_at)
+        observations = state.observations(result)
         receipt["response"] = result.model_dump(mode="json")
     except asyncio.CancelledError:
         receipt["error"] = "BrowseComp harness was interrupted by its supervisor"
         receipt["interrupted"] = True
+        observations = state.observations()
     except Exception as error:
         receipt["error"] = f"{type(error).__name__}: {error}"
         receipt["traceback"] = traceback.format_exc()
+        observations = state.observations(error_type=type(error).__name__)
     finally:
         receipt["resources_cookies"] = state.resources_cookies
+        if observations is not None:
+            receipt["agent_observations"] = observations.model_dump(mode="json")
         partial = output_path.with_suffix(".partial")
         partial.write_text(json.dumps(receipt))
         partial.replace(output_path)
