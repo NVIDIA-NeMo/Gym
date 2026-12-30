@@ -35,6 +35,7 @@ from nemo_gym.core.failure_transport import FailureReportRow
 from nemo_gym.data.task_materialization import TASK_ID_FIELDS
 from nemo_gym.trajectory.tool_timing import (
     normalize_tool_calls,
+    tool_attempt_id,
     tool_snapshot_advances,
     tool_snapshot_output,
 )
@@ -234,23 +235,43 @@ def _record_tool_failures(
     attempts: dict[str | None, list[TrajectoryToolCall]] = {}
     for tool in tools:
         attempts.setdefault(tool.span_id, []).append(tool)
-    unidentified = {gap.span_id for gap in gaps if gap.code == "tool_attempt_identity_unavailable"}
+    unidentified = {(g.agent_instance, g.span_id) for g in gaps if g.code == "tool_attempt_identity_unavailable"}
+    # On canonical replay, the gap is the only evidence left of a dangling producer reference.
+    dangling = {
+        (g.agent_instance, g.span_id)
+        for g in gaps
+        if g.code == "tool_failure_detail_unavailable" and g.detail is not None
+    }
     events: dict[str, dict[str, Any]] = {}
     unanswered: list[ObservationGap] = []
     for gap in gaps:
         # A gap with a detail names the reference that the producer supplied.
         undescribed = gap.code == "tool_failure_detail_unavailable" and gap.detail is None
         matches = [tool for tool in attempts.get(gap.span_id, []) if gap.matches_tool(tool)] if undescribed else []
-        event_id = f"failure-{gap.span_id}"
-        if (
-            len(matches) != 1
-            or matches[0].agent_instance is None
-            or gap.span_id in unidentified
-            or len(event_id) > _MAX_EVENT_ID_LENGTH
-        ):
+        if len(matches) != 1:
             unanswered.append(gap)
             continue
         (tool,) = matches
+        # An imported gap can refer to a discarded snapshot. Only the retained attempt establishes a failure.
+        key = (tool.agent_instance, tool.span_id)
+        if tool.status not in {"failed", "timeout", "cancelled"} or tool.failure_id is not None or key in dangling:
+            continue
+        if (
+            not tool.agent_instance
+            or not tool.span_id
+            or key in unidentified
+            or len(tool.span_id) > _MAX_EVENT_ID_LENGTH
+        ):
+            unanswered.append(gap)
+            continue
+        # Span IDs are unique only within an agent instance. The event map is shared by the entire trajectory.
+        identity = tool_attempt_id(
+            producer_id=tool.agent_instance, invocation_id=tool.invocation_id, operation_key=tool.span_id
+        )
+        event_id = f"failure-{identity}"
+        if event_id in failure_events:
+            unanswered.append(gap)
+            continue
         event = FailureEvent(
             event_id=event_id,
             boundary=FailureBoundary.AGENT,
@@ -610,7 +631,7 @@ def _build_trajectory_record(
         observation_gaps=observation_gaps,
         observation_invocations=observed_invocations,
     )
-    tool_gaps, failure_events = _record_tool_failures(tools, tool_gaps, failure_events)
+    gaps, failure_events = _record_tool_failures(tools, gaps + tool_gaps, failure_events)
     # A retained invocation may precede the bundle's newer tool snapshot. Keep its
     # typed result coherent with the accepted attempt without replacing unrelated
     # conversation text or any independently captured model request/response.
@@ -634,7 +655,6 @@ def _build_trajectory_record(
             ):
                 item.output = matching[0].output
 
-    gaps.extend(tool_gaps)
     gaps = [
         gap
         for gap in gaps

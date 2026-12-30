@@ -793,11 +793,51 @@ async def test_failed_attempts_keep_distinct_events_without_masking_missing_prod
     assert by_status["cancelled"].failure_id is None
     assert [g.detail for g in record.gaps if g.code == "tool_failure_detail_unavailable"] == ["missing"]
 
+    # Replaying just the saved trajectory must not fabricate a replacement for the missing producer event.
+    result.pop("ng_agent_observations")
+    await enrich_run_result(
+        {"task_id": "task", "_ng_rollout_id": "capture"},
+        result,
+        capture_dirs=[],
+        observability_enabled=True,
+        trajectory_schema_version="2.0",
+    )
+    replay = TrajectoryRecord.model_validate(result["ng_trajectory"])
+    assert replay.failure_events == record.failure_events
+    assert [g.detail for g in replay.gaps if g.code == "tool_failure_detail_unavailable"] == ["missing"]
 
-async def test_failure_event_follows_the_retained_outcome_and_owner():
-    async def enrich(result, *attempts):
+
+async def test_agents_reusing_a_span_keep_their_own_failure_events():
+    bundle = AgentObservationBundle(
+        schema_version="2.0",
+        source="agent",
+        records=[
+            AgentInvocation(invocation_id="root", agent_instance="assistant"),
+            AgentInvocation(invocation_id="child", agent_instance="helper"),
+            tool("shared", status="failed"),
+            tool("shared", instance="helper", status="timeout").model_copy(update={"invocation_id": "child"}),
+        ],
+    )
+    result = {"ng_agent_observations": bundle.model_dump(mode="json")}
+    await enrich_run_result(
+        {"task_id": "task", "_ng_rollout_id": "capture"},
+        result,
+        capture_dirs=[],
+        observability_enabled=True,
+        trajectory_schema_version="2.0",
+    )
+    record = TrajectoryRecord.model_validate(result["ng_trajectory"])
+    assert {t.agent_instance: record.failure_events[t.failure_id]["failure_kind"] for t in record.tool_calls} == {
+        "assistant": "tool:failed",
+        "helper": "tool:timeout",
+    }
+
+
+@pytest.mark.parametrize("supplied", [False, True])
+async def test_failure_event_follows_the_retained_outcome_and_owner(supplied):
+    async def enrich(result, *attempts, gaps=()):
         records = [AgentInvocation(invocation_id="root", agent_instance="assistant"), *attempts]
-        bundle = AgentObservationBundle(schema_version="2.0", source="agent", records=records)
+        bundle = AgentObservationBundle(schema_version="2.0", source="agent", records=records, gaps=gaps)
         result["ng_agent_observations"] = bundle.model_dump(mode="json")
         await enrich_run_result(
             {"task_id": "task", "_ng_rollout_id": "capture"},
@@ -811,9 +851,17 @@ async def test_failure_event_follows_the_retained_outcome_and_owner():
     # A later snapshot cannot turn a completed attempt into a failed one, so it brings no failure either.
     replayed = {}
     await enrich(replayed, tool("call", status="completed"))
-    record = await enrich(replayed, tool("call", status="failed"))
+    if supplied:
+        replayed["failure_events"] = {
+            "failed": {"boundary": "agent", "failure_kind": "tool:failed", "failure_reason": "later snapshot"}
+        }
+    record = await enrich(
+        replayed,
+        tool("call", status="failed", failure_id="failed" if supplied else None),
+        gaps=[] if supplied else [ObservationGap(code="tool_failure_detail_unavailable", span_id="call")],
+    )
     assert [(t.status, t.failure_id) for t in record.tool_calls] == [("completed", None)]
-    assert not record.failure_events
+    assert set(record.failure_events) == ({"failed"} if supplied else set())
     assert "tool_outcome_conflict" in {gap.code for gap in record.gaps}
 
     # The attempt's agent can come from its invocation.
