@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -499,3 +500,31 @@ def test_dataset_commands_point_a_harbor_config_to_its_target(monkeypatch: Monke
         getattr(cli_eval, command)()
     captured = capsys.readouterr()
     assert "terminal_bench_4" in captured.out + captured.err
+
+
+def test_run_target_rejects_prompt_config_before_dispatch(monkeypatch: MonkeyPatch, tmp_path: Path, capsys) -> None:
+    """`gym eval run <target> --prompt-config ...` fails before starting servers (#7448)."""
+    prompt_path = tmp_path / "prompt.yaml"
+    prompt_path.write_text("user: Do the task.\n")
+    collection = SimpleNamespace(prompt_config=str(prompt_path))
+    prepared = SimpleNamespace(skipped=[], output_dir=tmp_path)
+    monkeypatch.setattr(cli_eval, "resolve_agent", lambda name: SimpleNamespace(impl_name=name))
+    monkeypatch.setattr(cli_eval, "harness_output_limit", lambda overrides, agent: None)
+    monkeypatch.setattr(cli_eval, "_prepare_for_agent", lambda *args, **kwargs: prepared)
+    monkeypatch.setattr(cli_eval, "build_run", lambda *args, **kwargs: (tmp_path / "run.yaml", []))
+    monkeypatch.setattr(cli_main, "_merge_config_paths", lambda tokens: tokens)
+    monkeypatch.setattr(cli_eval, "_resolved_collection", lambda tokens, prep: collection)
+    monkeypatch.setattr(cli_main, "dispatch", lambda *args, **kwargs: pytest.fail("must not start servers"))
+
+    args = argparse.Namespace(
+        _parser=argparse.ArgumentParser(),
+        target=str(tmp_path),
+        sandbox=None,
+        agent="opencode_agent",
+        agent_type=None,
+        no_serve=False,
+        skip_unloadable=False,
+    )
+    with pytest.raises(SystemExit):
+        cli_eval.run_target(args, [])
+    assert "compose_overlay.prompt_template" in capsys.readouterr().err

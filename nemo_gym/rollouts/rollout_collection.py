@@ -102,6 +102,7 @@ from nemo_gym.config.global_config import (
     get_first_server_config_dict,
     get_global_config_dict,
     label_runs,
+    maybe_get_global_config_dict,
     pairing_override_enabled,
     resolve_dataset_agent,
 )
@@ -4174,7 +4175,11 @@ class RolloutCollectionHelper(BaseModel):
     _store: RolloutStore | None = PrivateAttr(default=None)
 
     def _preprocess_rows_from_config(
-        self, config: RolloutCollectionConfig, selection: Optional[TaskSelection] = None
+        self,
+        config: RolloutCollectionConfig,
+        selection: Optional[TaskSelection] = None,
+        *,
+        global_config: DictConfig | None = None,
     ) -> List[Dict]:
         """The run's input rows as the config expands them. Writes nothing, so it also serves read paths.
 
@@ -4207,6 +4212,21 @@ class RolloutCollectionHelper(BaseModel):
 
         # Validate and apply prompt config before per-row processing
         if prompt_cfg is not None:
+            config_dict = global_config if global_config is not None else maybe_get_global_config_dict()
+            for _, _, row in raw_rows:
+                if not is_materialized_task_row(row):
+                    continue
+                environment_server = _environment_server_for_config_row(row, config)
+                block = (config_dict or {}).get(environment_server or "") or {}
+                impl = next(iter(block.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME) or {}), None)
+                # An episode request carries only task_id and task_input, so the prompt would be silently dropped.
+                if impl not in ("single_agent_turn", "single_agent_turn_legacy"):
+                    raise ValueError(
+                        f"--prompt-config is not supported for materialized task rows routed to {environment_server!r} "
+                        f"(environment server type: {impl}), which does not receive top-level "
+                        "responses_create_params. For Harbor task folders, set compose_overlay.prompt_template on the "
+                        "harbor environment server instead."
+                    )
             validate_prompt_compatibility([row for _, _, row in raw_rows], prompt_cfg)
             raw_rows = [(idx, s, apply_prompt_to_row(row, prompt_cfg)) for idx, s, row in raw_rows]
 
@@ -4804,7 +4824,7 @@ executions → not run again (left to recovery)
                     validate_batch([orjson.loads(line) for line in materialized_file if line.strip()])
 
         def prepare_inputs(selection: Optional[TaskSelection]) -> tuple[list[dict], RunManifest]:
-            input_rows = self._preprocess_rows_from_config(config, selection)
+            input_rows = self._preprocess_rows_from_config(config, selection, global_config=global_config)
             # Materialized inputs must contain resolved agent routing for custom
             # drivers and for reproducible identity checks on resume.
             direct_source_rows = [row for row in input_rows if NG_ENVIRONMENT_SERVER_KEY not in row]

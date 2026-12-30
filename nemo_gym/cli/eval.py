@@ -1556,6 +1556,11 @@ def run_target(args: argparse.Namespace, overrides: list[str], *, benchmark: Har
         args._parser.error(str(exc))
     tokens = _merge_config_paths(tokens)
     collection = _resolved_collection(tokens, prepared)
+    if collection.prompt_config:
+        args._parser.error(
+            "--prompt-config is not supported for Harbor task folders; set compose_overlay.prompt_template on the "
+            "harbor environment server instead."
+        )
     helper = RolloutCollectionHelper()
     expected: list[dict[str, Any]] | None = None
     before_dispatch = None

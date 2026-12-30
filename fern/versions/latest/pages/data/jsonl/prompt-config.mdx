@@ -144,3 +144,10 @@ See [CLI Commands](/reference/cli-commands) for the full list of `gym eval run -
 2. All rows are checked for conflicts. If any row already has `responses_create_params.input`, an error is raised
 3. For each row, placeholders in `system` and `user` are filled from the row's fields
 4. The resulting messages are set as `responses_create_params.input`
+
+<Note>
+`--prompt-config` is not supported for task folders (the `harbor` environment server) or other materialized task rows,
+because episode requests do not include top-level `responses_create_params`. For Harbor task folders, set
+[`compose_overlay.prompt_template`](/main/data/task-folders/compose-tasks#job-level-compose-overlay) on the `harbor`
+environment server instead (it wraps the user instruction with a Jinja2 template; it does not set a system prompt).
+</Note>
