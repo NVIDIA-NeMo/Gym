@@ -24,7 +24,7 @@ from nemo_gym.trajectory import AgentObservationBundle
 
 LOG = logging.getLogger(__name__)
 
-MINI_SWE_VERSION = "2.4.6"
+MINI_SWE_VERSION = "3.1.0"
 SESSION_ROOT = "/tmp/nemo-gym-mini-swe-sessions"
 # Where the Harbor environment server leaves the task's own MCP servers and skills directory at seed.
 TASK_CONTEXT_FILE = "/tmp/.nemo-gym/task.json"

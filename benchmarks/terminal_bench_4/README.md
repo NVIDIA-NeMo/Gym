@@ -13,7 +13,7 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
 
 ## Profiles
 
-- `terminal_bench_4` (`miniswe.yaml`): mini-SWE **2.4.6** `DefaultAgent`, with upstream
+- `terminal_bench_4` (`miniswe.yaml`): mini-SWE **3.1.0** `DefaultAgent`, with upstream
   `mini.yaml` prompts, native bash tool calls through Gym's Responses model
   adapter, and task-local MCP CLI, in
   [`mini_swe_agent`](../../responses_api_agents/mini_swe_agent/README.md#agent-sessions)
@@ -26,7 +26,7 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
   OpenClaw's run limit raised to the tasks' 8-hour agent budget. The Agent Server uploads OpenClaw's runtime to
   each task sandbox (`sandbox_runtime_upload`). A task's own MCP servers and skills directory reach OpenClaw
   through its configuration.
-- `terminal_bench_4/miniswe_legacy_agent` (deprecated): the same mini-SWE version in
+- `terminal_bench_4/miniswe_legacy_agent` (deprecated): mini-SWE 2.4.6 in
   `miniswe_sandboxed_agent`, over the legacy `/run` relay of the TB4 resources server. It stays for comparison until that
   server is retired; "The `/run` profile" and its subsections describe this path.
 
@@ -46,7 +46,9 @@ The following choices remain intentional differences:
 
 Long command output keeps the upstream template's first/last 5,000-character
 truncation, as the pinned `mini.yaml` ships it (both profiles load it unchanged).
-No history compaction or summarization is applied.
+The Harbor profile uses mini-SWE's [automatic compaction](../../responses_api_agents/mini_swe_agent/README.md#context-compaction)
+at 90% of the served context window. Set `++miniswe_context_window` to vLLM's `--max-model-len` for a local model.
+The deprecated profile keeps the full history.
 
 The adapter also keeps `cost_limit=0` and unattended `DefaultAgent` execution.
 Task MCP schemas and CLI invocation instructions are added to the prompt; MCP
@@ -66,7 +68,8 @@ gym eval run --benchmark terminal_bench_4 --sandbox opensandbox \
   --config environments/harbor/terminal_bench_4/harbor_sandbox.yaml \
   --config DEPLOYMENT_OVERLAY.yaml \
   --model-type vllm_model --model-url http://MODEL_HOST:8000/v1 \
-  --model MODEL_NAME --output results/tb4/rollouts.jsonl --concurrency 8
+  --model MODEL_NAME --output results/tb4/rollouts.jsonl --concurrency 8 \
+  ++miniswe_context_window=MODEL_CONTEXT_TOKENS
 ```
 
 The Harbor environment server starts each task's sandbox and Compose group,

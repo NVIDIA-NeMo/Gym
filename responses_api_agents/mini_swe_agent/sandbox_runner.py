@@ -250,7 +250,23 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
     environment_config = {key: value for key, value in config["environment"].items() if key != "environment_class"}
     agent_config = {key: value for key, value in config["agent"].items() if key != "agent_class"}
     agent_config["output_path"] = Path(payload["trajectory_path"])
-    return Agent(get_model(config=model_config), TimedLocalEnvironment(**environment_config), **agent_config)
+    model = get_model(config=model_config)
+    agent = Agent(model, TimedLocalEnvironment(**environment_config), **agent_config)
+    query_text = model.query_text
+
+    def record_empty_summary(messages: list[dict]) -> dict:
+        # CompactContext counts an empty reply but discards it. Keep that call on the preceding
+        # observation so it can be joined to capture without adding a message to the next request.
+        reply = query_text(messages)
+        if not (reply.get("content") or "").strip():
+            agent.messages[-1].setdefault("extra", {})["empty_compaction"] = {
+                "request": messages[-1],
+                "response": reply,
+            }
+        return reply
+
+    model.query_text = record_empty_summary
+    return agent
 
 
 def timing(started_at: float, started: float) -> dict[str, float]:
