@@ -902,24 +902,10 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     # mcp.servers.<name>.requestTimeoutMs (2026.6.11 and later read it; 2026.11.5 refuses the retired `timeout`).
     mcp_tool_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
-    @model_validator(mode="after")
-    def _check_sandbox_config(self) -> "OpenClawAgentConfig":
-        if self.sandbox_provider:
-            self.validate_sandbox()
-        return self
-
-    def validate_sandbox(self) -> None:
+    def validate_sandbox(self, *, require_resolved: bool = False) -> None:
         """Check the settings shared by owned and borrowed task sandboxes."""
         if self.model_server is None:
             raise ValueError("OpenClaw sandbox execution requires a sandbox-reachable Gym model_server")
-        if not self.openclaw_version or not re.fullmatch(r"\d+\.\d+\.\d+(?:-\d+)?", self.openclaw_version):
-            raise ValueError("OpenClaw sandbox execution requires an exact openclaw_version, for example 2026.11.5")
-        if self.compaction_enabled is not None and tuple(map(int, self.openclaw_version.split("-")[0].split("."))) < (
-            2026,
-            8,
-            1,
-        ):
-            raise ValueError("compaction_enabled requires OpenClaw 2026.8.1 or later")
         if self.openclaw_config or self.node_bin_dir:
             raise ValueError("OpenClaw sandbox execution does not support openclaw_config or node_bin_dir overrides")
         if self.max_output_tokens is not None and (
@@ -931,6 +917,13 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
             raise ValueError("OpenClaw sandbox execution currently requires openclaw_agent_id=main")
         if self.command != "openclaw" or self.extra_args or self.env:
             raise ValueError("OpenClaw sandbox execution does not support command, extra_args, or env overrides")
+        version = self.openclaw_version
+        if not require_resolved and (version == "latest" or re.fullmatch(r"[0-9a-fA-F]{40}", version)):
+            return
+        if not re.fullmatch(r"\d+\.\d+\.\d+(?:-\d+)?", version):
+            raise ValueError("OpenClaw sandbox execution requires an exact openclaw_version, for example 2026.11.5")
+        if self.compaction_enabled is not None and tuple(map(int, version.split("-")[0].split("."))) < (2026, 8, 1):
+            raise ValueError("compaction_enabled requires OpenClaw 2026.8.1 or later")
 
     @model_validator(mode="after")
     def _one_sandbox_runtime_source(self) -> "OpenClawAgentConfig":
@@ -944,6 +937,8 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
                 "sandbox_runtime_upload uploads a runtime and sandbox_runtime_dir names one already in the sandbox; "
                 "set only one of them"
             )
+        if self.sandbox_provider:
+            self.validate_sandbox()
         return self
 
     @property
@@ -1058,7 +1053,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 + ", ".join(sorted(unsupported)),
             )
         try:
-            self.config.validate_sandbox()
+            self.config.validate_sandbox(require_resolved=True)
         except ValueError as error:
             raise HTTPException(422, str(error)) from error
 

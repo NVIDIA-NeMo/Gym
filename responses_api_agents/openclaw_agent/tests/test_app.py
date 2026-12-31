@@ -102,6 +102,25 @@ def test_normalized_harness_options() -> None:
         )
 
 
+def test_sandbox_checks_the_runtime_version_after_resolving_a_commit() -> None:
+    repo = "https://github.com/example/openclaw"
+    build = {"repo": repo, "commit": "a" * 40, "version": "2026.6.11", "path": "/tmp/cli", "sha256": "b" * 64}
+    options = {
+        "sandbox_provider": "sandbox",
+        "model_server": {"type": "responses_api_models", "name": "policy_model"},
+        "openclaw_repo": repo,
+        "openclaw_version": build["commit"],
+    }
+    pending = _config(**options, compaction_enabled=True)
+    with pytest.raises(ValueError, match="exact openclaw_version"):
+        pending.validate_sandbox(require_resolved=True)
+    with pytest.raises(ValueError, match="compaction_enabled"):
+        _config(**options, compaction_enabled=True, harness_build=build)
+    resolved = _config(**options, harness_build=build)
+    assert resolved.openclaw_version == build["version"]
+    resolved.validate_sandbox(require_resolved=True)
+
+
 def _config(**kwargs) -> OpenClawAgentConfig:
     kwargs.setdefault("openclaw_version", "2026.6.11")
     return OpenClawAgentConfig(

@@ -82,6 +82,25 @@ def test_normalized_harness_options() -> None:
         )
 
 
+def test_sandbox_checks_the_runtime_version_after_resolving_a_commit() -> None:
+    repo = "https://github.com/example/opencode"
+    build = {"repo": repo, "commit": "a" * 40, "version": "2.2.7", "path": "/tmp/cli", "sha256": "b" * 64}
+    options = {
+        "sandbox_provider": "sandbox",
+        "model_server": {"type": "responses_api_models", "name": "policy_model"},
+        "opencode_repo": repo,
+        "opencode_version": build["commit"],
+    }
+    pending = _config(**options, model_call_timeout_seconds=10)
+    with pytest.raises(ValueError, match="exact opencode_version"):
+        pending.validate_sandbox(require_resolved=True)
+    with pytest.raises(ValueError, match="model_call_timeout_seconds"):
+        _config(**options, model_call_timeout_seconds=10, harness_build=build)
+    resolved = _config(**options, harness_build=build)
+    assert resolved.opencode_version == build["version"]
+    resolved.validate_sandbox(require_resolved=True)
+
+
 def _config(**kwargs) -> OpenCodeAgentConfig:
     return OpenCodeAgentConfig(
         host="0.0.0.0",

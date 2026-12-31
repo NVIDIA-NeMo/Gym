@@ -42,6 +42,7 @@ gym dataset validate <target> # run each Harbor task's reference solution throug
 # Environments
 gym env init                  # scaffold a resources server, environment, or benchmark
 gym env resolve               # resolve and print the final merged config
+gym env describe              # inspect active server schemas and defaults
 gym env validate              # validate a manifest-backed workload or legacy config without services
 gym env packages              # list packages in a server's virtual environment
 gym env test                  # run resources-server tests
@@ -56,6 +57,7 @@ gym eval prepare              # prepare benchmark data and dump it to disk
 gym eval plan                 # write one benchmark's task list (stable ids, digests) to a plan file
 gym eval run                  # collate data, start servers, and collect rollouts
 gym eval submit               # submit a benchmark job to Slurm
+gym eval sweep                # validate and submit named configurations
 gym eval resubmit             # queue a submitted benchmark again, or recover it from its saved evidence
 gym eval aggregate            # merge sharded rollout results
 gym eval export               # export a finished run (default exporter: atif)
@@ -638,6 +640,21 @@ gym env init --benchmark my_benchmark --reuse-verifier existing_scorer \
     --reward-range 0 1 --higher-is-better
 ```
 
+### `gym env describe`
+
+Inspect the Pydantic JSON Schema and configured defaults for each active server without starting it.
+The JSON keys are the dotted paths to the server blocks. Install the dependencies of each server
+before inspecting its schema. The command uses environment-variable defaults and skips the dotenv file.
+If the driver has yet to supply a policy URL or model name, those values appear as empty strings.
+
+```bash
+gym env describe --config-paths benchmarks/terminal_bench_4/openclaw.yaml,responses_api_models/openai_model/configs/openai_model.yaml --json
+```
+
+Hermes, OpenClaw and OpenCode accept `context_window`, `max_output_tokens`, `execution_timeout_seconds`,
+`model_call_timeout_seconds`, `concurrency`, `system_prompt` and `image_input`. OpenCode 2 does not
+support `model_call_timeout_seconds`. Existing names such as Hermes's `context_length` still work.
+
 ### `gym env resolve`
 
 Resolve the configs, flags, and overrides into a final merged config and print it. Useful for debugging configuration. Secrets are hidden.
@@ -1060,6 +1077,35 @@ gym eval submit --config submit.yaml
 gym eval submit --config submit.yaml --dry-run
 gym eval submit --config submit.yaml --resolve-only --json
 ```
+
+### `gym eval sweep`
+
+Group independent submissions in a YAML manifest. Each named cell points to a submit config
+relative to the manifest. Use `select` to pick benchmarks and `overrides` to vary their settings.
+Gym applies command-line overrides after the cell overrides and validates every cell before submitting.
+
+```yaml
+cells:
+  baseline: {config: submit.yaml, select: gsm8k}
+  alternate:
+    config: submit.yaml
+    select: gsm8k
+    overrides: [services.svc.model=org/other]
+```
+
+This example assumes `submit.yaml` defines a service named `svc` and the benchmark `gsm8k`.
+
+```bash
+gym eval sweep --config sweep.yaml --resolve-only  # list selected benchmarks
+gym eval sweep --config sweep.yaml --dry-run       # render the scripts
+gym eval sweep --config sweep.yaml                 # submit the jobs
+```
+
+Submission creates a `sweep-<id>.jsonl` journal beside the manifest. Each cell records
+`submitting` followed by `submitted`, `failed` or `unknown`. The command exits with a nonzero
+status if any submission failed or has an uncertain outcome. A job may already be queued when
+its status is `unknown` or the last record is `submitting`. Check `gym job status <gym_job_id>`
+or the scheduler before retrying.
 
 ### `gym eval resubmit`
 

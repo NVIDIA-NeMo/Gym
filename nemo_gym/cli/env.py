@@ -834,7 +834,7 @@ def describe_config() -> None:
     try:
         config = get_global_config_dict(
             global_config_dict_parser_config=GlobalConfigDictParserConfig(
-                offline=True, hide_secrets=True, skip_load_from_dotenv=True
+                offline=True, hide_secrets=True, skip_load_from_dotenv=True, allow_unset_policy=True
             )
         )
         print(json.dumps(_describe_blocks(config), sort_keys=True))
@@ -871,7 +871,7 @@ def _describe_blocks(config: DictConfig) -> dict[str, object]:
                 except OmegaConfBaseException:
                     defaults.pop(key, None)
                     continue
-                defaults[key] = OmegaConf.to_container(value, resolve=False) if OmegaConf.is_config(value) else value
+                defaults[key] = OmegaConf.to_container(value, resolve=True) if OmegaConf.is_config(value) else value
         blocks[block] = {"schema": schema, "defaults": hide_secrets_in_container(defaults)}
     return blocks
 

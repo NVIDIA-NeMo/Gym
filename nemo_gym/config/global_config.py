@@ -637,6 +637,8 @@ class GlobalConfigDictParserConfig(BaseModel):
     # Static inspection avoids network and process side effects. Assigned ports are placeholders,
     # not evidence that a runtime is ready.
     offline: bool = False
+    # Schema inspection can describe a model server before the driver supplies these three values.
+    allow_unset_policy: bool = False
     # Leave live exporters unopened. Like `offline`, this is set by a command in code, not by users: nothing on the
     # command line reaches this model. `gym eval export` sets it because it opens its own backend session, so
     # parsing its config must not also start a live exporter, which would log the run twice.
@@ -2030,6 +2032,13 @@ Pass each config with --config (it builds the list for you), e.g.:
         # Returned in merge order: a config follows everything it pulled in, so it
         # overrides them; siblings in listed order, so a later one overrides earlier.
         config_paths, extra_configs = self.load_extra_config_paths(config_paths)
+        if parse_config.allow_unset_policy:
+            extra_configs.insert(
+                0,
+                DictConfig(
+                    {POLICY_BASE_URL_KEY_NAME: "", POLICY_API_KEY_KEY_NAME: "", POLICY_MODEL_NAME_KEY_NAME: ""}
+                ),
+            )
 
         # Dot env overrides previous configs
         extra_configs.append(dotenv_extra_config)

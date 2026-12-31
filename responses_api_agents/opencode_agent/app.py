@@ -1009,20 +1009,10 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # or tools.
     session_project_config: bool = False
 
-    @model_validator(mode="after")
-    def _check_sandbox_config(self) -> "OpenCodeAgentConfig":
-        if self.model_call_timeout_seconds is not None and _is_opencode2(self.opencode_version):
-            raise ValueError("model_call_timeout_seconds requires OpenCode 1 provider options")
-        if self.sandbox_provider:
-            self.validate_sandbox()
-        return self
-
-    def validate_sandbox(self) -> None:
+    def validate_sandbox(self, *, require_resolved: bool = False) -> None:
         """Check the settings shared by owned and borrowed task sandboxes."""
         if self.model_server is None:
             raise ValueError("OpenCode sandbox execution requires model_server")
-        if not re.fullmatch(r"\d+\.\d+\.\d+", self.opencode_version):
-            raise ValueError("OpenCode sandbox execution requires an exact opencode_version")
         if self.context_window <= 0 or self.timeout <= 0:
             raise ValueError("OpenCode context window and execution timeout must be positive")
         if not 0 < self.max_output_tokens <= self.context_window:
@@ -1030,8 +1020,13 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
         config_error = _session_opencode_config_error(self.opencode_config)
         if config_error is not None:
             raise ValueError(f"OpenCode sandbox config: {config_error}")
-        # The config refused the other version's name for the compaction buffer when it loaded; this refuses it in a
-        # config changed after that.
+        if self.env or self.extra_args or self.command != "opencode":
+            raise ValueError("env, extra_args and command overrides are supported only by local OpenCode")
+        # The supervisor resolves source pins and release selectors before seeding the session.
+        if not require_resolved and self._version_pending():
+            return
+        if not re.fullmatch(r"\d+\.\d+\.\d+", self.opencode_version):
+            raise ValueError("OpenCode sandbox execution requires an exact opencode_version")
         buffer_name_error = _compaction_buffer_name_error(self.opencode_version, self.opencode_config)
         if buffer_name_error is not None:
             raise ValueError(f"OpenCode sandbox config: {buffer_name_error}")
@@ -1041,8 +1036,9 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
         # context_window, so a buffer of the whole window compacts after every call until the budget ends.
         if compaction.get(key, 0) >= self.context_window:
             raise ValueError(f"OpenCode sandbox config: compaction.{key} must be below context_window")
-        if self.env or self.extra_args or self.command != "opencode":
-            raise ValueError("env, extra_args and command overrides are supported only by local OpenCode")
+
+    def _version_pending(self) -> bool:
+        return self.opencode_version == "latest" or bool(re.fullmatch(r"[0-9a-fA-F]{40}", self.opencode_version))
 
     @model_validator(mode="after")
     def _validate_model_sidecar(self) -> Self:
@@ -1108,10 +1104,16 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
             if self.sandbox_executable_path or self.sandbox_executable_sha256:
                 raise ValueError("Unset sandbox_executable_path and sandbox_executable_sha256 for an OpenCode commit")
             self.opencode_version = version
+        if self.model_call_timeout_seconds is not None and _is_opencode2(self.opencode_version):
+            raise ValueError("model_call_timeout_seconds requires OpenCode 1 provider options")
+        if self.sandbox_provider:
+            self.validate_sandbox()
         return self
 
     @model_validator(mode="after")
     def _validate_compaction_buffer_name(self) -> Self:
+        if self._version_pending():
+            return self
         # Refused when the config loads: a config that every seed would refuse stops the server at startup, and the
         # local path, which has no seed, does not hand OpenCode the other version's name. The seed checks again, for a
         # config changed after it loaded.
@@ -2114,7 +2116,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> OpenCodeSandboxSession:
         """Prepare only the harness runtime; Resources owns borrowed task setup."""
         try:
-            self.config.validate_sandbox()
+            self.config.validate_sandbox(require_resolved=True)
         except ValueError as error:
             raise HTTPException(422, str(error)) from error
         owns_sandbox = body.sandbox_access is None
