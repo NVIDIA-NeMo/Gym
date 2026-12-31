@@ -1001,9 +1001,12 @@ class SubmitConfig(_StrictModel):
             if "policy_model_type" not in self.driver.model_fields_set:
                 self.driver.policy_model_type = "vllm_model"
             parser_key = "policy_model.responses_api_models.vllm_model.uses_reasoning_parser"
+            false_values = {"false", "0", "no", "off", "f", "n"}
             for name, bench in self.driver.benchmarks.items():
+                # A leading + produces Hydra's ++ override. Quoted strings reach the model's bool field too.
                 if any(
-                    key == parser_key and str(value).lower() in {"false", "0", "no", "off"}
+                    key.removeprefix("+") == parser_key
+                    and (value == 0 or str(value).strip().strip("'\"").lower() in false_values)
                     for key, value in iter_run_overrides(bench.run)
                 ):
                     raise ValueError(

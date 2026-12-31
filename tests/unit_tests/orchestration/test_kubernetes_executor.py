@@ -524,6 +524,11 @@ def test_initial_manifest_and_local_record_share_observed_environment(tmp_path, 
     monkeypatch.setenv("SOURCE_KEY", "test-private-value")
     raw = _submit_config(tmp_path, ["bench_a"]).model_dump(mode="json")
     raw["driver"]["env"] = {"API_KEY": "host:SOURCE_KEY"}
+    raw["driver"]["remote_endpoint"] = {
+        "base_url": "https://example.com/v1",
+        "model": "hosted",
+        "api_key_env": "API_KEY",
+    }
     config = SubmitConfig.model_validate(raw)
     fake = _FakeKubectl([(0, "created", "")])
     _install(monkeypatch, fake)
@@ -531,6 +536,8 @@ def test_initial_manifest_and_local_record_share_observed_environment(tmp_path, 
     observed = []
 
     def capture(*args, **kwargs):
+        assert "test-private-value" not in kwargs["resolved_config"]
+        assert "host:SOURCE_KEY" in kwargs["resolved_config"]
         observed.append(SubmissionRecord.load(json.loads(kwargs["manifest"])))
         return build(*args, **kwargs)
 

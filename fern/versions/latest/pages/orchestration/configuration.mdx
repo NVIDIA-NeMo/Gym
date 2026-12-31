@@ -66,7 +66,8 @@ A vLLM server, started with `vllm serve`.
 | `data_parallel_rpc_port` | `13345` | Port the data-parallel ranks of a multi-node service coordinate on. |
 
 The vLLM health check uses `/health` on the service port by default. The startup timeout defaults to
-1,800 seconds for model loading. Set `health_check.timeout_seconds` to override it.
+1,800 seconds for model loading. Set `health_check.timeout_seconds` to override it. With Ray Serve,
+each replica also uses this timeout when waiting for its vLLM process to become healthy.
 
 ### type: vllm_pd
 
@@ -213,7 +214,10 @@ When `policy_model` names a `vllm` or `vllm_pd` service, each benchmark's `run` 
 
 If a benchmark's `run` already sets one of these keys to a different value, validation fails: remove one or the other. A key set to the value `policy_model` gives is accepted, so these keys no longer conflict once submit has filled them in. `policy_model` must name an existing service.
 
-To serve a policy in the job, point the driver at its service. Keep your existing compute, job and benchmark settings.
+To serve a policy in the job, point the driver at its service. Keep your compute, job, driver container
+and Gym installation settings. This example prepares GSM8K and runs its verifier in OpenSandbox.
+Make `OPENSANDBOX_DOMAIN` and `OPENSANDBOX_API_KEY` available inside the driver container, or replace
+the OpenSandbox config with your sandbox provider's config.
 
 ```yaml
 services:
@@ -227,21 +231,28 @@ services:
     max_model_len: 8192
 driver:
   policy_model: policy
-  benchmarks: {gsm8k: {}}
+  benchmarks:
+    gsm8k:
+      prepare:
+        config_paths: [benchmarks/gsm8k/config.yaml]
+      run:
+        config_paths:
+          - benchmarks/gsm8k/config.yaml
+          - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
+        split: benchmark
 ```
 
-To use a hosted policy, replace those blocks with the following. Make the named environment variable
-available **inside the driver container**. The submit config stores the variable name. A custom
-`command` receives the value through `NEMO_GYM_POLICY_API_KEY` when it runs.
+To use a hosted policy, keep `driver.benchmarks` and replace `driver.policy_model` with the
+`remote_endpoint` block below. Remove the policy service and set `services: {}` if no other services
+remain. Make `HOSTED_API_KEY` available **inside the driver container**. The submit config stores the
+variable name. A custom `command` receives the value through `NEMO_GYM_POLICY_API_KEY` when it runs.
 
 ```yaml
-services: {}
 driver:
   remote_endpoint:
     base_url: https://example.com/v1
     model: hosted-model
     api_key_env: HOSTED_API_KEY
-  benchmarks: {gsm8k: {}}
 ```
 
 ## benchmarks

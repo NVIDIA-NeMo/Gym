@@ -74,6 +74,10 @@ def test_typed_policy_switches_without_editing_the_benchmark() -> None:
     "run",
     [
         {"policy_model.responses_api_models.vllm_model.uses_reasoning_parser": False},
+        {"+policy_model.responses_api_models.vllm_model.uses_reasoning_parser": False},
+        {"policy_model.responses_api_models.vllm_model.uses_reasoning_parser": "f"},
+        {"policy_model.responses_api_models.vllm_model.uses_reasoning_parser": "n"},
+        {"policy_model.responses_api_models.vllm_model.uses_reasoning_parser": "'false'"},
         {"policy_model.responses_api_models.vllm_model": {"uses_reasoning_parser": False}},
         {"policy_model.responses_api_models": {"vllm_model.uses_reasoning_parser": False}},
         {"policy_model.responses_api_models": {"vllm_model": {"uses_reasoning_parser": False}}},

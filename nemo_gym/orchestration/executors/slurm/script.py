@@ -485,6 +485,8 @@ def _build_vllm_ray_serve_command(
         f" --pipeline-parallel-size {service.pipeline_parallel_size}"
         f" --number-of-instances {service.number_of_instances}"
     )
+    if service.health_check is not None:
+        gateway_args += f" --health-check-timeout-seconds {service.health_check.timeout_seconds}"
     if gpus_per_node_values:
         gateway_args += f" --gpus-per-node {max(gpus_per_node_values)}"
     if service.trust_remote_code:
@@ -1382,6 +1384,14 @@ def reverify_steps(benchmark: BenchmarkRunConfig, remote_bench_dir: Path) -> lis
     return steps
 
 
+def _policy_model_flags(config: SubmitConfig) -> list[str]:
+    # Reverification loads the same server references as collection, including the policy model.
+    policy_type = config.driver.policy_model_type
+    if (config.driver.policy_model or config.driver.remote_endpoint) and policy_type:
+        return [f"--model-type {shlex.quote(policy_type)}"]
+    return []
+
+
 def _command_env(benchmark: BenchmarkRunConfig, remote_bench_dir: Path) -> dict[str, str]:
     """Environment a `command` benchmark gets in place of `gym eval run` arguments.
 
@@ -1584,12 +1594,7 @@ def build_sbatch_script(
     # leaves nothing behind. Making the OUTPUT absolute is what keeps artifacts
     # in the job directory without constraining cwd.
     output_path = f"+output_jsonl_fpath={remote_bench_dir}/{ARTIFACTS_DIRNAME}/{ROLLOUTS_FILENAME}"
-    policy_type = config.driver.policy_model_type
-    extra_flags = (
-        [f"--model-type {shlex.quote(policy_type)}"]
-        if (config.driver.policy_model or config.driver.remote_endpoint) and policy_type
-        else []
-    )
+    extra_flags = _policy_model_flags(config)
     driver_env = dict(config.driver.env)
     if instrumented:
         driver_env = {
