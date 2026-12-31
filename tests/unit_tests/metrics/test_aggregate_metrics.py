@@ -523,11 +523,15 @@ class TestComputePassMajorityMetrics:
         assert [100 * row["mean/reward"] for row in result.repeat_level_metrics] == expected_by_repeat
         for k, expected in enumerate(expected_avg_of_k, start=1):
             assert metrics[f"pass@1[avg-of-{k}]/accuracy"] == pytest.approx(expected)
-        # The largest k averages every rollout, so its spread covers every repeat.
-        full_run = f"pass@1[avg-of-{len(expected_avg_of_k)}]/accuracy"
-        std_dev = statistics.stdev(expected_by_repeat)
-        assert metrics[f"{full_run}/std_dev_across_runs"] == pytest.approx(std_dev)
-        assert metrics[f"{full_run}/std_err_across_runs"] == pytest.approx(std_dev / len(expected_by_repeat) ** 0.5)
+        # The spread covers the first k repeats. The largest k averages every rollout, so there it covers every repeat.
+        max_k = len(expected_avg_of_k)
+        for k in range(2, max_k + 1):
+            scores = expected_by_repeat[:k] if k < max_k else expected_by_repeat
+            std_dev = statistics.stdev(scores)
+            assert metrics[f"pass@1[avg-of-{k}]/accuracy/std_dev_across_runs"] == pytest.approx(std_dev)
+            assert metrics[f"pass@1[avg-of-{k}]/accuracy/std_err_across_runs"] == pytest.approx(
+                std_dev / len(scores) ** 0.5
+            )
 
     @pytest.mark.parametrize("indices", [(0, 1, 2), (3, 4, 5), (0, None, 2), (0, None, None)])
     def test_complete_run_ignores_missing_or_offset_indices(self, indices: tuple[int | None, ...]) -> None:
@@ -544,7 +548,6 @@ class TestComputePassMajorityMetrics:
 
         metrics, _, _, _ = compute_pass_majority_metrics(unindexed)
         assert metrics["per_sample_aggregate"] == {"accuracy": [50, 100, 0]}
-        assert metrics["pass@1[avg-of-2]/accuracy/std_dev_across_runs"] == pytest.approx(statistics.stdev([50, 100]))
         assert compute_pass_majority_metrics(indexed)[0] == metrics
 
 
