@@ -115,7 +115,9 @@ class KubernetesExecutor(BaseExecutor):
                     "context is reachable and `tsh kube login <cluster>` (or equivalent) hasn't expired."
                 )
                 benchmarks.append(
-                    BenchmarkJob(benchmark=name, job_dir=str(base_run_dir / name), job_id=None, error=error)
+                    BenchmarkJob(
+                        benchmark=name, job_dir=str(base_run_dir / name), error=error, submission_unconfirmed=True
+                    )
                 )
                 continue
             if result.returncode == 0:

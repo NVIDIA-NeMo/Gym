@@ -140,6 +140,8 @@ class BenchmarkJob(BaseModel):
     # A resubmit can receive its id even when the cluster cannot append it to the saved answers.
     resubmitted_after: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
     error: str | None = None
+    # The client reported an error after sending the request and cannot rule out a queued job.
+    submission_unconfirmed: bool = Field(default=False, exclude_if=lambda value: not value)
     # Set by a repinned recovery: the Gym commit this benchmark's job runs, when it differs from the submission's.
     gym_commit: str | None = None
     # Set by a recovery that raised the walltime: the Slurm walltime this benchmark's job now runs with.

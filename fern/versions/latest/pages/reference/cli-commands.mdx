@@ -652,8 +652,10 @@ gym env describe --config-paths benchmarks/terminal_bench_4/openclaw.yaml,respon
 ```
 
 Hermes, OpenClaw and OpenCode accept `context_window`, `max_output_tokens`, `execution_timeout_seconds`,
-`model_call_timeout_seconds`, `concurrency`, `system_prompt` and `image_input`. For OpenCode,
-`model_call_timeout_seconds` requires OpenCode 1 with a Gym model server (`model_server`).
+`model_call_timeout_seconds`, `concurrency`, `system_prompt` and `image_input`.
+Hermes applies `execution_timeout_seconds` to each sandbox activation. Calls without an agent session
+run on the host without that time limit.
+For OpenCode, `model_call_timeout_seconds` requires OpenCode 1 with a Gym model server (`model_server`).
 Existing names such as Hermes's `context_length` still work.
 
 ### `gym env resolve`
@@ -1108,8 +1110,9 @@ gym eval sweep --config sweep.yaml                 # submit the jobs
 Submission creates a `sweep-<id>.jsonl` journal beside the manifest. Each cell records
 `submitting` followed by `submitted`, `failed` or `unknown`. The command exits with a nonzero
 status if any submission failed or has an uncertain outcome. A job may already be queued when
-its status is `unknown` or the last record is `submitting`. Check `gym job status <gym_job_id>`
-or the scheduler before retrying.
+its status is `unknown` or the last record is `submitting`. If the Slurm connection drops during
+submission, check `gym job status <gym_job_id>` with the ID from the journal. If `kubectl apply`
+times out, check the Kubernetes namespace for the Job before retrying.
 
 ### `gym eval resubmit`
 

@@ -15,6 +15,7 @@
 import argparse
 import json
 import re
+import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -63,6 +64,16 @@ def _capture_submit(monkeypatch: MonkeyPatch) -> dict:
     return captured
 
 
+def _kubernetes_config(tmp_path):
+    return {
+        "services": {},
+        "compute": {"cluster": {"type": "kubernetes", "namespace": "test", "pvc_name": "workspace"}},
+        "driver": DRIVER,
+        "job": {"output_path": str(tmp_path / "jobs")},
+        "otel": {"enabled": False},
+    }
+
+
 @pytest.mark.parametrize(
     ("benchmarks", "telemetry", "message"),
     [
@@ -78,13 +89,7 @@ def test_sweep_rejects_invalid_second_cell_before_any_apply(
     monkeypatch.setattr(kubernetes, "_kubectl", apply)
     monkeypatch.setattr(kubernetes.shutil, "which", lambda name: "/usr/bin/kubectl")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    base = {
-        "services": {},
-        "compute": {"cluster": {"type": "kubernetes", "namespace": "test", "pvc_name": "workspace"}},
-        "driver": DRIVER,
-        "job": {"output_path": str(tmp_path / "jobs")},
-        "otel": {"enabled": False},
-    }
+    base = _kubernetes_config(tmp_path)
     (tmp_path / "valid.yaml").write_text(yaml.safe_dump(base))
     invalid = dict(base, driver=dict(DRIVER, benchmarks=benchmarks), otel={"enabled": telemetry})
     (tmp_path / "invalid.yaml").write_text(yaml.safe_dump(invalid))
@@ -98,6 +103,31 @@ def test_sweep_rejects_invalid_second_cell_before_any_apply(
     assert not list(tmp_path.glob("sweep-*.jsonl"))
     output = capsys.readouterr().out
     assert "second" in output and message in output
+
+
+def test_sweep_distinguishes_a_kubernetes_timeout_from_a_refusal(tmp_path, monkeypatch) -> None:
+    apply = Mock(
+        side_effect=[
+            subprocess.TimeoutExpired(["kubectl", "apply"], timeout=60),
+            SimpleNamespace(returncode=1, stderr="forbidden"),
+        ]
+    )
+    monkeypatch.setattr(kubernetes, "_kubectl", apply)
+    monkeypatch.setattr(kubernetes.shutil, "which", lambda name: "/usr/bin/kubectl")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    (tmp_path / "submit.yaml").write_text(yaml.safe_dump(_kubernetes_config(tmp_path)))
+    manifest = tmp_path / "sweep.yaml"
+    manifest.write_text("cells:\n  first: {config: submit.yaml}\n  second: {config: submit.yaml}\n")
+
+    with pytest.raises(SystemExit) as error:
+        _eval_sweep(_args(manifest), [])
+
+    assert error.value.code == 1
+    (journal,) = tmp_path.glob("sweep-*.jsonl")
+    receipts = [json.loads(line) for line in journal.read_text().splitlines()]
+    outcomes = [row for row in receipts if row["status"] != "submitting"]
+    assert [(row["cell"], row["status"]) for row in outcomes] == [("first", "unknown"), ("second", "failed")]
+    assert len({row["gym_job_id"] for row in outcomes}) == 2
 
 
 def test_sweep_validates_before_dispatch_and_tracks_cells(tmp_path, monkeypatch: MonkeyPatch) -> None:

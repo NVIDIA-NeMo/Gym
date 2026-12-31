@@ -23,6 +23,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -30,6 +31,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from nemo_gym.cli.main import main
 from nemo_gym.orchestration import submit as api
 from nemo_gym.orchestration.api import SubmitConfig
 from nemo_gym.orchestration.executors.connection import LocalConnection
@@ -205,6 +207,27 @@ def test_the_error_names_the_submission_and_warns_against_submitting_again(
     assert f"gym job status {run_dir.name}" in str(lost.value)
     assert str(run_dir) in str(lost.value)
     assert "Connection closed" in str(lost.value)
+
+
+def test_sweep_can_reconcile_a_job_after_losing_the_slurm_reply(
+    tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path, "gsm8k").model_dump(mode="json", exclude_unset=True)
+    (tmp_path / "submit.yaml").write_text(yaml.safe_dump(config))
+    manifest = tmp_path / "sweep.yaml"
+    manifest.write_text("cells:\n  baseline: {config: submit.yaml}\n")
+    monkeypatch.setattr(sys, "argv", ["gym", "eval", "sweep", "--config", str(manifest)])
+    with monkeypatch.context() as dropped:
+        _lose_the_reply(dropped)
+        with pytest.raises(SystemExit) as error:
+            main()
+
+    assert error.value.code == 1
+    (journal,) = tmp_path.glob("sweep-*.jsonl")
+    receipt = json.loads(journal.read_text().splitlines()[-1])
+    assert (receipt["cell"], receipt["status"]) == ("baseline", "unknown")
+    (found,) = api.status([receipt["gym_job_id"]])
+    assert [(job.state, job.job_id) for job in found.jobs] == [(JobState.RUNNING, "4201")]
 
 
 def test_the_record_is_complete_before_slurm_is_asked(

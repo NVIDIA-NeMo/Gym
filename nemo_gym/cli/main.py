@@ -597,6 +597,7 @@ def _eval_sweep(args: argparse.Namespace, overrides: list[str]) -> None:
     from pydantic import BaseModel, ConfigDict, Field
 
     from nemo_gym.config.config_types import ConfigError
+    from nemo_gym.orchestration.executors.base import SubmissionReplyLostError
     from nemo_gym.orchestration.executors.slurm.scheduler import is_sbatch_unanswered
     from nemo_gym.orchestration.submit import submit, validate_submission
 
@@ -647,11 +648,13 @@ def _eval_sweep(args: argparse.Namespace, overrides: list[str]) -> None:
                 if record is None:
                     raise RuntimeError("No submission receipt")
                 status = "failed" if record.failed else "submitted"
-                if any(is_sbatch_unanswered(job.error or "") for job in record.failed):
+                if any(job.submission_unconfirmed or is_sbatch_unanswered(job.error or "") for job in record.failed):
                     status = "unknown"
                 receipt = {**entry, "gym_job_id": record.gym_job_id, "status": status}
+            except SubmissionReplyLostError as exc:
+                receipt = {**entry, "gym_job_id": exc.gym_job_id, "status": "unknown"}
             except Exception as exc:
-                # A lost submit reply may already have dispatched a job. Leave reconciliation to the operator.
+                # A submission error alone cannot prove the scheduler rejected the job.
                 receipt = {**entry, "status": "unknown", "error_type": type(exc).__name__}
             print(json.dumps(receipt), file=stream, flush=True)
             print(json.dumps(receipt), flush=True)

@@ -43,7 +43,7 @@ from nemo_gym.orchestration.api import (
     SubmitConfig,
     VllmPDServiceConfig,
 )
-from nemo_gym.orchestration.executors.base import BaseExecutor, UnsupportedOperationError
+from nemo_gym.orchestration.executors.base import BaseExecutor, SubmissionReplyLostError, UnsupportedOperationError
 from nemo_gym.orchestration.executors.capabilities import Inspectable, LogReadable, Resubmittable, Terminable
 from nemo_gym.orchestration.executors.connection import (
     Connection,
@@ -241,10 +241,11 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                 try:
                     output = conn.run([*submission_env, *token_export, *submits])
                 except Exception as error:
-                    raise RuntimeError(
+                    raise SubmissionReplyLostError(
                         f"Slurm's reply to submission {gym_job_id} was lost, so its jobs may be queued or running. "
                         f"Before submitting again, check `gym job status {gym_job_id}` and cancel what you do not "
-                        f"need. Its record is in {remote_run_dir}. Cause: {error}"
+                        f"need. Its record is in {remote_run_dir}. Cause: {error}",
+                        gym_job_id=gym_job_id,
                     ) from error
                 record = self._with_sbatch_results(record, output)
                 # Inside the connection, because that is the transport the write

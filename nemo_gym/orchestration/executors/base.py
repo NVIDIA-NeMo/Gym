@@ -44,6 +44,14 @@ class UnsupportedOperationError(RuntimeError):
     """The executor does not implement this operation."""
 
 
+class SubmissionReplyLostError(RuntimeError):
+    """The scheduler may have accepted jobs. Use the saved submission ID to reconcile them."""
+
+    def __init__(self, message: str, *, gym_job_id: str) -> None:
+        super().__init__(message)
+        self.gym_job_id = gym_job_id
+
+
 class SchedulerRefusedError(RuntimeError):
     """The scheduler refused to queue a resubmitted job; ``detail`` holds its text verbatim and the job dir's state."""
 
