@@ -50,6 +50,7 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
     render_resume_epilogue,
     render_resume_prologue,
 )
+from nemo_gym.orchestration.export_state import METRICS_DIGEST_KEY, aggregate_metrics_digest
 
 
 # ---------------------------------------------------------------------------
@@ -1722,6 +1723,29 @@ def test_follow_up_requires_every_configured_export_even_without_live_tracking(t
     else:
         assert result.returncode == 1 and EXPORT_RECEIPT_MISSING in (tmp_path / INCOMPLETE_MARKER_NAME).read_text()
     assert not _sbatch_calls(tmp_path)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("exported", ["current", "earlier"])
+def test_a_follow_up_ends_the_chain_only_when_the_current_metrics_were_exported(tmp_path, monkeypatch, exported):
+    # The run was exported, repaired by a later job, and that job was cut before its export step.
+    _finished_run(tmp_path, monkeypatch, config="mlflow_tracking_required: false\n", receipt=None)
+    (tmp_path / ".gym_job_chain").write_text("100\n")
+    digest = aggregate_metrics_digest(tmp_path / "artifacts/rollouts_aggregate_metrics.json")
+    if exported == "earlier":
+        digest = "0" * 64
+    (tmp_path / "exports").mkdir()
+    (tmp_path / "exports/evalrdl.result.json").write_text(
+        json.dumps({"state": "succeeded", METRICS_DIGEST_KEY: digest})
+    )
+
+    result = _run_prologue(tmp_path, ResumeConfig(), "TIMEOUT", exports=("evalrdl",))
+
+    if exported == "current":
+        assert result.returncode == 0 and "Run complete" in result.stdout, result.stdout + result.stderr
+    else:
+        assert result.returncode == 1 and "unfinished export: evalrdl" in result.stdout, result.stdout + result.stderr
+        assert EXPORT_RECEIPT_MISSING in (tmp_path / INCOMPLETE_MARKER_NAME).read_text()
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")

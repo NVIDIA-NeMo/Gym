@@ -291,7 +291,19 @@ Credentials are not export settings. `resolved-config.yaml` and `--resolve-only`
 
 **When exports run.** After `gym eval run` finishes with exit code 0. A failed or incomplete run is never exported, and a run that is killed at the time limit leaves its exports for the job that resumes it. `atif` runs first and the others in the order you list them, so an `evalrdl` upload includes the trajectories. With `otel` enabled, an `evalrdl` export also stops the telemetry collector before the first export, so that the upload includes the job's telemetry: the exports start 20 seconds later, or up to about 3 minutes later when the collector is slow to finish, and nothing after that is collected. Exports never change the job's exit code: the exit code of `gym eval run` is written to `<benchmark dir>/eval.exit` and is the job's own.
 
-**Results.** Each export writes `<benchmark dir>/exports/<exporter>.result.json`. No file means the export was never attempted, `{"state": "running"}` means it was interrupted (for example at the time limit), and anything else is its final result (`state` is `succeeded`, `skipped` or `failed`, with `exit_code`, `error` and `detail`). An export whose result is `succeeded` or `skipped` is not repeated if the job runs it again; a failed or interrupted one is retried. To export again, delete its result file (and, for `mlflow` and `wandb`, the `<stem>_<exporter>_export_done` file next to the rollouts).
+**Results.** Each export writes `<benchmark dir>/exports/<exporter>.result.json`. No file means the export was never attempted, `{"state": "running"}` means it was interrupted (for example at the time limit), and anything else is its final result (`state` is `succeeded`, `skipped` or `failed`, with `exit_code`, `error` and `detail`). An export whose result is `succeeded` or `skipped` is not repeated if the job runs it again, unless the run's aggregate metrics changed; a failed or interrupted one is retried.
+
+**After a repair.** A later job or `gym eval aggregate` can change a finished run's aggregate metrics, which leaves its earlier exports out of date. The result file keeps a digest of the exported metrics (`aggregate_metrics_digest`). When it no longer matches, the export runs again at the end of a job queued by `gym eval resubmit`, or when you [recover the complete run](/orchestration/how-to/resumable-runs#retry-unfinished-exports). A follow-up job of the chain does not export a complete run: it stops and names the recovery command. What a repeated export does depends on the exporter:
+
+- `evalrdl` uploads the run again.
+- `mlflow` and `wandb` refuse a run whose files changed after they exported it. Their result becomes `failed` and names the file to remove first.
+- `atif` is not repeated, because it exports trajectories and no metrics.
+
+A later job that only finishes a [reverify](#reverify) step does not change the run's aggregate metrics, so it repeats no export.
+
+An export whose result file has no digest is not repeated either: an older Gym wrote it, or the metrics could not be read at the time. `gym eval status` shows the recorded result; `gym eval resubmit <GYM_JOB_ID> <BENCHMARK> --recover --inspect` shows whether it is still current.
+
+**Export again yourself.** For `mlflow` and `wandb`, first delete the `<stem>_<exporter>_export_done` file next to the rollouts. For `atif`, move its output directory away. Then delete the result file and [recover the run](/orchestration/how-to/resumable-runs#retry-unfinished-exports). This needs a `resumable` run whose `gym_install.ref` is a full commit hash. For any other run, leave the result file and use `gym eval export <exporter> --rollouts <path>` with the exporter's settings.
 
 **Validation.** Submit rejects, before anything is sent: an unknown exporter or setting, settings the exporter would not accept (for example a missing `agent_version` for `atif`, or an `mlflow` export without a tracking URI and experiment), an export on a benchmark that also enables the same live exporter in its `run` settings (the run would be logged twice), `export` on a benchmark with a `command`, and exports on Kubernetes compute.
 

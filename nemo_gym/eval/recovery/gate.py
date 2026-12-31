@@ -1853,6 +1853,12 @@ def operator_verdict(
         states = "exports: " + ", ".join(f"{result['exporter']} {result['state']}" for result in unfinished)
         names = ", ".join(result["exporter"] for result in unfinished)
         action = f"retry {names} exports with {_command(decision)}"
+        if any(result["state"] == "failed" for result in unfinished):
+            # A retry alone does not fix every failure: a tracking backend keeps refusing a repaired run, for example.
+            action = (
+                "fix the error of each failed export (see `exports` in this response, or "
+                f"exports/<exporter>.result.json), then {action}"
+            )
         if delivery:
             states = f"{delivery[0]}; {states}"
             action = f"{delivery[1]}; {action}"

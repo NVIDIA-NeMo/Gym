@@ -48,20 +48,20 @@ class SummaryExporter(Exporter):
             rollouts = artifacts.rollouts_jsonl_fpath
             run_id = hashlib.sha256(str(rollouts.resolve()).encode()).hexdigest()[:8]
             destination = self.config.destination_dirpath / f"{rollouts.stem}_{run_id}_summary.json"
-            if destination.exists():
-                return ExportResult.skipped(reason="already exported", destination=str(destination))
 
             with rollouts.open("rb") as lines:
                 rollout_count = sum(1 for line in lines if line.strip())
-            summary = {
-                "rollouts": rollout_count,
-                "aggregate_metrics": json.loads(artifacts.aggregate_metrics_json_fpath.read_text()),
-            }
-            # Publish only a complete file, because the existence check above treats any file as done.
+            metrics = json.loads(artifacts.aggregate_metrics_json_fpath.read_text())
+            summary = json.dumps({"rollouts": rollout_count, "aggregate_metrics": metrics}, indent=2, sort_keys=True)
+            # Compare the contents: a repaired run has new results, which replace the ones exported before.
+            if destination.is_file() and destination.read_text() == summary:
+                return ExportResult.skipped(reason="already exported", destination=str(destination))
+
+            # Publish only a complete file, so a failed write leaves an earlier summary as it was.
             destination.parent.mkdir(parents=True, exist_ok=True)
             temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
             try:
-                temporary.write_text(json.dumps(summary, indent=2))
+                temporary.write_text(summary)
                 temporary.replace(destination)
             finally:
                 temporary.unlink(missing_ok=True)

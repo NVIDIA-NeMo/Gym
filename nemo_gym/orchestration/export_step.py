@@ -17,7 +17,7 @@
 The driver step of a job runs this after `gym eval run`, once per configured export:
 `python3 -m nemo_gym.orchestration.export_step <exporter> +key=value ...`. The exporters themselves know nothing
 about it; what a job needs on top of them (telling several exports apart afterwards, not repeating one that
-finished, retrying one that was interrupted) lives here.
+finished unless the run's metrics changed, retrying one that was interrupted) lives here.
 """
 
 import json
@@ -36,14 +36,20 @@ from nemo_gym.artifacts.exporters.base import ExportResult, ExportState
 from nemo_gym.artifacts.run_artifacts import RunArtifacts
 from nemo_gym.config.config_types import RunExportConfig
 from nemo_gym.orchestration.executors.slurm.job_allocations import record_own_allocation
-from nemo_gym.orchestration.exports import RESULT_JSON_FPATH_KEY
+from nemo_gym.orchestration.export_state import (
+    FINISHED_STATES,
+    METRICS_DIGEST_KEY,
+    aggregate_metrics_digest,
+    export_state,
+)
+from nemo_gym.orchestration.exports import RESULT_JSON_FPATH_KEY, ROLLOUTS_JSONL_FPATH_KEY
 from nemo_gym.rollouts.rollout_store import incomplete_run_export_error
+from nemo_gym.utils.path_utils import aggregate_metrics_path_for
 
 
 RUNNING_STATE = "running"
 # The job directory, which the driver step of a submitted benchmark gets in its environment.
 BENCH_DIR_ENV = "NEMO_GYM_BENCH_DIR"
-_FINAL_STATES = (ExportState.SUCCEEDED.value, ExportState.SKIPPED.value)
 
 
 def _write_json_atomically(path: Path, payload: dict[str, Any]) -> None:
@@ -56,12 +62,13 @@ def _write_json_atomically(path: Path, payload: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _read_state(path: Path) -> Optional[str]:
+def _current_metrics_digest(global_config_dict: DictConfig) -> str | None:
+    """The digest of the run's metrics; None without a usable rollouts path, which the settings model reports later."""
     try:
-        state = json.loads(path.read_text()).get("state")
-    except (OSError, ValueError, AttributeError):
+        metrics_fpath = aggregate_metrics_path_for(Path(global_config_dict.get(ROLLOUTS_JSONL_FPATH_KEY)))
+    except (TypeError, ValueError):
         return None
-    return state if isinstance(state, str) else None
+    return aggregate_metrics_digest(metrics_fpath)
 
 
 def _result_payload(result: ExportResult) -> dict[str, Any]:
@@ -74,15 +81,17 @@ def run_export(name: str, global_config_dict: DictConfig) -> ExportResult:
     `result_json_fpath` is a setting of this step, not of the exporters. When it is set, the outcome is also kept
     in that file, which is how a job that runs several exports can tell them apart afterwards: no file means never attempted, `running` means interrupted (for
     example at the walltime), and anything else is a final result. An export that already succeeded or was
-    skipped is not repeated; a failed or interrupted one is retried. A configuration error is recorded as a
-    failed result too, and still raised.
+    skipped is repeated only when the run's aggregate metrics changed since; a failed or interrupted one is
+    retried. A configuration error is recorded as a failed result too, and still raised.
     """
-    # Only the result file is read here; the rest of the shared settings are validated inside the recording
+    # Only the result file is validated here; the rest of the shared settings are validated inside the recording
     # boundary below, so an error in them is written to the result file too.
     result_fpath = TypeAdapter(Optional[Path]).validate_python(global_config_dict.get(RESULT_JSON_FPATH_KEY))
+    # Taken before the export, so metrics that change while it runs are exported by the next attempt.
+    metrics_digest = _current_metrics_digest(global_config_dict)
     if result_fpath is not None:
-        previous = _read_state(result_fpath)
-        if previous in _FINAL_STATES:
+        previous = export_state(result_fpath, metrics_digest)
+        if previous in FINISHED_STATES:
             return ExportResult.skipped(
                 reason="a previous attempt already finished this export", previous_state=previous
             )
@@ -105,7 +114,10 @@ def run_export(name: str, global_config_dict: DictConfig) -> ExportResult:
             )
         raise
     if result_fpath is not None:
-        _write_json_atomically(result_fpath, _result_payload(result))
+        payload = _result_payload(result)
+        if exporter.publishes_aggregate:
+            payload[METRICS_DIGEST_KEY] = metrics_digest
+        _write_json_atomically(result_fpath, payload)
     return result
 
 

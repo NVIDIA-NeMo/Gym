@@ -14,14 +14,16 @@
 # limitations under the License.
 """Post-run exports of a submitted benchmark: which ones apply, with what settings, and whether they are valid."""
 
-import json
+import shlex
 from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from nemo_gym.artifacts.exporter_registry import RUN_EXPORTER_CONFIGS
 from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME, EXPORT_RESULT_SUFFIX, EXPORTS_DIRNAME
+from nemo_gym.orchestration.export_state import FINISHED_STATES
 from nemo_gym.orchestration.jobs import ROLLOUTS_FILENAME
+from nemo_gym.utils.path_utils import aggregate_metrics_path_for
 
 
 if TYPE_CHECKING:
@@ -33,6 +35,8 @@ if TYPE_CHECKING:
 ROLLOUTS_JSONL_FPATH_KEY = "rollouts_jsonl_fpath"
 RESULT_JSON_FPATH_KEY = "result_json_fpath"
 RESERVED_SETTINGS = (ROLLOUTS_JSONL_FPATH_KEY, RESULT_JSON_FPATH_KEY, "exporter")
+# Prints the states of a run's exports on a host without Gym; the module's docstring describes its arguments.
+EXPORT_STATE_SCRIPT = Path(__file__).with_name("export_state.py").read_text()
 _GYM_JOB_ID_PREFIX = "gym-job-"
 
 
@@ -72,21 +76,13 @@ def effective_exports(config: "SubmitConfig", benchmark_name: str) -> dict[str, 
 
 
 def pending_exports(conn: "Connection", job_dir: Path, names: list[str]) -> dict[str, Literal["pending", "failed"]]:
-    """Read the post-run result files together, matching the export step's terminal states."""
-    from nemo_gym.orchestration.executors.slurm_status import parse_read_files_output, render_read_files_script
-
-    paths = [job_dir / EXPORTS_DIRNAME / f"{name}{EXPORT_RESULT_SUFFIX}" for name in names]
-    files = parse_read_files_output(conn.run(render_read_files_script(paths)), paths)
-    pending: dict[str, Literal["pending", "failed"]] = {}
-    for name, path in zip(names, paths, strict=True):
-        try:
-            result = json.loads(files[path] or "null")
-        except ValueError:
-            result = None
-        state = result.get("state") if isinstance(result, dict) else None
-        if state not in ("succeeded", "skipped"):
-            pending[name] = "failed" if state == "failed" else "pending"
-    return pending
+    """The exports that still have to run, by the export step's own rule, read where the run's files are."""
+    metrics = aggregate_metrics_path_for(job_dir / ARTIFACTS_DIRNAME / ROLLOUTS_FILENAME)
+    results = [job_dir / EXPORTS_DIRNAME / f"{name}{EXPORT_RESULT_SUFFIX}" for name in names]
+    output = conn.run([shlex.join(["python3", "-c", EXPORT_STATE_SCRIPT, str(metrics), *map(str, results)])])
+    # Only the last line: a login shell may print its own before it.
+    states = zip(names, output.splitlines()[-1].split(), strict=True)
+    return {name: state for name, state in states if state not in FINISHED_STATES}
 
 
 def export_run_settings(

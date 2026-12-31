@@ -16,17 +16,20 @@
 
 import json
 import os
+import shlex
 import subprocess
 from types import SimpleNamespace
 
 import pytest
+from omegaconf import OmegaConf
 
+from nemo_gym.artifacts.exporters.base import ExportResult
 from nemo_gym.eval.recovery.decision import (
     RecoveryAction,
     RecoveryDecision,
 )
 from nemo_gym.eval.recovery.evidence import CollectedEvidence
-from nemo_gym.orchestration import submit
+from nemo_gym.orchestration import export_step, submit
 from nemo_gym.orchestration.api import SubmitConfig
 from nemo_gym.orchestration.executors import slurm as sm
 from nemo_gym.orchestration.executors.base import BaseExecutor
@@ -36,7 +39,8 @@ from nemo_gym.orchestration.executors.slurm import executor as slurm_executor
 from nemo_gym.orchestration.executors.slurm import judge_job as slurm_judge_job
 from nemo_gym.orchestration.executors.slurm import reader as slurm_reader
 from nemo_gym.orchestration.executors.slurm import scheduler as slurm_scheduler
-from nemo_gym.orchestration.exports import pending_exports
+from nemo_gym.orchestration.export_state import METRICS_DIGEST_KEY, aggregate_metrics_digest
+from nemo_gym.orchestration.exports import export_run_settings, pending_exports
 
 
 RECEIPT = {"run_id": "post-run", "current": True, "uploaded_rollouts": True, "rollout_projection_version": 1}
@@ -145,6 +149,110 @@ def test_inspection_names_unfinished_exports_without_running_them(healthy_run, t
     assert out.gate_task["status"] == "SUCCESS"
     assert state in out.operator_verdict["reason"] and "nothing to recover" not in out.operator_verdict["reason"]
     assert "evalrdl" in out.operator_verdict["action"] and "--recover" in out.operator_verdict["action"]
+    # A retry alone cannot fix every failure, so the operator is sent to the recorded error first.
+    assert ("fix the error" in out.operator_verdict["action"]) == (state == "failed")
+
+
+def test_recover_exports_again_after_a_repair_changed_the_scores(healthy_run, tmp_path, monkeypatch):
+    """A judge-only job changes the scores and runs no exports itself, so the next recovery sends them."""
+    sent = []
+
+    class Exporter:
+        publishes_aggregate = True
+
+        @classmethod
+        def from_global_config(cls, config):
+            return cls()
+
+        def export(self, artifacts):
+            [entry] = json.loads(artifacts.aggregate_metrics_json_fpath.read_text())
+            sent.append(entry["agent_metrics"]["mean/reward"])
+            return ExportResult.succeeded()
+
+    def save_metrics(reward):
+        entry = {"agent_ref": {"name": "agent"}, "agent_metrics": {"mean/reward": reward}}
+        (tmp_path / "artifacts/rollouts_aggregate_metrics.json").write_text(json.dumps([entry]))
+
+    def export(self, record, benchmark, evidence, *, post_run):
+        settings = export_run_settings(
+            post_run, {}, benchmark_name="bench", gym_job_id="gym-job-a", bench_dir=tmp_path
+        )
+        return {
+            "exporter": post_run,
+            "state": export_step.run_export(post_run, OmegaConf.create(settings)).state.value,
+        }
+
+    class LoginShell(LocalConnection):
+        def run(self, commands):
+            return super().run(["echo Welcome to the login node", *commands])
+
+    def recover():
+        monkeypatch.setattr(healthy_run, "pending", pending_exports(LoginShell(), tmp_path, ["evalrdl"]))
+        return submit.recover("gym-job-a", "bench").exports
+
+    monkeypatch.setattr(export_step, "load_run_exporter_class", lambda name: Exporter)
+    monkeypatch.setattr(healthy_run, "export_tracking", export)
+    (tmp_path / "artifacts").mkdir()
+    save_metrics(0.5)
+    assert recover() == [{"exporter": "evalrdl", "state": "succeeded"}]
+    assert recover() is None
+
+    save_metrics(0.75)
+
+    assert pending_exports(LoginShell(), tmp_path, ["evalrdl"]) == {"evalrdl": "pending"}
+    assert recover() == [{"exporter": "evalrdl", "state": "succeeded"}]
+    assert recover() is None
+    assert sent == [0.5, 0.75]
+
+
+@pytest.mark.parametrize(
+    ("repaired", "step_exports", "state"),
+    [(False, False, "skipped"), (True, False, "failed"), (True, True, "skipped")],
+    ids=["nothing-changed", "step-skips-outdated-result", "destination-has-the-new-metrics"],
+)
+def test_slurm_recovery_does_not_believe_a_pinned_gym_that_skips_an_outdated_export(
+    tmp_path, monkeypatch, repaired, step_exports, state
+):
+    """The step of a Gym from before the metrics digest skips every finished result, changed metrics or not."""
+    job = tmp_path / "run" / "bench"
+    metrics = job / "artifacts/rollouts_aggregate_metrics.json"
+    result = job / "exports/evalrdl.result.json"
+    for path in (metrics, result):
+        path.parent.mkdir(parents=True)
+    metrics.write_text('[{"agent_metrics": {"mean/reward": 0.5}}]')
+    result.write_text(json.dumps({"state": "succeeded", METRICS_DIGEST_KEY: aggregate_metrics_digest(metrics)}))
+    if repaired:
+        metrics.write_text('[{"agent_metrics": {"mean/reward": 0.75}}]')
+    before = result.read_text()
+    after = json.dumps({"state": "skipped", METRICS_DIGEST_KEY: aggregate_metrics_digest(metrics)})
+    save_result = f"printf %s {shlex.quote(after)} > {shlex.quote(str(result))}; " if step_exports else ""
+    config = SubmitConfig.model_validate(
+        {
+            "services": {},
+            "compute": {"test": {"type": "slurm", "account": "test"}},
+            "driver": {"gym_install": {"ref": "a" * 40}, "benchmarks": {"bench": {"export": {"evalrdl": {}}}}},
+            "job": {"output_path": str(tmp_path)},
+            "otel": {"enabled": False},
+        }
+    )
+    monkeypatch.setattr(sm.SlurmExecutor, "_saved_config", staticmethod(lambda conn, run_dir: config))
+    step = f"bash -c {shlex.quote(save_result + 'echo Export evalrdl: skipped')}"
+    monkeypatch.setattr(slurm_executor, "render_driver_entrypoint", lambda **kwargs: step)
+    record = SimpleNamespace(
+        hostname=None,
+        gym_job_id="gym-job-a",
+        benchmarks=[job],
+        run_dir=str(job.parent),
+        benchmark_job=lambda _: SimpleNamespace(job_dir=str(job)),
+    )
+
+    outcome = sm.SlurmExecutor().export_tracking(record, "bench", None, post_run="evalrdl")
+
+    assert outcome["state"] == state
+    assert ("error" in outcome) == (state == "failed")
+    if state == "failed":
+        assert f"remove {result} and recover again" in outcome["error"]
+    assert result.read_text() == (after if step_exports else before)
 
 
 def test_one_failed_export_does_not_block_the_remaining_exports(healthy_run, monkeypatch):
