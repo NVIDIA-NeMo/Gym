@@ -84,6 +84,8 @@ ROLLOUTS_FILENAME = "rollouts.jsonl"
 EVAL_EXIT_FILENAME = "eval.exit"
 # Created by the export tail when the evaluation succeeded; one file per attempt, so `.<Slurm job id>` follows.
 EVAL_SUCCEEDED_FILENAME = "eval.succeeded"
+# Created by the export tail when a reverify step succeeded; `.<step name>` follows.
+REVERIFY_SUCCEEDED_FILENAME = "reverify.succeeded"
 # How the export tail asks the job script to stop the telemetry collector before an upload, and learns that it has:
 # `.<Slurm job id>.requested` and `.<Slurm job id>.done` follow.
 TELEMETRY_FLUSH_FILENAME = "telemetry.flush"
