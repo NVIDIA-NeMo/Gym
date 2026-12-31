@@ -3149,6 +3149,79 @@ class TestIgnoredAgentTypeSelection:
         self._check(self._taskset_config(), DictConfig({"overlay": {"timeout": 60}}))
 
 
+class TestIgnoredServerOverrides:
+    """Server settings on the command line that no server takes are reported, not dropped in silence."""
+
+    REAL_NAME = "harbor_my_5ftasks_environment"
+    MISTYPED_NAME = "harbor_my_tasks_environment"
+
+    @staticmethod
+    def _settings(**settings) -> dict:
+        return {"environment_servers": {"harbor": settings}}
+
+    def _parse(self, monkeypatch: MonkeyPatch, override: dict, **blocks: dict) -> DictConfig:
+        """Parse a run whose environment server inherits a shipped one, as a task folder's does."""
+        config = {
+            "harbor_environment_server": self._settings(entrypoint="app.py"),
+            self.REAL_NAME: {"_inherit_from": "harbor_environment_server"},
+            "error_on_almost_servers": False,
+            **blocks,
+        }
+        monkeypatch.setattr(
+            GlobalConfigDictParser, "parse_global_config_dict_from_cli", lambda parser: DictConfig(override)
+        )
+        return GlobalConfigDictParser().parse(
+            GlobalConfigDictParserConfig(
+                initial_global_config_dict=OmegaConf.merge(
+                    GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT, config
+                ),
+                skip_load_from_dotenv=True,
+                offline=True,
+            )
+        )
+
+    @mark.parametrize(
+        ("name", "hint"),
+        [
+            (MISTYPED_NAME, f"Did you mean: '{REAL_NAME}'?"),
+            ("judge", f"Available environment_servers: '{REAL_NAME}'"),
+        ],
+    )
+    def test_an_override_of_an_unconfigured_server_warns(
+        self, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture, name: str, hint: str
+    ) -> None:
+        self._parse(monkeypatch, {name: self._settings(turn_sessions="continue")})
+
+        assert (
+            f"Ignoring the command-line environment_servers settings under '{name}': "
+            f"no server with that name is configured. {hint}"
+        ) in caplog.text
+
+    @mark.parametrize("name", [REAL_NAME, "harbor_environment_server"])
+    def test_an_override_that_reaches_a_server_does_not_warn(
+        self, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture, name: str
+    ) -> None:
+        resolved = self._parse(monkeypatch, {name: self._settings(turn_sessions="continue")})
+
+        assert resolved[self.REAL_NAME].environment_servers.harbor.turn_sessions == "continue"
+        assert "Ignoring the command-line" not in caplog.text
+
+    def test_settings_from_a_config_are_not_reported(
+        self, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+    ) -> None:
+        """A config may carry settings for a server that only some of the runs using it define."""
+        self._parse(monkeypatch, {}, other_environment=self._settings(turn_sessions="continue"))
+
+        assert "Ignoring the command-line" not in caplog.text
+
+    def test_a_server_that_fails_validation_is_left_to_the_almost_server_report(
+        self, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+    ) -> None:
+        self._parse(monkeypatch, {"no_domain": {"resources_servers": {"mcqa": {"entrypoint": "app.py"}}}})
+
+        assert "Ignoring the command-line" not in caplog.text
+
+
 class TestComposeUnboundAgent:
     """Composition of a standalone agent config onto the environment's agent instances."""
 
