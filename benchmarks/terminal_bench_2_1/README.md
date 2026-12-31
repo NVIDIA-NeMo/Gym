@@ -72,7 +72,8 @@ that cannot hold the rest at startup, and a task whose verifier does not fit at 
 Prepare resolves the override into every task's `timeout_sec` before writing the rows, and the server resolves the
 task it serves the same way, so each row's `responses_create_params.metadata.agent_timeout_sec` (copied into its
 result) is the requested budget, and a resume with a different override is refused as changed inputs. The harness
-can still cap it with its own limit. Report the budget with the score.
+can still cap it with its own limit; resume also refuses a change to that limit (an omitted one counted at its
+default) that changes the effective budget. Report the budget with the score.
 
 ### Tasks the resources server repairs
 

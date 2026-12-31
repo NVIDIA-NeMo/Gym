@@ -330,7 +330,7 @@ def harbor_server(**settings) -> dict:
 
 @pytest.mark.parametrize(("saved", "current"), [(10800, 21600), (None, 21600), (21600, None)])
 def test_a_changed_agent_time_limit_refuses_the_resume(tmp_path: Path, saved, current) -> None:
-    # The materialized rows keep each task's own limit, so only the configuration shows the changed budget.
+    # Prepared rows carry the resolved limit too; the configuration names the changed setting.
     path, materialized = saved_run(tmp_path, harbor_server(agent_timeout_sec_override=saved))
     resumed = current_manifest(tmp_path, harbor_server(agent_timeout_sec_override=current))
 
@@ -443,6 +443,54 @@ def test_a_second_ceiling_can_keep_the_effective_harbor_budget_unchanged(tmp_pat
     limits["agent_max_timeout_sec"] = 7200
     with pytest.raises(ConfigError, match="miniswe_sandboxed_agent.agent_max_timeout_sec"):
         validate_resume(path, current_manifest(tmp_path, config), materialized)
+
+
+@pytest.mark.parametrize(
+    ("harness", "before", "after"),
+    [
+        # Simple Agent's sandbox loop runs under min(task budget, sandbox_runner_timeout_seconds).
+        ("simple_agent", {"sandbox_runner_timeout_seconds": 10800}, {"sandbox_runner_timeout_seconds": 21600}),
+        ("simple_agent", {"sandbox_runner_timeout_seconds": 10800}, {}),  # omitted: its 21600 default
+        # BrowseComp's rollout_timeout_s caps below a fixed runner limit.
+        (
+            "browsecomp_agent",
+            {"sandbox_runner_timeout_seconds": 3600, "rollout_timeout_s": 120},
+            {"sandbox_runner_timeout_seconds": 3600, "rollout_timeout_s": 600},
+        ),
+        ("browsecomp_agent", {}, {"rollout_timeout_s": 600}),  # omitted: no rollout limit, the runner's 3600
+    ],
+)
+def test_resume_refuses_a_ceiling_change_that_changes_the_effective_budget(
+    tmp_path: Path, harness: str, before: dict, after: dict
+) -> None:
+    path, materialized = saved_run(tmp_path, harbor_with_agent(harness, **before))
+    resumed = current_manifest(tmp_path, harbor_with_agent(harness, **after))
+
+    with pytest.raises(ConfigError, match=f"semantic settings differ: .*worker.responses_api_agents.{harness}"):
+        validate_resume(path, resumed, materialized)
+    assert not resume_drift_path_for(path).exists()
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [({}, {"wall_clock_timeout_sec": 21600}), ({"wall_clock_timeout_sec": 21600}, {})],
+)
+def test_an_omitted_ceiling_resumes_as_its_default_written_out(tmp_path: Path, before: dict, after: dict) -> None:
+    # ReAct Toolbelt's default wall_clock_timeout_sec is 21600; under a 600 s override both runs get 600 s.
+    path, materialized = saved_run(tmp_path, harbor_with_agent("react_toolbelt_agent", override=600, **before))
+    resumed = current_manifest(tmp_path, harbor_with_agent("react_toolbelt_agent", override=600, **after))
+
+    with pytest.warns(UserWarning, match="react_toolbelt_agent.wall_clock_timeout_sec"):
+        assert validate_resume(path, resumed, materialized) is not None
+
+
+def test_an_omitted_binding_ceiling_compares_at_its_default(tmp_path: Path) -> None:
+    # Terminus 2's default timeout is 10800: writing it out under a 21600 override changes nothing, raising it does.
+    path, materialized = saved_run(tmp_path, harbor_with_agent())
+    with pytest.warns(UserWarning, match="terminus_2_agent.timeout"):
+        assert validate_resume(path, current_manifest(tmp_path, harbor_with_agent(timeout=10800)), materialized)
+    with pytest.raises(ConfigError, match="terminus_2_agent.timeout"):
+        validate_resume(path, current_manifest(tmp_path, harbor_with_agent(timeout=21600)), materialized)
 
 
 def judge_with_template(template: str) -> dict:
