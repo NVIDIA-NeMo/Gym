@@ -38,6 +38,7 @@ from pydantic import (
 
 from nemo_gym.config.secret_utils import MASKED_VALUE, mask_url_passwords
 from nemo_gym.orchestration.executors.script_templates import bash_var
+from nemo_gym.orchestration.executors.utils import iter_run_overrides
 
 
 # Reject unknown fields on all config models so typos in YAML surface immediately.
@@ -989,13 +990,12 @@ class SubmitConfig(_StrictModel):
         if isinstance(policy_service, VllmServiceConfig) and policy_service.reasoning_parser:
             if "policy_model_type" not in self.driver.model_fields_set:
                 self.driver.policy_model_type = "vllm_model"
+            parser_key = "policy_model.responses_api_models.vllm_model.uses_reasoning_parser"
             for name, bench in self.driver.benchmarks.items():
-                key = "policy_model.responses_api_models.vllm_model.uses_reasoning_parser"
-                value = bench.run.get(key)
-                nested = bench.run
-                for part in key.split("."):
-                    nested = nested.get(part) if isinstance(nested, dict) else None
-                if any(str(setting).lower() in {"false", "0", "no", "off"} for setting in (nested, value)):
+                if any(
+                    key == parser_key and str(value).lower() in {"false", "0", "no", "off"}
+                    for key, value in iter_run_overrides(bench.run)
+                ):
                     raise ValueError(
                         f"Benchmark {name!r} disables uses_reasoning_parser but the service sets reasoning_parser"
                     )

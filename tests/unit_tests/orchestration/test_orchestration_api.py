@@ -70,24 +70,41 @@ def test_typed_policy_switches_without_editing_the_benchmark() -> None:
     assert SubmitConfig.model_validate(hosted.model_dump()) == hosted
 
 
-def test_typed_parser_rejects_conflicting_model_and_duplicate_flags() -> None:
-    service = dict(SERVICE, reasoning_parser="parser", health_check={"timeout_seconds": 901})
-    key = "policy_model.responses_api_models.vllm_model.uses_reasoning_parser"
-    driver = dict(DRIVER, policy_model="svc", benchmarks={"gsm8k": {"run": {key: False}}})
-    with pytest.raises(ValidationError, match="uses_reasoning_parser"):
+@pytest.mark.parametrize(
+    "run",
+    [
+        {"policy_model.responses_api_models.vllm_model.uses_reasoning_parser": False},
+        {"policy_model.responses_api_models.vllm_model": {"uses_reasoning_parser": False}},
+        {"policy_model.responses_api_models": {"vllm_model.uses_reasoning_parser": False}},
+        {"policy_model.responses_api_models": {"vllm_model": {"uses_reasoning_parser": False}}},
+        {"policy_model": {"responses_api_models.vllm_model.uses_reasoning_parser": False}},
+        {"policy_model": {"responses_api_models.vllm_model": {"uses_reasoning_parser": False}}},
+        {"policy_model": {"responses_api_models": {"vllm_model.uses_reasoning_parser": False}}},
+        {"policy_model": {"responses_api_models": {"vllm_model": {"uses_reasoning_parser": "False"}}}},
+    ],
+)
+def test_typed_parser_rejects_conflicting_run_overrides(run) -> None:
+    service = dict(SERVICE, reasoning_parser="parser")
+    driver = dict(DRIVER, policy_model="svc", benchmarks={"gsm8k": {"run": run}})
+    with pytest.raises(ValidationError, match="gsm8k.*uses_reasoning_parser"):
         SubmitConfig.model_validate(_config(services={"svc": service}, driver=driver))
-    config = SubmitConfig.model_validate(_config(services={"svc": service}))
+
+
+def test_typed_parser_accepts_consistent_run_overrides() -> None:
+    service = dict(SERVICE, reasoning_parser="parser", health_check={"timeout_seconds": 901})
+    run = {"policy_model.responses_api_models": {"vllm_model.uses_reasoning_parser": True}}
+    driver = dict(DRIVER, policy_model="svc", benchmarks={"gsm8k": {"run": run}})
+    config = SubmitConfig.model_validate(_config(services={"svc": service}, driver=driver))
     assert config.services["svc"].health_check.timeout_seconds == 901
+    assert config.driver.benchmarks["gsm8k"].run["policy_model.responses_api_models"] == {
+        "vllm_model.uses_reasoning_parser": True
+    }
+
+
+def test_typed_flags_reject_duplicate_and_negated_flags() -> None:
+    service = dict(SERVICE, reasoning_parser="parser", tool_call_parser="tool", enable_auto_tool_choice=True)
     with pytest.raises(ValidationError, match="Remove --reasoning-parser"):
         SubmitConfig.model_validate(_config(services={"svc": dict(service, extra_args="--reasoning-parser=other")}))
-
-
-def test_typed_flags_catch_nested_and_negated_overrides() -> None:
-    service = dict(SERVICE, reasoning_parser="parser", tool_call_parser="tool", enable_auto_tool_choice=True)
-    run = {"policy_model": {"responses_api_models": {"vllm_model": {"uses_reasoning_parser": "False"}}}}
-    driver = dict(DRIVER, policy_model="svc", benchmarks={"gsm8k": {"run": run}})
-    with pytest.raises(ValidationError, match="uses_reasoning_parser"):
-        SubmitConfig.model_validate(_config(services={"svc": service}, driver=driver))
     with pytest.raises(ValidationError, match="no-enable-auto-tool-choice"):
         SubmitConfig.model_validate(
             _config(services={"svc": dict(service, extra_args="--no-enable-auto-tool-choice")})
