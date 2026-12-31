@@ -1527,21 +1527,24 @@ class GDPValResourcesServer(SimpleResourcesServer):
         active_references = {rid: cfg for rid, cfg in self._references.items() if rid in requested}
 
         # Resolve, per reference model, the available (attempted) repeat dirs
-        # for this task.
+        # for this task. In strict mode a storage error here or on the eval deliverable raises: a file that could not
+        # be checked is not a missing one, which would end as a terminal failure or a scored loss.
+        strict = self.config.strict_comparison_trials
         ref_dirs_by_id: Dict[str, List[Path]] = {}
         for ref_id, ref_cfg in active_references.items():
             ref_root = ref_cfg.deliverables_dir
             if is_s3_uri(ref_root):
                 ref_root = await self._s3_references.local_root(ref_root, body.task_id)
             ref_task_root = persisted_layout.task_dir(ref_root, body.task_id)
-            dirs = [d for d in persisted_layout.repeat_dirs(ref_task_root) if task_attempted(str(d))]
+            repeats = persisted_layout.repeat_dirs(ref_task_root)
+            dirs = [d for d in repeats if task_attempted(str(d), raise_storage_errors=strict)]
             if dirs:
                 ref_dirs_by_id[ref_id] = dirs
 
         # Strict mode needs every planned comparison, so one missing reference fails the row. It need not raise: a
         # masked row adds no votes to the fit.
         missing = [ref_id for ref_id in requested if ref_id not in ref_dirs_by_id]
-        if not ref_dirs_by_id or (missing and self.config.strict_comparison_trials):
+        if not ref_dirs_by_id or (missing and strict):
             reason = (
                 f"No finished reference deliverable for task {body.task_id} "
                 f"from: {', '.join(missing) or 'no reference requested'}"
@@ -1574,7 +1577,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
             # masked row, so the pairwise fit keeps it.
             return self._no_deliverable_loss(body, ref_dirs_by_id, ref_errors, "model_failure_as_loss", model_failure)
 
-        if eval_task_dir is None or not task_attempted(str(eval_task_dir)):
+        if eval_task_dir is None or not task_attempted(str(eval_task_dir), raise_storage_errors=strict):
             print(f"[gdpval] eval deliverable missing for task {body.task_id}", flush=True)
             model_stop = _model_stop_failure(body)
             if model_stop is not None:

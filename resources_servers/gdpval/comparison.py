@@ -2311,9 +2311,20 @@ def compute_comparison_reward(winner: str) -> float:
 # ---------------------------------------------------------------------------
 
 
-def task_attempted(task_dir: str) -> bool:
-    """Return True if the task directory has a ``finish_params.json`` (completed run)."""
-    return os.path.exists(task_dir) and os.path.exists(os.path.join(task_dir, persisted_layout.FINISH_PARAMS_FILE))
+def task_attempted(task_dir: str, *, raise_storage_errors: bool = False) -> bool:
+    """Return True if the task directory has a ``finish_params.json`` (completed run).
+
+    A storage error counts as no file, unless ``raise_storage_errors`` is set.
+    """
+    try:
+        os.stat(os.path.join(task_dir, persisted_layout.FINISH_PARAMS_FILE))
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    except OSError:
+        if raise_storage_errors:
+            raise
+        return False
+    return True
 
 
 def clean_up_paths(paths: list[Path]) -> None:

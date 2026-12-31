@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import base64
+import errno
 import json
+import os
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -276,6 +278,17 @@ class TestStrictComparisonTrials:
         return server, _verify_request(deliverables_dir=str(eval_dir))
 
     @staticmethod
+    def _fail_stat(monkeypatch, marker: Path) -> None:
+        real_stat = os.stat
+
+        def stat(path, *args, **kwargs):
+            if path == str(marker):
+                raise OSError(errno.ESTALE, os.strerror(errno.ESTALE), path)
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", stat)
+
+    @staticmethod
     async def _verify_with_trials(server, body, side_effect):
         run_trials = MagicMock()
         if isinstance(side_effect, dict):
@@ -453,6 +466,36 @@ class TestStrictComparisonTrials:
         assert (dumped["_ng_failure_class"], dumped["_ng_failure_terminal"]) == ("reference_missing", True)
         assert dumped["mask_sample"] is True
         assert dumped["failure_reason"].endswith("from: ref-1" if requested is None else "from: typo")
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.asyncio
+    async def test_strict_mode_raises_on_a_storage_error_instead_of_reporting_a_missing_reference(
+        self, tmp_path, monkeypatch, strict
+    ) -> None:
+        """The reference may well exist, so a strict row must not fail as a missing one."""
+        server, body = self._comparison_server_and_body(tmp_path, strict=strict, num_references=2)
+        self._fail_stat(monkeypatch, tmp_path / "ref-0" / "task_task-1" / "repeat_0" / "finish_params.json")
+        votes = {"winner": "[[B]]", "win_count_a": 0, "win_count_b": 4, "tie_count": 0}
+
+        if strict:
+            with pytest.raises(OSError, match="finish_params.json"):
+                await self._verify_with_trials(server, body, votes)
+        else:
+            response = await self._verify_with_trials(server, body, votes)
+            assert list(response.per_reference) == ["ref-1"]
+            assert response.judge_response["ref_errors"] == {"ref-0": ["no finished deliverable"]}
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_does_not_score_a_loss_for_an_answer_it_could_not_read(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """A model that hit its context limit loses only if it left no answer, not if the storage failed."""
+        server, body = self._comparison_server_and_body(tmp_path, strict=True)
+        body.response.metadata = {"stop_reason": "context_limit"}
+        self._fail_stat(monkeypatch, tmp_path / "eval" / "task_task-1" / "repeat_0" / "finish_params.json")
+
+        with pytest.raises(OSError, match="finish_params.json"):
+            await server.verify(_NO_SESSION, body)
 
     @pytest.mark.parametrize("answered", [True, False])
     @pytest.mark.asyncio
