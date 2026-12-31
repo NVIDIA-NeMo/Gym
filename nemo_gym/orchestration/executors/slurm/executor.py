@@ -312,6 +312,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                     command=command,
                     extras=extras,
                     cleanup=True,
+                    private_uv=True,
                 )
                 chain = evidence.job_chain if evidence is not None else []
                 commands = _submission_exports(config) + [
