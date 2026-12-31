@@ -112,6 +112,7 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
 )
 from nemo_gym.orchestration.executors.slurm.scheduler import (
     _JOB_ID_RE,
+    _READ_SBATCH_ANSWERS,
     _RESUBMIT_LOCK,
     _parse_sbatch_results,
     _partition_time_limit,
@@ -920,9 +921,12 @@ class ChainRecovery:
                         ),
                         *restart_note,
                         f"export {RESUBMIT_ENV}=1",
+                        *_READ_SBATCH_ANSWERS,
+                        "_gym_read_answers .",
                         "_gym_submit_started=1",
                         _sbatch_command(benchmark, job_dir / "job.sh", keep_answer=True),
-                        'echo "__GYM_CHAIN_TAIL:$previous"',
+                        'echo "__GYM_PREDECESSOR:$previous"',
+                        'echo "__GYM_PREDECESSOR:${submitted##*,}"',
                         # Same accepted job-ID grammar as _parse_sbatch_results, evaluated while the lock is held.
                         "if [[ $rc == 0 ]] && python3 -c "
                         + shlex.quote(
@@ -982,12 +986,14 @@ class ChainRecovery:
                         "chain_marker": marker or None,
                     },
                 )
-            # The last recorded job may have started a follow-up. Both precede this resubmit.
-            predecessors = re.findall(r"^__GYM_CHAIN_TAIL:([0-9]+)$", output, re.MULTILINE)
-            if job.job_id and job.job_id not in predecessors:
+            # Several resubmits may never start or save an answer. Keep the earlier ids as well as
+            # the last start and last accepted submission, whose reply may never have reached us.
+            predecessors = list(job.resubmitted_after)
+            if job.job_id:
                 predecessors.append(job.job_id)
+            predecessors.extend(re.findall(r"^__GYM_PREDECESSOR:([0-9]+)$", output, re.MULTILINE))
             job = job.model_copy(
-                update={"job_id": job_id, "resubmitted_after": predecessors, "error": None}
+                update={"job_id": job_id, "resubmitted_after": list(dict.fromkeys(predecessors)), "error": None}
                 | ({"gym_commit": repin} if repin is not None else {})
                 | ({"walltime": segment_walltime or max_walltime} if max_walltime is not None else {})
             )

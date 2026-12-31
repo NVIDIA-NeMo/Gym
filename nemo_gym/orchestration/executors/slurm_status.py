@@ -28,8 +28,12 @@ import shlex
 from collections.abc import Iterable
 from pathlib import Path
 
-from nemo_gym.orchestration.executors.slurm.resume_script import JOB_CHAIN_NAME, SUBMITTED_JOB_NAME
-from nemo_gym.orchestration.executors.slurm.scheduler import is_sbatch_refusal, is_sbatch_unanswered
+from nemo_gym.orchestration.executors.slurm.resume_script import JOB_CHAIN_NAME
+from nemo_gym.orchestration.executors.slurm.scheduler import (
+    _READ_SBATCH_ANSWERS,
+    is_sbatch_refusal,
+    is_sbatch_unanswered,
+)
 from nemo_gym.orchestration.jobs import CHAIN_INCOMPLETE_FILE, EVAL_EXIT_FILE, JobKey, JobRef, JobState, ObservedStatus
 
 
@@ -75,22 +79,7 @@ def render_status_script(refs: Iterable[JobRef]) -> list[str]:
         "squeue_out=$(squeue --me --all --noheader --format='%i|%T|%Z' 2>&1); squeue_rc=$?",
         f'if [ "$squeue_rc" -ne 0 ]; then echo "{_MARK}{_SEP}{_KIND_SQUEUE_ERROR}{_SEP}$(echo "$squeue_out" | tr "\\n" " ")"; squeue_out=""; fi',
         'ids=""',
-        # Accepted ids in submission order and the newest answer. The id is the last word,
-        # before the cluster name a federated sbatch adds. In plain bash, because a status can cover hundreds of jobs
-        # and each program started per job adds up.
-        "_gym_read_answers() {",
-        '  submitted=""; answer=""; after=""',
-        '  while IFS= read -r _line || [ -n "$_line" ]; do',
-        '    _previous=""',
-        '    if [[ $_line =~ ^after=([0-9]+)" " ]]; then _previous=${BASH_REMATCH[1]}; _line=${_line#* }; fi',
-        "    answer=$_line",
-        "    [[ $_line == *:0 ]] || continue",
-        '    _id=${_line%:0}; _id=${_id%"${_id##*[![:space:]]}"}; _id=${_id##*[[:space:]]}',
-        "    if [[ $_id =~ ^([0-9]+)(\\;[^[:space:]]+)?$ ]]; then",
-        '      submitted="$submitted,${BASH_REMATCH[1]}"; after=$_previous',
-        "    fi",
-        f'  done 2>/dev/null < "$dir/{SUBMITTED_JOB_NAME}"',
-        "}",
+        *_READ_SBATCH_ANSWERS,
     ]
     for index, ref in enumerate(refs):
         tag = f"r{index}"
@@ -99,7 +88,7 @@ def render_status_script(refs: Iterable[JobRef]) -> list[str]:
         lines += [
             f"dir={shlex.quote(ref.job.job_dir)}",
             f'chain=$(tr "\\n" "," < "$dir/{JOB_CHAIN_NAME}" 2>/dev/null)',
-            "_gym_read_answers",
+            '_gym_read_answers "$dir"',
             # Only the newest answer can say why there is no job, and its end holds the error and the exit status.
             f'if [ -n "$answer" ] && [ -z "$submitted" ]; then echo "{_MARK}{_SEP}{_KIND_ANSWER}{_SEP}{tag}:'
             f'$(printf "%s" "$answer" | tail -c {_STATE_FILE_BYTES} | base64 | tr -d "\\n")"; fi',

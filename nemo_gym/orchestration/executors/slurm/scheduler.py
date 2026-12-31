@@ -124,6 +124,24 @@ _UNCONFIRMED = "sbatch did not confirm submission: "
 # Held by `gym eval resubmit` from its scheduler check to its sbatch, so two resubmits cannot both queue a job.
 _RESUBMIT_LOCK = RESUBMIT_LOCK_NAME
 
+# Status and resubmit must agree on the last accepted id, even after a later refusal. Parse the last
+# word before the optional cluster suffix in bash, since status may cover hundreds of job directories.
+_READ_SBATCH_ANSWERS = (
+    "_gym_read_answers() {",
+    '  submitted=""; answer=""; after=""',
+    '  while IFS= read -r _line || [ -n "$_line" ]; do',
+    '    _previous=""',
+    '    if [[ $_line =~ ^after=([0-9]+)" " ]]; then _previous=${BASH_REMATCH[1]}; _line=${_line#* }; fi',
+    "    answer=$_line",
+    "    [[ $_line == *:0 ]] || continue",
+    '    _id=${_line%:0}; _id=${_id%"${_id##*[![:space:]]}"}; _id=${_id##*[[:space:]]}',
+    "    if [[ $_id =~ ^([0-9]+)(\\;[^[:space:]]+)?$ ]]; then",
+    '      submitted="$submitted,${BASH_REMATCH[1]}"; after=$_previous',
+    "    fi",
+    f'  done 2>/dev/null < "$1/{SUBMITTED_JOB_NAME}" || true',
+    "}",
+)
+
 
 def _chain_live_check(chain: list[str], live_error: str) -> list[str]:
     """Shell lines that fail unless the scheduler confirms that no job of `chain` waits or runs.

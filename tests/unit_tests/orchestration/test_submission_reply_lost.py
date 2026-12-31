@@ -622,6 +622,38 @@ def test_status_and_logs_follow_the_resubmit_when_its_answer_cannot_be_saved(
     assert list(api.logs(record.gym_job_id, "gsm8k")) == [f"driver {expected_id}"]
 
 
+@pytest.mark.parametrize("lost_reply", [False, True], ids=["two-failed-writes", "lost-reply-then-failed-write"])
+def test_status_and_logs_use_the_last_of_two_resubmits_cancelled_before_starting(
+    tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch, lost_reply: bool
+) -> None:
+    record = api.submit(_config(tmp_path, "gsm8k"))
+    job = record.benchmark_job("gsm8k")
+    job_dir = Path(job.job_dir)
+    cluster.write_text(cluster.read_text().replace("|RUNNING|", "|FAILED|"))
+    answers = job_dir / ".gym_submitted_job"
+    if lost_reply:
+        # Only the cluster has the first resubmit's id. Its answer is readable until the next sbatch.
+        LocalConnection().run([_sbatch_command("gsm8k", job_dir / "job.sh", keep_answer=True)])
+        monkeypatch.setenv("ON_SBATCH", "mv .gym_submitted_job earlier && mkdir .gym_submitted_job")
+    else:
+        # Both appends fail. Only the record links the second resubmit back to the original job.
+        answers.rename(job_dir / "earlier")
+        answers.mkdir()
+        assert api.resubmit(record.gym_job_id, "gsm8k").job_id == "4202"
+    cluster.write_text(cluster.read_text().replace("|RUNNING|", "|CANCELLED|"))
+    assert api.resubmit(record.gym_job_id, "gsm8k").job_id == "4203"
+    cluster.write_text(cluster.read_text().replace("|RUNNING|", "|CANCELLED|"))
+    answers.rmdir()
+    (job_dir / "earlier").rename(answers)
+    for job_id in ("4201", "4202", "4203"):
+        (job_dir / job.log_sources[0].location.format(job_id=job_id)).write_text(f"driver {job_id}\n")
+
+    (found,) = api.status([record.gym_job_id])
+
+    assert [(job.state, job.job_id) for job in found.jobs] == [(JobState.CANCELLED, "4203")]
+    assert list(api.logs(record.gym_job_id, "gsm8k")) == ["driver 4203"]
+
+
 def test_a_short_index_update_does_not_strand_a_queued_job(
     tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
