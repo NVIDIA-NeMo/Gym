@@ -21,6 +21,23 @@ otel:
 submitting shell, Gym logs a warning and forces `remote_export: false`, keeping local collection enabled.
 This applies to submission, dry runs, and resubmission.
 
+## Inspect a hosted rollout
+
+With explicit `remote_export: false`, NeMo Gym selects the `diagnostics` preset unless you set
+`gym_span_groups` yourself. It includes the default and per-rollout groups plus sandbox operations.
+For a hosted run without model services, or an allocation that explicitly requests zero GPUs,
+NeMo Gym disables the GPU metrics scrape and vLLM tracing. To skip the node exporter too, set
+`otel.node_metrics_port: null`.
+
+For local collection on Slurm, make the collector executable available on the submission host
+and the compute nodes, or set `otel.container` to an image that includes it. Submission checks
+the host binary before queuing the job when no collector image is configured.
+
+Open `otel/traces.jsonl` in the benchmark directory and group spans by trace ID.
+Use `nemo.gym.rollout.id` to match a captured model call (`gym.model.capture`) with tool calls
+and sandbox operations. Calls with recorded start and end times include duration. Time to
+first token, upstream status, retries and token counts appear when the model server reports them.
+
 ## Configure
 
 ```yaml
