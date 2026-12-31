@@ -107,14 +107,17 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
     RESUBMIT_ENV,
     RETRY_EXTENSION_MARKER,
     SCHEDULER_CAUSE_MARKER,
+    SUBMITTING_NAME,
     _walltime_to_seconds,
 )
 from nemo_gym.orchestration.executors.slurm.scheduler import (
     _JOB_ID_RE,
+    _READ_SBATCH_ANSWERS,
     _RESUBMIT_LOCK,
     _parse_sbatch_results,
     _partition_time_limit,
     _sbatch_command,
+    _sbatch_refusal_check,
     _slurm_duration,
     _submission_exports,
 )
@@ -829,6 +832,8 @@ class ChainRecovery:
                         "trap '_gym_restore_operator; _gym_restore_extension; _gym_restore_attempts; "
                         "_gym_restore_rerun_masked; _gym_restore_repin; "
                         "_gym_release_resubmit_lock' EXIT",
+                        f'[ ! -e {SUBMITTING_NAME} ] || fail "the submission still waits for sbatch to answer, so a '
+                        f'job may yet be queued; remove $PWD/{SUBMITTING_NAME} if no submit is running"',
                         # --all: without it squeue does not list jobs, ours included, in a hidden partition.
                         "workdirs=$(squeue --me --all --noheader --format=%Z) || fail 'squeue failed'",
                         'for d in $workdirs; do [ "$d" != "$PWD" ] || '
@@ -924,8 +929,12 @@ class ChainRecovery:
                         ),
                         *restart_note,
                         f"export {RESUBMIT_ENV}=1",
+                        *_READ_SBATCH_ANSWERS,
+                        "_gym_read_answers .",
                         "_gym_submit_started=1",
-                        _sbatch_command(benchmark, job_dir / "job.sh"),
+                        _sbatch_command(benchmark, job_dir / "job.sh", keep_answer=True),
+                        'echo "__GYM_PREDECESSOR:$previous"',
+                        'echo "__GYM_PREDECESSOR:${submitted##*,}"',
                         # Same accepted job-ID grammar as _parse_sbatch_results, evaluated while the lock is held.
                         "if [[ $rc == 0 ]] && python3 -c "
                         + shlex.quote(
@@ -935,8 +944,7 @@ class ChainRecovery:
                         + ' "$out"; then _gym_submit_confirmed=1; fi',
                         # The scheduler's own refusal, not a lost reply, and the queue confirms nothing of this run is
                         # in it: no job was queued, so the chain's accounting stays known.
-                        'if [[ $rc != 0 ]] && [[ $out == *"Batch job submission failed"* ]] '
-                        "&& ! grep -qiE 'timed out|unable to contact|socket|zero bytes|connection' <<< \"$out\" "
+                        f"if {_sbatch_refusal_check()} "
                         "&& _gym_after=$(squeue --me --all --noheader --format=%Z); then _gym_submit_refused=1; "
                         'for d in $_gym_after; do [ "$d" != "$PWD" ] || _gym_submit_refused=0; done; fi',
                         'echo "__GYM_SUBMIT_REFUSED:$_gym_submit_refused"',
@@ -986,8 +994,14 @@ class ChainRecovery:
                         "chain_marker": marker or None,
                     },
                 )
+            # Several resubmits may never start or save an answer. Keep the earlier ids as well as
+            # the last start and last accepted submission, whose reply may never have reached us.
+            predecessors = list(job.resubmitted_after)
+            if job.job_id:
+                predecessors.append(job.job_id)
+            predecessors.extend(re.findall(r"^__GYM_PREDECESSOR:([0-9]+)$", output, re.MULTILINE))
             job = job.model_copy(
-                update={"job_id": job_id, "error": None}
+                update={"job_id": job_id, "resubmitted_after": list(dict.fromkeys(predecessors)), "error": None}
                 | ({"gym_commit": repin} if repin is not None else {})
                 | ({"walltime": segment_walltime or max_walltime} if max_walltime is not None else {})
             )

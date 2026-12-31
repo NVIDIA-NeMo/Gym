@@ -217,7 +217,7 @@ def logs(
     if observed is not None:
         job_id = observed.job_id or (observed.job_ids[-1] if observed.job_ids else job_id)
     if job_id is None:
-        raise ValueError(f"No job was queued for {benchmark} of {record.gym_job_id}, so it has no logs.")
+        raise ValueError(f"No job is known for {benchmark} of {record.gym_job_id}, so there are no logs to read.")
     resolved = chosen.model_copy(update={"location": chosen.location.replace("{job_id}", job_id)})
     return executor.stream_logs(record, job, source=resolved, tail=tail, follow=follow)
 
@@ -288,6 +288,9 @@ def _reconcile(record: SubmissionRecord, job: BenchmarkJob, observed: ObservedSt
     if state is JobState.FAILED and failure is None:
         if job.job_id is None and job.error and not observed.job_id:
             failure = Failure(category=FailureCategory.ENQUEUE, message=job.error, source="record")
+        elif not (job.job_id or observed.job_id or observed.job_ids) and observed.detail:
+            # The scheduler refused the job and the reply was lost, so only the scheduler's side has the reason.
+            failure = Failure(category=FailureCategory.ENQUEUE, message=observed.detail, source="scheduler")
         else:
             failure = Failure(
                 category=FailureCategory.SCHEDULER,
