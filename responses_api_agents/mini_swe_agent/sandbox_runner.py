@@ -192,7 +192,7 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
     from litellm.exceptions import BadRequestError
     from minisweagent.agents.default import DefaultAgent
     from minisweagent.config import get_config_from_spec
-    from minisweagent.context._utils import N_PRESERVED_MESSAGES
+    from minisweagent.context._utils import N_PRESERVED_MESSAGES, is_assistant_message
     from minisweagent.context.compact import CompactContext
     from minisweagent.environments.local import LocalEnvironment
     from minisweagent.exceptions import Submitted
@@ -254,17 +254,23 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
             return data
 
     class RetryingContext(CompactContext):
-        """mini-SWE's compaction, which asks again when the first request returned no complete summary.
+        """mini-SWE's compaction, which asks once more when the first request returned no complete summary.
 
         mini-SWE checks the limit after a step, so a long step can leave too little of the window for the summary, or
         push the request itself over the window, which the Model Server refuses or answers with an empty reply. The
         second request ends where the model last answered a prompt below the limit. The later steps stay in the
-        history, before the summary.
+        history, before the summary. This time a cut summary is used too: it had about the room above the limit,
+        and an even shorter history does not help when the request's own output limit cuts it.
         """
 
         kept: list[dict] = []
+        # Where the summary of the latest second request is.
+        resumed = 0
 
         def __call__(self, agent: DefaultAgent) -> list[dict]:
+            # A kept step still carries the usage from before the summary, so wait for a reply that came after it.
+            if not any(is_assistant_message(message) for message in agent.messages[self.resumed :]):
+                return agent.messages[:N_PRESERVED_MESSAGES] + agent.messages[self.start :]
             calls, compactions = agent.n_calls, self.n_compactions
             messages = super().__call__(agent)
             if agent.n_calls == calls or self.n_compactions > compactions:
@@ -285,6 +291,8 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
                 # Also when the run is stopped during the call: mini-SWE still saves its messages.
                 agent.messages[end:] = self.kept + agent.messages[end:]
                 self.kept, self.config.threshold = [], threshold
+            if self.n_compactions > compactions:
+                self.resumed = len(agent.messages) - 1
             return agent.messages[:N_PRESERVED_MESSAGES] + agent.messages[self.start :]
 
     config = recursive_merge(get_config_from_spec("mini.yaml"), payload["config"])
@@ -307,17 +315,18 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
     query_text = model.query_text
 
     def record_incomplete_summary(messages: list[dict]) -> dict:
-        # CompactContext accepts any text and discards an empty reply. Pass a cut summary or a refused request on as
-        # empty, and keep the call on the latest message so it can be joined to capture without adding a message to the
-        # next request.
+        # CompactContext accepts any text and discards an empty reply. Pass a refused request or a cut first summary on
+        # as empty, and keep the call on the latest message so it can be joined to capture without adding a message to
+        # the next request.
         try:
             reply = query_text(messages)
         except BadRequestError as error:
             if not context_overflow(type(error).__name__, str(error)):
                 raise
             reply = None
-        if reply and (reply.get("content") or "").strip() and reply["extra"]["response"].get("status") != "incomplete":
-            return reply
+        if reply and (reply.get("content") or "").strip():
+            if agent.context.kept or reply["extra"]["response"].get("status") != "incomplete":
+                return reply
         latest = (agent.context.kept or agent.messages)[-1]
         latest.setdefault("extra", {}).setdefault("incomplete_compactions", []).append(
             {

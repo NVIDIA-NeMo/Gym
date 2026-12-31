@@ -157,8 +157,9 @@ mini-SWE checks the limit after a step, so a long reply or tool output can leave
 make the summary request itself longer than the window. When a summary is empty or was cut at the token limit, or the
 Model Server refused the request for its length, the adapter discards it and asks once more with a shorter history,
 which ends where the model last answered a prompt below the 90% mark. The later steps, usually one, stay in the
-history next to the summary. If there is no such prompt or the second request gives no complete summary either, the
-history stays unchanged and the run continues until it finishes or reaches the context limit. Summary calls count
+history next to the summary. A second summary is used even when it was cut, because it had about a tenth of the
+window unless `max_output_tokens` is smaller. If there is no such prompt or the second request returns no text either,
+the history stays unchanged and the run continues until it finishes or reaches the context limit. Summary calls count
 toward the step limit. The limit is checked at the start of a step, so a final step with a summary can exceed it by
 two calls.
 

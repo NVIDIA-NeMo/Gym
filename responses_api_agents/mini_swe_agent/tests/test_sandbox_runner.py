@@ -612,12 +612,12 @@ def test_an_incomplete_summary_is_requested_again_for_a_shorter_history(
 @pytest.mark.parametrize(
     ("first_summary", "second_summary", "calls"),
     [
-        (CUT, ("Again", reported(235500, 26644, cut=True)), [["resp_2"], ["resp_3"]]),
+        (CUT, ("", reported(235500, 26644, cut=True)), [["resp_2"], ["resp_3"]]),
         (REFUSED, REFUSED, [[], []]),
     ],
-    ids=["cut", "refused"],
+    ids=["cut-without-text", "refused"],
 )
-def test_two_incomplete_summaries_leave_the_history_unchanged(
+def test_two_requests_without_a_summary_leave_the_history_unchanged(
     tmp_path, scripted_model, first_summary: tuple[str, dict], second_summary: tuple[str, dict], calls: list
 ) -> None:
     requests, compactions, events = run_near_the_window(
@@ -627,6 +627,40 @@ def test_two_incomplete_summaries_leave_the_history_unchanged(
     assert requests[-1] == requests[2][:-1]
     assert compactions == 0
     assert events == [("failed", None, joined) for joined in calls]
+
+
+@needs_runtime
+def test_a_second_summary_that_is_cut_is_used(tmp_path, scripted_model) -> None:
+    requests, compactions, events = run_near_the_window(
+        tmp_path,
+        scripted_model,
+        [FIRST, ("echo second", reported(235000, 25000)), CUT, ("most of it", reported(235500, 26644, cut=True))],
+    )
+
+    # The kept step and its output, then the summary.
+    assert requests[-1][:-1] == [*requests[0], *requests[2][4:-1]]
+    assert "most of it" in requests[-1][-1]["content"]
+    assert compactions == 1
+    assert events == [("failed", None, ["resp_2"]), ("completed", "most of it", ["resp_3"])]
+
+
+@needs_runtime
+def test_a_format_error_after_a_repeated_request_does_not_compact_again(tmp_path, scripted_model) -> None:
+    requests, compactions, _ = run_near_the_window(
+        tmp_path,
+        scripted_model,
+        [
+            FIRST,
+            ("echo second", reported(235000, 25000)),
+            CUT,
+            ("progress so far", reported(235500, 6000)),
+            # A reply without a tool call: mini-SWE adds only a user message about the format.
+            ("", {"output": [], **reported(34000, 500)}),
+        ],
+    )
+
+    assert requests[5][:-1] == requests[4]
+    assert compactions == 1
 
 
 @needs_runtime
