@@ -77,7 +77,9 @@ def test_programs_are_packed_from_a_cache_behind_a_symbolic_link(tmp_path) -> No
 
 @pytest.mark.parametrize(("arch", "libc"), [("x86_64", "gnu"), ("aarch64", "gnu"), ("aarch64", "musl")])
 def test_programs_are_packed_for_the_sandbox_not_this_machine(tmp_path, arch, libc) -> None:
-    for program in _pack(tmp_path, SandboxPlatform(arch, libc)).values():
+    packed = _pack(tmp_path, SandboxPlatform(arch, libc))
+    assert packed
+    for program in packed.values():
         assert all((tmp_path / "hermes-programs" / directory).is_dir() for directory in program["path"])
         machine = {"x86_64": 62, "aarch64": 183}[arch]  # e_machine of the ELF header.
         executables = [path for path in (tmp_path / "hermes-programs" / program["entry"]).rglob("*") if path.is_file()]
