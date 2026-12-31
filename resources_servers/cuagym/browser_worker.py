@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ray browser actor for CUA-Gym-Hub episodes.
 
-Maintains one persistent Xvfb + Chromium process per actor with at most one
-active episode at a time:
+The Ray actor owns one isolated browser sandbox with at most one active
+episode. Xvfb and Chromium run only in that sandbox; dataset programs run in
+separate fresh sandboxes:
 
 - ``reset`` mints a fresh episode sid, fills it into the row's inlined
   setup program (``__CUA_GYM_SID__`` placeholder) alongside the hub
-  endpoints, runs the program in a subprocess (source over stdin — nothing
-  is written to disk), then navigates the pooled browser to the mock app
+  endpoints, runs the program through the Sandbox API, then navigates the
+  isolated browser to the mock app
   with that sid;
 - ``evaluate`` verifies that the hub is reachable for stateful apps, fills
   the same placeholders into the row's inlined reward program, runs it, and
@@ -57,7 +58,6 @@ from resources_servers.cuagym.internals_guard import (
     VIEW_SOURCE_REASON,
     blocked_message,
     blocked_navigation,
-    computer_call_may_open_internals,
 )
 from resources_servers.cuagym.schemas import CuaGymResourcesServerConfig, WebArenaTaskRow, task_info_from_row
 from resources_servers.cuagym.session_sid import HubScope, hub_scope, sid_init_script
@@ -67,8 +67,7 @@ from resources_servers.cuagym.x11_typing import XKeymapTyper
 logger = logging.getLogger(__name__)
 _DISPLAY_LOCK = Path("/tmp/nemo-gym-webarena-xvfb.lock")
 _HUB_STATE_RESET_TIMEOUT_SECONDS = 10.0
-# Mock-internals sweep (only after a computer call that could open a blocked URL): time for a
-# navigation started by the call's last Enter to commit before the tabs are checked.
+# Allow a navigation started by the last action to commit before checking every visible tab.
 _SWEEP_SETTLE_SECONDS = 0.5
 # _tab_in_front: every frame counts its keydown events (capture phase, installed on first use).
 _KEYDOWN_COUNTER_JS = (
@@ -94,7 +93,6 @@ CHROME_ARGS = [
     "--disable-blink-features=AutomationControlled",
     "--disable-infobars",
     "--mute-audio",
-    "--no-sandbox",
     "--disable-gpu",
     "--disable-quic",
     "--disable-http2",
@@ -317,8 +315,8 @@ async def _page_block_reason(page: Any, scope: HubScope) -> str | None:
         return reason
     try:
         view_source = await asyncio.wait_for(page.evaluate(VIEW_SOURCE_DOCUMENT_JS), timeout=2.0)
-    except Exception:
-        return None
+    except Exception as exc:
+        raise RuntimeError("Cannot verify browser document before capture") from exc
     return VIEW_SOURCE_REASON if view_source else None
 
 
@@ -364,11 +362,41 @@ async def _open_episode(
     return context, page
 
 
-@ray.remote(max_concurrency=1)
-class CuaGymBrowserWorker:
-    """One persistent Chromium/Xvfb process with at most one active episode."""
+class CuaGymBrowserSession:
+    """Trusted episode controller with one remote Chromium/Xvfb sandbox."""
 
-    def __init__(self, config: dict[str, Any]):
+    def __init__(
+        self,
+        config: dict[str, Any],
+        program_sandbox: dict[str, Any] | None = None,
+        browser_sandbox: dict[str, Any] | None = None,
+    ):
+        self._initialize(config, program_sandbox)
+        from resources_servers.cuagym.browser_sandbox import RemoteBrowser
+
+        self._remote_browser = None
+        try:
+            if not browser_sandbox:
+                raise ValueError("An isolated browser sandbox is required; host execution is disabled")
+            self._remote_browser = RemoteBrowser(**browser_sandbox)
+            self._remote_browser.start()
+        except BaseException:
+            try:
+                if self._remote_browser is not None:
+                    self._remote_browser.stop()
+            finally:
+                self.loop.close()
+            raise
+        if self.config.egress_allowlist:
+            self._egress_allow = egress_allow_hosts(
+                hub_base_url=self.config.hub_base_url,
+                endpoints=endpoint_overrides()["endpoints"],
+                extra=self.config.egress_allow_extra_hosts,
+                exclude_apps=self.config.egress_exclude_endpoint_apps,
+            )
+
+    def _initialize(self, config: dict[str, Any], program_sandbox: dict[str, Any] | None = None):
+        self._program_sandbox = program_sandbox or {}
         self.config = CuaGymResourcesServerConfig.model_validate(config)
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
@@ -393,7 +421,6 @@ class CuaGymBrowserWorker:
         # Hub origins whose internals are blocked this episode (internals_guard.py); None = guard off.
         self._internals_scope: HubScope | None = None
         self._blocked_in_history = False
-        self._startup()
 
     def _startup(self) -> None:
         self.xvfb_process, self.display = _start_xvfb(
@@ -436,6 +463,7 @@ class CuaGymBrowserWorker:
             self.browser = self.loop.run_until_complete(
                 self.playwright.chromium.launch(
                     headless=False,
+                    chromium_sandbox=True,
                     args=args,
                 )
             )
@@ -444,6 +472,8 @@ class CuaGymBrowserWorker:
             raise
 
     def health(self) -> dict[str, Any]:
+        if getattr(self, "_remote_browser", None) is not None:
+            return self._remote_browser.call("health")
         return {
             "healthy": bool(
                 self.xvfb_process
@@ -489,7 +519,9 @@ class CuaGymBrowserWorker:
                 hub_base_url=self.config.hub_base_url,
                 base_port=self.config.hub_base_port,
             )
-            result = run_code(setup_code, timeout_seconds=self.config.setup_timeout_seconds)
+            result = run_code(
+                setup_code, timeout_seconds=self.config.setup_timeout_seconds, **getattr(self, "_program_sandbox", {})
+            )
             if result.returncode != 0:
                 raise RuntimeError(
                     f"initial_setup failed for task {info.bundle_id} "
@@ -515,6 +547,17 @@ class CuaGymBrowserWorker:
         init_script = sid_init_script(sid, scope) if self.config.propagate_sid_to_new_tabs else None
         self._internals_scope = scope if self.config.block_mock_internals else None
         self._blocked_in_history = False
+        if getattr(self, "_remote_browser", None) is not None:
+            from dataclasses import asdict
+
+            observation = self._remote_browser.call(
+                "open",
+                start_url=start_url,
+                sid=sid,
+                init_script=init_script,
+                scope=asdict(self._internals_scope) if self._internals_scope is not None else None,
+            )
+            return {**observation, "task": self.task.model_dump()}
         self.context, self.page = self.loop.run_until_complete(
             _open_episode(
                 self.browser,
@@ -534,6 +577,11 @@ class CuaGymBrowserWorker:
         }
 
     def step(self, tool_call: dict[str, Any]) -> dict[str, Any]:
+        if getattr(self, "_remote_browser", None) is not None:
+            result = self._remote_browser.call("step", tool_call=tool_call)
+            if result.get("done"):
+                self._final_urls = result.pop("final_urls")
+            return result
         if self.context is None or self.page is None or self.task is None:
             raise RuntimeError("No CUA-Gym episode is active")
         name = str(tool_call["name"])
@@ -543,7 +591,6 @@ class CuaGymBrowserWorker:
         answer = None
         function_output = None
         tool_error = None
-        sweep_tabs = False
         before_pages = len(self.context.pages)
         try:
             arguments = validate_tool_arguments(
@@ -574,9 +621,6 @@ class CuaGymBrowserWorker:
                     height=self.config.viewport_height,
                     typer=self.typer,
                     normalize_keys=self.config.normalize_key_names,
-                )
-                sweep_tabs = self._internals_scope is not None and computer_call_may_open_internals(
-                    arguments, blocked_page_in_history=self._blocked_in_history
                 )
                 if len(self.context.pages) > before_pages:
                     self.page = self.context.pages[-1]
@@ -620,15 +664,15 @@ class CuaGymBrowserWorker:
         }
         if not done:
             time.sleep(self.config.post_action_screenshot_delay_seconds)
-            if sweep_tabs:
-                # Only after a computer call that could have opened a blocked URL (typed URL, Ctrl+U, ...):
-                # the check runs the event loop, which other steps leave idle until the screenshot.
+            if getattr(self, "_internals_scope", None) is not None:
+                # Navigation may commit in a later call, such as Enter after an earlier typed URL.
                 try:
                     blocked = self._leave_blocked_pages()
                 except Exception as exc:
                     logger.warning("Mock-internals check failed", exc_info=True)
-                    result["tool_error"] = f"mock-internals check failed: {type(exc).__name__}: {exc}"
-                    blocked = None
+                    # The session server retires a failed actor step. Returning a partial
+                    # non-terminal result would require it to build an unchecked observation.
+                    raise RuntimeError("Browser observation navigation check failed") from exc
                 if blocked is not None:
                     result["function_output"] = blocked
                     # Wait for the restored page to paint before capturing the observation screenshot.
@@ -645,6 +689,8 @@ class CuaGymBrowserWorker:
         # Prefer the snapshot taken at terminate; episodes that ended without a
         # terminate call (step cap) are snapshotted now, while the tabs are still open.
         snapshot = getattr(self, "_final_urls", None)
+        if snapshot is None and getattr(self, "_remote_browser", None) is not None:
+            snapshot = self._remote_browser.call("urls")["final_urls"]
         final_urls = snapshot if snapshot is not None else snapshot_urls(getattr(self, "context", None))
         details: dict[str, Any] = {
             "sid": self.sid,
@@ -685,7 +731,10 @@ class CuaGymBrowserWorker:
                 reward_code,
                 timeout_seconds=self.config.reward_timeout_seconds,
                 extra_env=reward_env(status=status, answer=answer, final_urls=final_urls),
+                **getattr(self, "_program_sandbox", {}),
             )
+            if result.returncode != 0:
+                raise RuntimeError(f"reward program exited {result.returncode}: {tail(result.stderr)}")
             parsed = parse_reward(result.stdout)
             details.update(
                 returncode=result.returncode,
@@ -699,9 +748,11 @@ class CuaGymBrowserWorker:
                 details["message"] = f"reward code: score={parsed}"
         except subprocess.TimeoutExpired:
             details["message"] = f"reward code timed out after {self.config.reward_timeout_seconds}s"
+            details["verifier_error"] = details["message"]
         except Exception as exc:
             logger.exception("CUA-Gym reward execution failed")
             details["message"] = f"reward execution error: {type(exc).__name__}: {exc}"
+            details["verifier_error"] = details["message"]
         adjusted_reward = _apply_terminate_properly_reward(
             reward,
             status=status,
@@ -846,6 +897,13 @@ class CuaGymBrowserWorker:
         self.page = pages[index]
 
     def _screenshot(self) -> bytes:
+        # Reset also captures screenshots; enforce the guard at the capture boundary itself.
+        self._leave_blocked_pages()
+        scope = getattr(self, "_internals_scope", None)
+        if scope is not None and self.context is not None:
+            for page in self.context.pages:
+                if self.loop.run_until_complete(_page_block_reason(page, scope)) is not None:
+                    raise RuntimeError("Refusing to capture a blocked browser document")
         image = ImageGrab.grab(xdisplay=self.display)
         buffer = io.BytesIO()
         image.save(buffer, format="PNG")
@@ -886,6 +944,12 @@ class CuaGymBrowserWorker:
                 )
         before_count, before_chromium_rss, before_actor_rss = _browser_rss_snapshot()
         ok = True
+        if getattr(self, "_remote_browser", None) is not None:
+            try:
+                ok = self._remote_browser.call("close")["success"]
+            except Exception:
+                logger.warning("Failed to close isolated CUA-Gym browser", exc_info=True)
+                ok = False
         if self.context is not None:
             try:
                 self.loop.run_until_complete(self.context.close())
@@ -923,7 +987,12 @@ class CuaGymBrowserWorker:
         return ok
 
     def shutdown(self) -> None:
-        self.close_episode()
+        try:
+            self.close_episode()
+        finally:
+            if getattr(self, "_remote_browser", None) is not None:
+                self._remote_browser.stop()
+                self._remote_browser = None
         if self.browser is not None:
             try:
                 self.loop.run_until_complete(self.browser.close())
@@ -940,3 +1009,6 @@ class CuaGymBrowserWorker:
         self.xvfb_process = None
         if not self.loop.is_closed():
             self.loop.close()
+
+
+CuaGymBrowserWorker = ray.remote(max_concurrency=1)(CuaGymBrowserSession)
