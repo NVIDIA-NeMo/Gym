@@ -584,6 +584,44 @@ def test_status_and_logs_find_the_resubmit_when_the_record_and_saved_answers_dis
     assert list(api.logs(record.gym_job_id, "gsm8k")) == ["driver 4202"]
 
 
+@pytest.mark.parametrize("prior_chain", ["", "4201\n", "4201\n4203\n"], ids=["new-chain", "rollover", "follow-up"])
+def test_status_and_logs_follow_the_resubmit_when_its_answer_cannot_be_saved(
+    tmp_path: Path, cluster: Path, prior_chain: str
+) -> None:
+    record = api.submit(_config(tmp_path, "gsm8k"))
+    job = record.benchmark_job("gsm8k")
+    job_dir = Path(job.job_dir)
+    cluster.write_text(cluster.read_text().replace("|RUNNING|", "|FAILED|"))
+    chain = job_dir / ".gym_job_chain"
+    if prior_chain:
+        chain.write_text(prior_chain)
+        sbatch = tmp_path / "bin" / "sbatch"
+        sbatch.write_text(sbatch.read_text().replace("id=$((4200 +", "id=$((15 +"))
+
+    # A directory makes the append fail even as root. Restore the earlier answers for the next reader.
+    answers = job_dir / ".gym_submitted_job"
+    saved = answers.rename(job_dir / "earlier")
+    answers.mkdir()
+    resubmitted = api.resubmit(record.gym_job_id, "gsm8k")
+    answers.rmdir()
+    saved.rename(answers)
+    if not prior_chain:
+        chain.write_text("4202\n")
+        _finish(cluster)
+        expected_id, expected_state = "4202", JobState.SUCCEEDED
+    else:
+        cluster.write_text(cluster.read_text().replace("|RUNNING|", "|CANCELLED|"))
+        expected_id, expected_state = "17", JobState.CANCELLED
+    assert resubmitted.job_id == expected_id
+    for job_id in ("4201", expected_id):
+        (job_dir / job.log_sources[0].location.format(job_id=job_id)).write_text(f"driver {job_id}\n")
+
+    (found,) = api.status([record.gym_job_id])
+
+    assert [(job.state, job.job_id) for job in found.jobs] == [(expected_state, expected_id)]
+    assert list(api.logs(record.gym_job_id, "gsm8k")) == [f"driver {expected_id}"]
+
+
 def test_a_short_index_update_does_not_strand_a_queued_job(
     tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

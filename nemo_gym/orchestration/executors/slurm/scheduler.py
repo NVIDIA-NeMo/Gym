@@ -36,6 +36,7 @@ from nemo_gym.orchestration.executors.otel import (
     validate_destination,
 )
 from nemo_gym.orchestration.executors.slurm.resume_script import (
+    JOB_CHAIN_NAME,
     RESUBMIT_LOCK_NAME,
     SUBMITTED_JOB_NAME,
     SUBMITTING_NAME,
@@ -165,13 +166,19 @@ def _sbatch_command(benchmark: str, script: Path, *, keep_answer: bool = False) 
             f"Invalid benchmark name {benchmark!r}: names must match {_VALID_BENCHMARK_NAME.pattern} "
             "so they can be reported back from the submit script."
         )
-    kept = shlex.quote(str(script.with_name(SUBMITTED_JOB_NAME)))
+    before = save = ""
+    if keep_answer:
+        # A job may start before sbatch returns. Capture the last started job before asking, so a later
+        # reader can place even an unstarted submission relative to the chain, across job id rollover.
+        chain = shlex.quote(str(script.with_name(JOB_CHAIN_NAME)))
+        kept = shlex.quote(str(script.with_name(SUBMITTED_JOB_NAME)))
+        before = f'previous=""; if [ -s {chain} ]; then previous=$(tail -n 1 {chain}) || previous=""; fi; '
+        save = f'echo "${{previous:+after=$previous }}$out:$rc" 2>/dev/null >> {kept} || true; '
     return (
+        before
         # A job that inherits PWD keeps the symlinked path, while the first job of the run resolved it.
-        f"out=$(env -u PWD sbatch --parsable {shlex.quote(str(script))} 2>&1); rc=$?; "
-        "out=$(echo \"$out\" | tr '\\n' ' '); "
-        + (f'echo "$out:$rc" 2>/dev/null >> {kept} || true; ' if keep_answer else "")
-        + f'echo "{_MARKER}{benchmark}:$rc:$out"'
+        + f"out=$(env -u PWD sbatch --parsable {shlex.quote(str(script))} 2>&1); rc=$?; "
+        "out=$(echo \"$out\" | tr '\\n' ' '); " + save + f'echo "{_MARKER}{benchmark}:$rc:$out"'
     )
 
 

@@ -79,12 +79,16 @@ def render_status_script(refs: Iterable[JobRef]) -> list[str]:
         # before the cluster name a federated sbatch adds. In plain bash, because a status can cover hundreds of jobs
         # and each program started per job adds up.
         "_gym_read_answers() {",
-        '  submitted=""; answer=""',
+        '  submitted=""; answer=""; after=""',
         '  while IFS= read -r _line || [ -n "$_line" ]; do',
+        '    _previous=""',
+        '    if [[ $_line =~ ^after=([0-9]+)" " ]]; then _previous=${BASH_REMATCH[1]}; _line=${_line#* }; fi',
         "    answer=$_line",
         "    [[ $_line == *:0 ]] || continue",
         '    _id=${_line%:0}; _id=${_id%"${_id##*[![:space:]]}"}; _id=${_id##*[[:space:]]}',
-        '    if [[ $_id =~ ^([0-9]+)(\\;[^[:space:]]+)?$ ]]; then submitted="$submitted,${BASH_REMATCH[1]}"; fi',
+        "    if [[ $_id =~ ^([0-9]+)(\\;[^[:space:]]+)?$ ]]; then",
+        '      submitted="$submitted,${BASH_REMATCH[1]}"; after=$_previous',
+        "    fi",
         f'  done 2>/dev/null < "$dir/{SUBMITTED_JOB_NAME}"',
         "}",
     ]
@@ -99,7 +103,7 @@ def render_status_script(refs: Iterable[JobRef]) -> list[str]:
             # Only the newest answer can say why there is no job, and its end holds the error and the exit status.
             f'if [ -n "$answer" ] && [ -z "$submitted" ]; then echo "{_MARK}{_SEP}{_KIND_ANSWER}{_SEP}{tag}:'
             f'$(printf "%s" "$answer" | tail -c {_STATE_FILE_BYTES} | base64 | tr -d "\\n")"; fi',
-            f'echo "{_MARK}{_SEP}{_KIND_CHAIN}{_SEP}{tag}:$chain:$submitted"',
+            f'echo "{_MARK}{_SEP}{_KIND_CHAIN}{_SEP}{tag}:$chain:$submitted:$after"',
             f'ids="$ids,$chain,$submitted,{recorded}"',
             # squeue's %Z is the --chdir path as given while the directory here may be the resolved one,
             # so the two are compared as the same file (-ef), never as strings.
@@ -129,6 +133,7 @@ def parse_status_output(output: str, refs: list[JobRef]) -> dict[JobKey, Observe
     """What `render_status_script` reported, as one `ObservedStatus` per job in `refs`."""
     chains: dict[str, list[str]] = {}
     submissions: dict[str, list[str]] = {}
+    predecessors: dict[str, str] = {}
     answers: dict[str, str] = {}
     active: dict[str, list[tuple[str, str]]] = {}
     files: dict[str, dict[str, str]] = {}
@@ -145,7 +150,8 @@ def parse_status_output(output: str, refs: list[JobRef]) -> dict[JobKey, Observe
             acct_error = rest.strip()
         elif kind == _KIND_CHAIN:
             tag, _, ids = rest.partition(":")
-            started, _, submitted = ids.partition(":")
+            started, _, rest = ids.partition(":")
+            submitted, _, predecessors[tag] = rest.partition(":")
             chains[tag] = [job_id for job_id in started.split(",") if job_id.isdigit()]
             submissions[tag] = [job_id for job_id in submitted.split(",") if job_id.isdigit()]
         elif kind == _KIND_ANSWER:
@@ -170,6 +176,7 @@ def parse_status_output(output: str, refs: list[JobRef]) -> dict[JobKey, Observe
             ref,
             chain=chains.get(f"r{index}", []),
             submitted=submissions.get(f"r{index}", []),
+            after=predecessors.get(f"r{index}"),
             answer=answers.get(f"r{index}"),
             active=active.get(f"r{index}", []),
             files=files.get(f"r{index}", {}),
@@ -210,6 +217,7 @@ def _observe(
     *,
     chain: list[str],
     submitted: list[str],
+    after: str | None,
     answer: str | None,
     active: list[tuple[str, str]],
     files: dict[str, str],
@@ -217,19 +225,27 @@ def _observe(
     squeue_error: str | None,
     acct_error: str | None,
 ) -> ObservedStatus:
-    # Slurm ids wrap. A submitted job already in the chain can have newer follow-ups. A new submission that
-    # has not started yet follows them, even if its reply never reached the manifest.
+    # The chain records starts in order. An answer outside it is newer only if it followed the last
+    # start. Otherwise a missing answer (or a manual start) has left the saved answers behind.
     job_ids = list(dict.fromkeys(chain))
     if submitted and submitted[-1] not in job_ids:
-        job_ids.append(submitted[-1])
+        if not chain or after == chain[-1]:
+            job_ids.append(submitted[-1])
+        else:
+            job_ids.insert(0, submitted[-1])
     recorded = ref.job.job_id
     if recorded and recorded.isdigit() and recorded not in job_ids:
-        # An earlier answer proves the manifest is stale, even across id rollover. If the manifest id
-        # predates saved answers or the latest write failed, only the numeric fallback links the two histories.
-        if recorded in submitted or (job_ids and int(recorded) < int(job_ids[-1])):
-            job_ids.insert(0, recorded)
-        else:
+        # A resubmit can reach the manifest without reaching the answers. Use its predecessor, since
+        # Slurm ids wrap. Conversely a lost reply can leave the manifest at an earlier submission.
+        previous = ref.job.resubmitted_after
+        newer = not job_ids or (job_ids[-1] in previous and recorded not in submitted)
+        if job_ids and not submitted and not previous:
+            # Runs predating both saved answers and predecessor ids have only the original numeric ordering.
+            newer = int(recorded) > int(job_ids[-1])
+        if newer:
             job_ids.append(recorded)
+        else:
+            job_ids.insert(0, recorded)
     job_ids.extend(job_id for job_id, _ in active if job_id not in job_ids)
     common = {"job_ids": job_ids, "files": files}
     # With an unknown state too: an id that only the saved answers have is shown nowhere else.

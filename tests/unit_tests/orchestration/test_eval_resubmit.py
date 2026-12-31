@@ -171,12 +171,13 @@ def test_resubmit_queues_job_sh_from_its_job_dir_and_records_the_new_id(tmp_path
 
     job = resubmit(*_handle(job_dir))
 
-    assert job == BenchmarkJob(benchmark="gsm8k", job_dir=str(job_dir), job_id="4242")
+    assert job == BenchmarkJob(benchmark="gsm8k", job_dir=str(job_dir), job_id="4242", resubmitted_after=["100"])
     assert (slurm_bin / "cwd").read_text().strip() == str(job_dir)
     # Both stores `persist()` writes now name the new job; the other benchmark is untouched.
     index = SubmissionRecord.load(json.loads((local_index_dir() / f"{job_dir.parent.name}.json").read_text()))
     for record in (_record(job_dir), index):
         assert [(b.benchmark, b.job_id) for b in record.benchmarks] == [("gsm8k", "4242"), ("mmlu", "101")]
+        assert record.benchmark_job("gsm8k") == job
 
 
 def test_a_resubmitted_job_sees_the_same_run_dir_path_as_the_first_job(

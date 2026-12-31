@@ -137,6 +137,8 @@ class BenchmarkJob(BaseModel):
     benchmark: str
     job_dir: str
     job_id: str | None = None
+    # A resubmit can receive its id even when the cluster cannot append it to the saved answers.
+    resubmitted_after: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
     error: str | None = None
     # Set by a repinned recovery: the Gym commit this benchmark's job runs, when it differs from the submission's.
     gym_commit: str | None = None

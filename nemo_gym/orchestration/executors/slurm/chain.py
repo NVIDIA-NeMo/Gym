@@ -922,6 +922,7 @@ class ChainRecovery:
                         f"export {RESUBMIT_ENV}=1",
                         "_gym_submit_started=1",
                         _sbatch_command(benchmark, job_dir / "job.sh", keep_answer=True),
+                        'echo "__GYM_CHAIN_TAIL:$previous"',
                         # Same accepted job-ID grammar as _parse_sbatch_results, evaluated while the lock is held.
                         "if [[ $rc == 0 ]] && python3 -c "
                         + shlex.quote(
@@ -981,8 +982,12 @@ class ChainRecovery:
                         "chain_marker": marker or None,
                     },
                 )
+            # The last recorded job may have started a follow-up. Both precede this resubmit.
+            predecessors = re.findall(r"^__GYM_CHAIN_TAIL:([0-9]+)$", output, re.MULTILINE)
+            if job.job_id and job.job_id not in predecessors:
+                predecessors.append(job.job_id)
             job = job.model_copy(
-                update={"job_id": job_id, "error": None}
+                update={"job_id": job_id, "resubmitted_after": predecessors, "error": None}
                 | ({"gym_commit": repin} if repin is not None else {})
                 | ({"walltime": segment_walltime or max_walltime} if max_walltime is not None else {})
             )

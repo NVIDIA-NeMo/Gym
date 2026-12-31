@@ -1464,7 +1464,7 @@ def test_submit_stages_the_collector_config_and_exports_the_token_only_to_the_sh
 
     commands = conn.commands[0]
     assert commands[0] == "export OTEL_TOKEN=secret-token"
-    assert sum(command.startswith("out=$(env -u PWD sbatch --parsable ") for command in commands[1:]) == 1
+    assert sum(command.count("out=$(env -u PWD sbatch --parsable ") for command in commands[1:]) == 1
 
 
 def test_submit_without_otel_neither_stages_nor_exports(tmp_path, monkeypatch):
