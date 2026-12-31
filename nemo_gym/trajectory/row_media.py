@@ -82,8 +82,6 @@ ROW_MEDIA_FIELDS = frozenset({("image_url",), ("image_url", "url")})
 # One name of a relative path: any file name a rollouts file can have (spaces, "@" and "+" included), but no
 # separator, and no leading dot, so "." and ".." can never step out of the root.
 _DIR_PART = re.compile(r"[^/\\\x00.][^/\\\x00]*")
-# The stem suffix of a run's failures sidecar (``failures_path_for``).
-_FAILURES_SUFFIX = "_failures"
 
 
 class RowMediaConfig(BaseModel):
@@ -451,15 +449,11 @@ def row_media_dirs(rollouts_fpath: Path) -> tuple[list[Path], Path]:
     The capture dir is read from the run's saved config next to the file (``<stem>_resolved_config.yaml``); a file
     without one, such as a ``run_examples`` shard, gets none.
     """
-    from nemo_gym.utils.path_utils import resolved_config_path_for
+    from nemo_gym.utils.path_utils import saved_rollout_config_path
 
     rollouts_fpath = Path(rollouts_fpath)
     capture_dirs: list[Path] = []
-    config_fpath = resolved_config_path_for(rollouts_fpath)
-    if not config_fpath.is_file() and rollouts_fpath.stem.endswith(_FAILURES_SUFFIX):
-        # A failures sidecar shares its run's saved config.
-        main_fpath = rollouts_fpath.with_name(rollouts_fpath.stem.removesuffix(_FAILURES_SUFFIX) + ".jsonl")
-        config_fpath = resolved_config_path_for(main_fpath)
+    config_fpath = saved_rollout_config_path(rollouts_fpath)
     if config_fpath.is_file():
         from omegaconf import OmegaConf
 

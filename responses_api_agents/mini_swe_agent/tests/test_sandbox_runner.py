@@ -408,6 +408,24 @@ def test_real_mini_swe_runs_the_task_through_the_rollout_url_and_submits(tmp_pat
 
 
 @needs_runtime
+def test_real_mini_swe_runs_commands_in_the_root_directory(tmp_path, scripted_model) -> None:
+    model = scripted_model(["pwd", "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"])
+    session_dir, workdir, home = stage_run(tmp_path, model)
+    staged = json.loads((session_dir / "input.json").read_text())
+    staged["config"]["environment"]["cwd"] = "/"
+    (session_dir / "input.json").write_text(json.dumps(staged))
+
+    process = launch(session_dir, workdir, home)
+    log, _ = process.communicate(timeout=120)
+
+    assert process.returncode == 0, log.decode()
+    trajectory = json.loads((session_dir / "trajectory.json").read_text())
+    assert trajectory["info"]["exit_status"] == "Submitted"
+    observation = next(m for m in trajectory["messages"] if m.get("type") == "function_call_output")
+    assert observation["extra"]["raw_output"] == "/\n"
+
+
+@needs_runtime
 @pytest.mark.parametrize("text", ["progress so far", ""])
 def test_compaction_routes_and_accounts_for_the_summary(tmp_path, scripted_model, text: str) -> None:
     model = scripted_model(

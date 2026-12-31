@@ -345,11 +345,13 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             check_sandbox_access_env(access, harness="mini-SWE")
             provider_ref = access.connection.provider_config_ref
             workdir = access.workdir
+        # A task image without WORKDIR lends "/", which holds every path. mini-SWE runs there as Harbor starts it. Any
+        # other workdir must be disjoint from the session directory.
         if (
             not isinstance(workdir, str)
             or not workdir.startswith("/")
             or ".." in PurePosixPath(workdir).parts
-            or PurePosixPath(SESSION_ROOT).is_relative_to(workdir)
+            or (PurePosixPath(workdir) != PurePosixPath("/") and PurePosixPath(SESSION_ROOT).is_relative_to(workdir))
             or PurePosixPath(workdir).is_relative_to(SESSION_ROOT)
         ):
             raise AgentSeedRejectedError("mini-SWE needs an absolute task workdir disjoint from its session directory")

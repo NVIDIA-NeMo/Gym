@@ -14,8 +14,8 @@ artifacts.
 through the committed entry
 [`environments/harbor/terminal_bench_science`](../../environments/harbor/terminal_bench_science/README.md),
 as Terminal-Bench 4's mini-SWE preset does. `terminal_bench_science/all_tasks`
-(`codex.yaml`), its other Codex preset and its deprecated `/run` preset
-(`miniswe_legacy_agent`) reuse the pinned Harbor-package runtime in
+(`codex.yaml`), its other Codex preset, its mini-SWE preset (`miniswe_lent.yaml`) and its
+deprecated `/run` preset (`miniswe_legacy_agent`) reuse the pinned Harbor-package runtime in
 [`resources_servers/terminal_bench_4`](../../resources_servers/terminal_bench_4/README.md); only
 the dataset pin, the task images and the run directories differ from Terminal-Bench 4. The
 sections from [Dataset pin](#dataset-pin) through [Compose tasks](#compose-tasks) describe that
@@ -27,13 +27,12 @@ runtime; [Profile](#profile) says which of its settings the Harbor preset carrie
 environment server, with incomplete coverage. Preparation skips `inverse-lithography`,
 `noisy-blackbox-optimization` and `protein-active-learning` because their Compose settings are
 unsupported on this route (see the entry's [Known limits](../../environments/harbor/terminal_bench_science/README.md#known-limits)).
-`ode-law-discovery` and `geometric-pharmacophore-alignment` fail at agent seed because their
-working directory is `/`. These skips and failures have no reward and are excluded from the
-default `mean/reward`: at most 65 tasks can return rewards, even if every other task succeeds
-in setup. This is an upper bound, not validated coverage; the two remaining Compose tasks
-are untested. The unadjusted mean is not a full 70-task leaderboard score. For full task
-coverage, use `terminal_bench_science/all_tasks`, which runs every task on the resources
-server. Harbor-path and resources-server scores are separate measurements, so each route has its
+These skips have no reward and are excluded from the default `mean/reward`: at most 67 tasks
+can return rewards, even if every other task succeeds in setup. This is an upper bound, not
+validated coverage; the two remaining Compose tasks are untested. The unadjusted mean is not a
+full 70-task leaderboard score. For full task coverage, use `terminal_bench_science/all_tasks`,
+which runs every task on the resources server: `codex.yaml` with Codex, `miniswe_lent.yaml` with
+mini-SWE. Harbor-path and resources-server scores are separate measurements, so each route has its
 own catalog entry: they differ in coverage and in how a verifier timeout is scored, and the
 `/run` relay preset also scores a killed runner as zero without verification
 ([Scoring](#scoring)).
@@ -72,10 +71,11 @@ The manifest also records the 70 task package digests. They match the
 `tasks/dataset.toml` of Git tag `v0.1.0` (commit `f81afac4`), and the resources server's
 content hash reproduces each of them from that tag.
 
-The `/run` profile's `prepare.py` writes identity rows only. The Codex profiles use
-`prepare_codex.py`, which also embeds each package's official instruction as the row's prompt.
+The `/run` profile's `prepare.py` writes identity rows only. The Codex profiles and
+`miniswe_lent.yaml` use `prepare_codex.py`, which also embeds each package's official
+instruction as the row's prompt.
 The resources server downloads each package and verifies its digest before it allocates a
-sandbox. The mini-SWE preset needs neither script: `gym dataset pull terminal_bench_science`
+sandbox. The Harbor preset needs neither script: `gym dataset pull terminal_bench_science`
 fetches the task folders, and the Harbor environment server reads each instruction from its folder.
 
 ## Images
@@ -307,9 +307,8 @@ or a killed runner, still reaches the official verifier. The `/run` relay instea
 killed runner as zero without verification.
 
 Every Terminal-Bench-Science verifier also writes a CTRF report to `/logs/verifier/ctrf.json`.
-The Codex and `miniswe_legacy_agent` resources-server presets project its test counts
-(`num_tests_passed`, `num_tests_total`, `num_tests_failed`
-and `num_tests_skipped`) and `partial_credit`, the fraction of tests that passed. Skipped tests
+The resources-server presets project its test counts (`num_tests_passed`, `num_tests_total`,
+`num_tests_failed` and `num_tests_skipped`) and `partial_credit`, the fraction of tests that passed. Skipped tests
 count as not passed.
 
 `partial_credit` is never below the official reward. An official pass keeps full credit even
@@ -390,12 +389,8 @@ How the profile runs:
 - **Model address.** mini-SWE calls the model server from inside the sandbox at the address the
   Gym servers bind (see [Run](#run)); there is no separate sandbox-side URL.
 - **Working directory `/`.** `ode-law-discovery` and `geometric-pharmacophore-alignment` set no
-  `WORKDIR`, so their agent starts in `/`. `mini_swe_agent` refuses a working directory that
-  contains its session directory under `/tmp`, so these two tasks are refused at seed. Each is
-  recorded once in `rollouts_failures.jsonl` as a terminal failure with no reward, so it is left
-  out of `mean/reward`; their reference solutions pass on this path. Count them as fails when you
-  compare with the leaderboard, or run them on `terminal_bench_science/all_tasks` (Codex
-  or the `/run` profile).
+  `WORKDIR`, so their agent starts in `/`, as Harbor starts it. Their reference solutions pass
+  on this path.
 
 ### `/run` profile
 
@@ -411,6 +406,20 @@ that reaches the model server only through a proxy. The same `tbsci_max_steps`,
 comparison until the relay is removed; the two adapters are configured differently, so do not
 compare their scores as the same measurement. `data/example.jsonl` and
 `data/example_rollouts.jsonl` belong to this profile.
+
+### mini-SWE in a lent sandbox
+
+`miniswe_lent.yaml`, a run preset of `terminal_bench_science/all_tasks`, runs the same mini-SWE
+3.1.0 as `miniswe.yaml` on all 70 tasks. The resources server lends each task sandbox to
+`mini_swe_agent` through `SandboxAccess`, as it does for Codex below, and
+`single_agent_turn_legacy` drives the episode. `tbsci_max_steps`, `tbsci_step_timeout_sec`,
+`tbsci_agent_max_timeout_sec` and `miniswe_context_window` mean the same as for `miniswe.yaml`.
+`++tbsci_concurrency` sets how many sessions the agent (32 by default) and the resources server
+(8 by default) run at once.
+
+An incomplete run with a usable trajectory still reaches the verifier, as on the Harbor route,
+and a verifier timeout scores zero, as for the other resources-server presets. Do not compare its
+scores with either as the same measurement.
 
 ### Codex in the task sandbox
 
@@ -535,7 +544,7 @@ load the three Compose tasks this route does not support (see the entry's
 [Known limits](../../environments/harbor/terminal_bench_science/README.md#known-limits)), and
 `gym eval run` refuses to start while any task is left out that way, so the command excludes
 them (`--skip-unloadable` runs the loadable subset instead). Either way the result covers at
-most 65 tasks ([Measurement contract](#measurement-contract)). `--only-tasks` and
+most 67 tasks ([Measurement contract](#measurement-contract)). `--only-tasks` and
 `--exclude-tasks` select tasks.
 
 Keep `--concurrency` at or below mini-SWE's 32 concurrent sessions. Harbor starts each task's
@@ -555,7 +564,7 @@ this preset.
 
 With `++tbsci_split_sandbox_endpoints=true`, export `OPENSANDBOX_DOMAIN_CPU` and
 `OPENSANDBOX_API_KEY_CPU` instead. No task requests a GPU. Only the `/run` profile accepts split
-endpoints; the Codex profiles lend sandboxes through one provider block.
+endpoints; the Codex and `miniswe_lent.yaml` presets lend sandboxes through one provider block.
 
 A run config keeps the model key off the command line and can hold the per-task image map.
 For example, `tbsci-run.yaml`:
@@ -576,6 +585,9 @@ gym eval run --benchmark terminal_bench_science/miniswe_legacy_agent --split ben
   '++tbsci_agent_image="REGISTRY/tbsci/{task}:environment-{digest}"' \
   '++tbsci_verifier_image="REGISTRY/tbsci/{task}:tests-{digest}"'
 ```
+
+For mini-SWE 3.1.0, use `terminal_bench_science/miniswe_lent` in both commands and add
+`++miniswe_context_window=MODEL_CONTEXT_TOKENS`.
 
 `gym eval prepare` writes the `/run` profile's identity rows with `prepare.py`. For Codex, the
 entry's default config, use `--benchmark terminal_bench_science/all_tasks` in both

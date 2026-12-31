@@ -75,13 +75,15 @@ must keep the older adapter until they have a supported migration path.
 - Terminal Bench 4 Harbor task folders (after `gym dataset pull terminal_bench_4`), in the sandbox the Harbor
   environment server lends.
 - Terminal-Bench-Science v0.1 Harbor task folders (after `gym dataset pull terminal_bench_science`), in the sandbox
-  the Harbor environment server lends. Its two tasks whose working directory is `/` are refused (see that
-  benchmark's README). Its three Compose tasks this route does not support must be excluded from the run.
+  the Harbor environment server lends. Its three Compose tasks this route does not support must be excluded from the
+  run.
+- Terminal-Bench-Science v0.1 on the `terminal_bench_4` resources server
+  (`benchmarks/terminal_bench_science/miniswe_lent.yaml`), which lends the sandbox of all 70 tasks.
 - `example_single_tool_call` behind `single_agent_turn_legacy` with `resources_tool_transports: [mcp]`, in a sandbox
   the agent starts.
 
 No Resources Server lists `mini_swe_agent` in `allowed_agents`, and it has not been evaluated on Terminal Bench 2.1.
-Tasks that set a `SandboxAccess.user` (Harbor tasks with `[agent].user`) or whose workdir is `/` or `/tmp` are
+Tasks that set a `SandboxAccess.user` (Harbor tasks with `[agent].user`) or whose workdir is `/tmp` are
 refused. The sandbox needs glibc 2.28 or newer, or musl, and about 450 MB under `/tmp` (see
 [Installation](#installation)).
 
@@ -95,9 +97,9 @@ refused. The sandbox needs glibc 2.28 or newer, or musl, and about 450 MB under 
 
 There is no host path: `/v1/responses` without an agent session answers HTTP 422. The seed is refused with HTTP 422
 for a required `direct_http` grant, a `SandboxAccess.user` (mini-SWE runs as the sandbox's default user), a relative
-`workdir` or one that is not disjoint from the session directory (such as `/` or `/tmp`), a loopback Model Server URL
-that a remote sandbox cannot reach, a task context that is not a JSON object or declares an MCP server without a
-name, a sandbox with glibc older than 2.28 (no attempt can change the image), and a `network_access` other than
+`workdir` or one other than `/` that is not disjoint from the session directory (such as `/tmp`), a loopback Model
+Server URL that a remote sandbox cannot reach, a task context that is not a JSON object or declares an MCP server
+without a name, a sandbox with glibc older than 2.28 (no attempt can change the image), and a `network_access` other than
 `inherit` for a borrowed sandbox, whose network belongs to its owner. `SandboxAccess.env` is applied to every bash
 command. The seed is also refused when an entry's name begins with `NEMO_GYM_` or is not a shell variable name, or
 when its value holds a NUL character: see

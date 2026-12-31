@@ -108,6 +108,8 @@ def test_operational_drift_resumes_lists_the_keys_and_records_them(tmp_path: Pat
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
+        validate_resume(path, current, materialized, read_only=True)
+        assert not resume_drift_path_for(path).exists() and not caught
         resumed = validate_resume(path, current, materialized)
 
     assert resumed is not None and not resumed.identity_overridden
@@ -194,8 +196,11 @@ def test_a_digest_only_manifest_keeps_the_digest_rule_and_says_why(tmp_path: Pat
 
     with pytest.raises(ConfigError, match="saved only a digest of its configuration"):
         validate_resume(path, current, materialized)
-    # The same configuration still resumes, and its identity is saved for the next resume.
-    assert validate_resume(path, current_manifest(tmp_path, BASE), materialized) is not None
+    # Backfill the matching identity once the collector resumes, never during a read-only check.
+    matching = current_manifest(tmp_path, BASE)
+    validate_resume(path, matching, materialized, read_only=True)
+    assert not config_identity_path_for(path).exists()
+    assert validate_resume(path, matching, materialized) is not None
     assert config_identity_path_for(path).exists()
 
 

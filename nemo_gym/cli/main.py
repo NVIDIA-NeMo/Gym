@@ -1876,6 +1876,7 @@ COMMANDS = {
             ),
             _value_flag("rollouts", "rollouts_jsonl_fpath", "Gym rollouts JSONL to export.", quote=True),
             _value_flag("output-dir", "output_dirpath", "New directory for exported trajectories.", quote=True),
+            _value_flag("profile", "profile", "ATIF conversion profile (strict or diagnostic).", quote=True),
             _value_flag("session-id", "session_id", "Stable identifier for the source evaluation run.", quote=True),
             _value_flag(
                 "agent-version", "agent_version", "Version of the agent that produced the rollouts.", quote=True
