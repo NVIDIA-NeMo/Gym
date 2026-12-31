@@ -875,6 +875,7 @@ def _run_private_uv_entrypoint(
     uv_version: str = "0.0.0",
     required_version: str | None = None,
     fresh_uv_version: str | None = None,
+    lock_refused_by: str | None = None,
     check: bool = True,
 ) -> tuple[str, Path, Path]:
     """Run a private-uv reader entrypoint with stub git, uv and curl; return its report, the shared uv and curl log."""
@@ -883,7 +884,8 @@ def _run_private_uv_entrypoint(
     tools.mkdir()
     # `uv venv` records the interpreter preference it ran with, which decides whether a Python on PATH may be used.
     fake_uv = (
-        '#!/bin/bash\ncase "$1" in --version) echo "uv ' + uv_version + '";; venv) mkdir -p .venv/bin; '
+        '#!/bin/bash\nversion="' + uv_version + '"\ncase "$1" in --version) echo "uv $version";; '
+        f"lock) [[ $version != {shlex.quote(str(lock_refused_by))} ]];; venv) mkdir -p .venv/bin; "
         "printf 'export VIRTUAL_ENV=%q\\n' \"$PWD/.venv\" > .venv/bin/activate; "
         'printf %s "${UV_PYTHON_PREFERENCE:-unset}" > .venv/python-preference;; esac\n'
     )
@@ -896,7 +898,7 @@ def _run_private_uv_entrypoint(
         '#!/bin/bash\nif [[ $1 == clone ]]; then mkdir -p "${@: -1}"; '
         'printf "[tool.uv]\\n%b[project.optional-dependencies]\\nray = []\\n" '
         + shlex.quote(f'required-version = "{required_version}"\\n' if required_version else "")
-        + ' > "${@: -1}/pyproject.toml"; fi\nexit 0\n'
+        + ' > "${@: -1}/pyproject.toml"; touch "${@: -1}/uv.lock"; fi\nexit 0\n'
     )
     (tools / "python").symlink_to(sys.executable)
     curl_log = tmp_path / "curl.log"
@@ -958,6 +960,22 @@ def test_a_private_uv_that_meets_the_requirement_runs_on(tmp_path: Path, uv_vers
     )
     assert "VENV_PREFERENCE=only-managed" in out
     assert not curl_log.exists()  # no reinstall when the copy already meets the requirement
+
+
+def test_a_private_uv_that_refuses_the_checkouts_lock_is_replaced_by_a_fresh_install(tmp_path: Path) -> None:
+    out, shared, curl_log = _run_private_uv_entrypoint(
+        tmp_path,
+        shared_uv="working",
+        uv_version="0.14.0",
+        fresh_uv_version="0.13.8",
+        required_version=">=0.13.4",
+        lock_refused_by="0.14.0",
+    )
+    fields = dict(part.split("=", 1) for part in out.split())
+    assert curl_log.read_text() == "called\n"  # one fresh install
+    assert fields["UV"] == f"{fields['SRC']}/uv-bin/uv"
+    assert fields["VENV_PREFERENCE"] == "only-managed"  # and the read went on
+    assert "0.14.0" in shared.read_text()  # the user's own uv is left as it was
 
 
 @pytest.mark.parametrize("shared_uv", ["working", "broken", "missing"])
