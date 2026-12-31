@@ -1104,8 +1104,11 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
             if self.sandbox_executable_path or self.sandbox_executable_sha256:
                 raise ValueError("Unset sandbox_executable_path and sandbox_executable_sha256 for an OpenCode commit")
             self.opencode_version = version
-        if self.model_call_timeout_seconds is not None and _is_opencode2(self.opencode_version):
-            raise ValueError("model_call_timeout_seconds requires OpenCode 1 provider options")
+        if self.model_call_timeout_seconds is not None:
+            if self.model_server is None:
+                raise ValueError("model_call_timeout_seconds requires model_server")
+            if _is_opencode2(self.opencode_version):
+                raise ValueError("model_call_timeout_seconds requires OpenCode 1 provider options")
         if self.sandbox_provider:
             self.validate_sandbox()
         return self

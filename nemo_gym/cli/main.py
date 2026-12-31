@@ -598,7 +598,7 @@ def _eval_sweep(args: argparse.Namespace, overrides: list[str]) -> None:
 
     from nemo_gym.config.config_types import ConfigError
     from nemo_gym.orchestration.executors.slurm.scheduler import is_sbatch_unanswered
-    from nemo_gym.orchestration.submit import submit
+    from nemo_gym.orchestration.submit import submit, validate_submission
 
     class Cell(BaseModel):
         model_config = ConfigDict(extra="forbid")
@@ -624,9 +624,15 @@ def _eval_sweep(args: argparse.Namespace, overrides: list[str]) -> None:
     if args.resolve_only:
         print(json.dumps({"cells": {name: list(config.driver.benchmarks) for name, config in configs.items()}}))
         return
+    for name, config in configs.items():
+        try:
+            if args.dry_run:
+                submit(config, dry_run=True)
+            else:
+                validate_submission(config)
+        except (ValueError, RuntimeError, OSError) as error:
+            raise ConfigError(f"Cannot submit sweep cell {name!r}: {error}") from error
     if args.dry_run:
-        for config in configs.values():
-            submit(config, dry_run=True)
         return
     sweep_id = f"sweep-{uuid4().hex}"
     journal = path.with_name(f"{sweep_id}.jsonl")
@@ -2097,7 +2103,9 @@ COMMANDS = {
             ),
             Flag(
                 register=lambda p: p.add_argument(
-                    "--resolve-only", action="store_true", help="Validate all cells and list selected benchmarks."
+                    "--resolve-only",
+                    action="store_true",
+                    help="Compose all cells and list selected benchmarks without running executor checks.",
                 )
             ),
             Flag(

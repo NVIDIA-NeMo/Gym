@@ -75,7 +75,9 @@ class KubernetesExecutor(BaseExecutor):
 
     name = "kubernetes"
 
-    def run(self, config: SubmitConfig, *, dry_run: bool = False) -> SubmissionRecord | None:
+    def run(
+        self, config: SubmitConfig, *, dry_run: bool = False, validate_only: bool = False
+    ) -> SubmissionRecord | None:
         compute = next(iter(config.compute.values()))
         assert isinstance(compute, KubernetesComputeConfig)
         cluster = next(iter(config.compute))
@@ -93,6 +95,8 @@ class KubernetesExecutor(BaseExecutor):
 
         manifests = self._build_manifests(config, compute, gym_job_id, now, base_run_dir, benchmark_names)
 
+        if validate_only:
+            return None
         if dry_run:
             self._dry_run(manifests, gym_job_id)
             return None

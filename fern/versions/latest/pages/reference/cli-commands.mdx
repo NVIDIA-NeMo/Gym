@@ -652,8 +652,9 @@ gym env describe --config-paths benchmarks/terminal_bench_4/openclaw.yaml,respon
 ```
 
 Hermes, OpenClaw and OpenCode accept `context_window`, `max_output_tokens`, `execution_timeout_seconds`,
-`model_call_timeout_seconds`, `concurrency`, `system_prompt` and `image_input`. OpenCode 2 does not
-support `model_call_timeout_seconds`. Existing names such as Hermes's `context_length` still work.
+`model_call_timeout_seconds`, `concurrency`, `system_prompt` and `image_input`. For OpenCode,
+`model_call_timeout_seconds` requires OpenCode 1 with a Gym model server (`model_server`).
+Existing names such as Hermes's `context_length` still work.
 
 ### `gym env resolve`
 
@@ -1082,7 +1083,10 @@ gym eval submit --config submit.yaml --resolve-only --json
 
 Group independent submissions in a YAML manifest. Each named cell points to a submit config
 relative to the manifest. Use `select` to pick benchmarks and `overrides` to vary their settings.
-Gym applies command-line overrides after the cell overrides and validates every cell before submitting.
+Gym applies command-line overrides after the cell overrides. Before submitting the first cell,
+Gym checks executor support and renders every cell in memory. Credentials, mounts on the cluster
+and scheduler availability can still change at submission time. `--resolve-only` stops after
+configuration composition. Use `--dry-run` to inspect the rendered jobs.
 
 ```yaml
 cells:

@@ -62,8 +62,14 @@ from responses_api_agents.opencode_agent.observability import split_gym_reasonin
 from responses_api_agents.opencode_agent.runtime import OBSERVABILITY_PATCH
 
 
+def test_direct_endpoint_rejects_unsupported_model_timeout() -> None:
+    with pytest.raises(ValueError, match="model_call_timeout_seconds requires model_server"):
+        _config(openai_base_url="https://example.com/v1", model_call_timeout_seconds=10)
+
+
 def test_normalized_harness_options() -> None:
     config = _config(
+        model_server={"type": "responses_api_models", "name": "policy_model"},
         context_window=96000,
         max_output_tokens=4096,
         execution_timeout_seconds=120,

@@ -17,6 +17,7 @@ import json
 import re
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -28,6 +29,7 @@ from nemo_gym.cli.main import _eval_submit, _eval_sweep, build_parser, main
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.orchestration.api import SlurmComputeConfig, SubmitConfig
 from nemo_gym.orchestration.executors.base import BaseExecutor
+from nemo_gym.orchestration.executors.kubernetes import executor as kubernetes
 from nemo_gym.orchestration.jobs import RESOLVED_CONFIG_NAME, BenchmarkJob, SubmissionRecord
 
 
@@ -61,8 +63,46 @@ def _capture_submit(monkeypatch: MonkeyPatch) -> dict:
     return captured
 
 
+@pytest.mark.parametrize(
+    ("benchmarks", "telemetry", "message"),
+    [
+        ({"BAD": {}}, False, "Invalid benchmark name"),
+        ({"gsm8k": {}}, True, "otel is enabled"),
+        ({"gsm8k": {"resumable": True}}, False, "does not support resumable"),
+    ],
+)
+def test_sweep_rejects_invalid_second_cell_before_any_apply(
+    tmp_path, monkeypatch, capsys, benchmarks, telemetry, message
+) -> None:
+    apply = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(kubernetes, "_kubectl", apply)
+    monkeypatch.setattr(kubernetes.shutil, "which", lambda name: "/usr/bin/kubectl")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    base = {
+        "services": {},
+        "compute": {"cluster": {"type": "kubernetes", "namespace": "test", "pvc_name": "workspace"}},
+        "driver": DRIVER,
+        "job": {"output_path": str(tmp_path / "jobs")},
+        "otel": {"enabled": False},
+    }
+    (tmp_path / "valid.yaml").write_text(yaml.safe_dump(base))
+    invalid = dict(base, driver=dict(DRIVER, benchmarks=benchmarks), otel={"enabled": telemetry})
+    (tmp_path / "invalid.yaml").write_text(yaml.safe_dump(invalid))
+    manifest = tmp_path / "sweep.yaml"
+    manifest.write_text("cells:\n  first: {config: valid.yaml}\n  second: {config: invalid.yaml}\n")
+
+    with pytest.raises(SystemExit) as error:
+        _eval_sweep(_args(manifest), [])
+    assert error.value.code == 1
+    apply.assert_not_called()
+    assert not list(tmp_path.glob("sweep-*.jsonl"))
+    output = capsys.readouterr().out
+    assert "second" in output and message in output
+
+
 def test_sweep_validates_before_dispatch_and_tracks_cells(tmp_path, monkeypatch: MonkeyPatch) -> None:
     base = {"services": {"svc": SERVICE}, "compute": COMPUTE, "driver": DRIVER, "job": JOB}
+    base["otel"] = {"enabled": False}
     (tmp_path / "base.yaml").write_text(yaml.safe_dump(base))
     manifest = tmp_path / "sweep.yaml"
     cells = {
@@ -518,7 +558,8 @@ def test_sweep_preserves_the_job_id_for_reconciliation(tmp_path, monkeypatch, un
         record.benchmarks[0].error = "sbatch: error: Batch job submission failed: Socket timed out on send/recv"
     _returning(monkeypatch, record)
     manifest = tmp_path / "sweep.yaml"
-    manifest.write_text(yaml.safe_dump({"cells": {"first": {"config": _config_file(tmp_path).name}}}))
+    cell = {"config": _config_file(tmp_path).name, "overrides": ["+otel.enabled=false"]}
+    manifest.write_text(yaml.safe_dump({"cells": {"first": cell}}))
 
     with pytest.raises(SystemExit) as exit_info:
         _eval_sweep(_args(manifest), [])
