@@ -28,7 +28,9 @@ driver step, cancels both when the job finished the run.
 """
 
 import logging
+import shlex
 
+from nemo_gym.artifacts.run_files import JOB_ALLOCATIONS_NAME, JOB_CHAIN_NAME
 from nemo_gym.core.failure_kinds import (
     COLLECTION_RESUME_REFUSED,
     DRIVER_INSTALL_FAILED,
@@ -68,7 +70,12 @@ logger = logging.getLogger(__name__)
 _JOB_SCRIPT_NAME = "job.sh"
 # The first line of the prologue, so a resubmit can tell a resumable job.sh from one without the chain.
 PROLOGUE_MARKER = "# --- Auto-resume chain ---"
-JOB_CHAIN_NAME = ".gym_job_chain"
+# What sbatch answered to the submission and to each resubmit, one `<answer>:<exit status>` line each, written on the
+# cluster as soon as sbatch returns: the reply can be lost on its way to the submitter. A job that has ended is only
+# found by its id, and the reason a job was refused is nowhere else.
+SUBMITTED_JOB_NAME = ".gym_submitted_job"
+# In a job directory while the submission waits for its sbatch to answer. Only a resubmit looks at it.
+SUBMITTING_NAME = ".gym_submitting"
 # Written by a segment that restarted the run fresh after a server failed to start before any rollout was saved,
 # named by that segment's job id: the next segment restarts it no more, so one such restart is the bound.
 FRESH_RESTART_MARKER_NAME = ".gym_fresh_restart"
@@ -101,11 +108,10 @@ REQUEUE_SETTLE_BOUND_S = 300
 ADMISSION_PROGRESS_INTERVAL_S = 300
 # The sacct fields of every incarnation of every allocation of a chain (see recovery.chain_accounting).
 CHAIN_ACCOUNTING_FORMAT = "JobIDRaw,State,ElapsedRaw,Restarts"
-# Appended in the job dir: one JSON row per allocation incarnation of the run's jobs (chain segments, follow-ups and
+# Appended to JOB_ALLOCATIONS_NAME: one JSON row per allocation incarnation of the run's jobs (segments, follow-ups and
 # sentinels), from sacct, for GPU-hour accounting. Each job records every incarnation that has ended, and a job that
 # ends without a successor to record it (a stop, a complete run, an idle sentinel) also records its own as of its exit
 # (``"ended": false``).
-JOB_ALLOCATIONS_NAME = "job-allocations.jsonl"
 # Read with SLURM_TIME_FORMAT=%s, so Start and End are Unix seconds.
 JOB_ALLOCATIONS_FORMAT = "JobIDRaw,State,Start,End,ElapsedRaw,NNodes,NodeList,AllocTRES,Restarts"
 # Recording is best-effort: its sacct queries and the waits between them end within this many seconds.
@@ -157,8 +163,8 @@ INSTALL_ERROR_MAX_CHARS = 200
 # The typed line that ends the chain of a complete run whose required MLflow export has no current receipt.
 EXPORT_RECEIPT_MISSING = "run_complete_export_receipt_missing"
 EXPORT_RECEIPT_MISSING_REASON = (
-    f"{EXPORT_RECEIPT_MISSING}: the run is complete, but its MLflow export receipt "
-    "(artifacts/rollouts_mlflow_export_done) for the saved artifacts is missing; the chain does not export the run; "
+    f"{EXPORT_RECEIPT_MISSING}: the run is complete, but a required export receipt is missing or invalid; "
+    "the chain does not export the run; "
     "continue with gym eval resubmit --recover"
 )
 # Appended in the job dir by a job whose driver step finished the run: how the chain ended there and the sentinel and
@@ -236,7 +242,7 @@ _gym_run_complete() {{
 }}
 # The saved config asks for an MLflow export unless it sets mlflow_tracking_required to false or leaves one of the three
 # MLflow names an exporter needs unset. An unreadable config, or an interpolated value, still asks for one.
-_gym_export_required() {{
+_gym_live_export_required() {{
     local _config="$_gym_artifacts/rollouts_resolved_config.yaml" _key _value
     [[ -r "$_config" ]] || return 0
     if grep -qxE 'mlflow_tracking_required:[[:space:]]*false' "$_config" 2>/dev/null; then
@@ -256,8 +262,22 @@ _gym_export_required() {{
     return 0
 }}
 # The export receipt is current only when every file it binds still has the digest it records.
+_gym_export_required() {{
+    [[ -n {exports} ]] || _gym_live_export_required
+}}
 _gym_receipt_current() {{
-    local _receipt _pair _re _have
+    local _receipt _pair _re _have _name
+    for _name in {export_words}; do
+        python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["state"] not in ("succeeded","skipped"))' \
+            "$OUTPUT_DIR/exports/$_name.result.json" 2>/dev/null || {{
+            echo "Missing or unfinished export: $_name"
+            return 1
+        }}
+    done
+    if ! _gym_live_export_required; then
+        _gym_export_note="all configured exports finished"
+        return 0
+    fi
     _receipt=$(cat "$_gym_artifacts/rollouts_mlflow_export_done" 2>/dev/null) || return 1
     for _pair in {receipt_artifacts}; do
         _re='"'"${{_pair%%:*}}"'":"([0-9a-f]{{64}})"'
@@ -1120,7 +1140,9 @@ def fresh_restart_command(gym_job_id: str, benchmark: str) -> str:
     return f"gym eval resubmit {gym_job_id} {benchmark} --recover --max-walltime HH:MM:SS --walltime-reason TEXT"
 
 
-def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "false") -> str:
+def render_resume_prologue(
+    resume: ResumeConfig, *, admission_command: str = "false", exports: tuple[str, ...] = ()
+) -> str:
     """Render the auto-resume prologue for one benchmark's sbatch script."""
     max_walltime_check = ""
     if resume.max_walltime is not None:
@@ -1192,6 +1214,8 @@ def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "fa
         provider_create_unrecorded=PROVIDER_CREATE_UNRECORDED,
         create_unrecorded_reason=CREATE_UNRECORDED_REASON,
         export_receipt_missing_reason=EXPORT_RECEIPT_MISSING_REASON,
+        exports=shlex.quote(" ".join(exports)),
+        export_words=shlex.join(exports),
         receipt_artifacts=" ".join(f"{key}:{name}" for key, name in _RECEIPT_ARTIFACTS),
     )
 

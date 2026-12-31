@@ -42,6 +42,7 @@ from pathlib import Path
 
 import yaml
 
+from nemo_gym.artifacts.run_files import OTEL_DIRNAME
 from nemo_gym.orchestration.api import BaseModelServiceConfig, SubmitConfig
 from nemo_gym.telemetry.endpoints import ROLLOUT_ID_ATTRIBUTE
 
@@ -50,7 +51,7 @@ logger = logging.getLogger(__name__)
 
 
 COLLECTOR_SERVICE_NAME = "otel_collector"
-COLLECTOR_DIR = "otel"
+COLLECTOR_DIR = OTEL_DIRNAME
 COLLECTOR_CONFIG_NAME = "collector.yaml"
 # The collector runs a node-local copy of its binary and writes its jsonl there, never on shared storage;
 # its step appends the files into `<job dir>/otel/` when it stops. The step exports the directory in this variable.

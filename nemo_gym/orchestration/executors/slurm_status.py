@@ -29,6 +29,11 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from nemo_gym.orchestration.executors.slurm.resume_script import JOB_CHAIN_NAME
+from nemo_gym.orchestration.executors.slurm.scheduler import (
+    _READ_SBATCH_ANSWERS,
+    is_sbatch_refusal,
+    is_sbatch_unanswered,
+)
 from nemo_gym.orchestration.jobs import CHAIN_INCOMPLETE_FILE, EVAL_EXIT_FILE, JobKey, JobRef, JobState, ObservedStatus
 
 
@@ -41,6 +46,7 @@ _SEP = ":"
 _KIND_SQUEUE_ERROR = "squeue-error"
 _KIND_ACCT_ERROR = "acct-error"
 _KIND_CHAIN = "chain"
+_KIND_ANSWER = "answer"
 _KIND_ACTIVE = "active"
 _KIND_FILE = "file"
 _KIND_ACCT = "acct"
@@ -73,6 +79,7 @@ def render_status_script(refs: Iterable[JobRef]) -> list[str]:
         "squeue_out=$(squeue --me --all --noheader --format='%i|%T|%Z' 2>&1); squeue_rc=$?",
         f'if [ "$squeue_rc" -ne 0 ]; then echo "{_MARK}{_SEP}{_KIND_SQUEUE_ERROR}{_SEP}$(echo "$squeue_out" | tr "\\n" " ")"; squeue_out=""; fi',
         'ids=""',
+        *_READ_SBATCH_ANSWERS,
     ]
     for index, ref in enumerate(refs):
         tag = f"r{index}"
@@ -81,8 +88,12 @@ def render_status_script(refs: Iterable[JobRef]) -> list[str]:
         lines += [
             f"dir={shlex.quote(ref.job.job_dir)}",
             f'chain=$(tr "\\n" "," < "$dir/{JOB_CHAIN_NAME}" 2>/dev/null)',
-            f'echo "{_MARK}{_SEP}{_KIND_CHAIN}{_SEP}{tag}:$chain"',
-            f'ids="$ids,$chain,{recorded}"',
+            '_gym_read_answers "$dir"',
+            # Only the newest answer can say why there is no job, and its end holds the error and the exit status.
+            f'if [ -n "$answer" ] && [ -z "$submitted" ]; then echo "{_MARK}{_SEP}{_KIND_ANSWER}{_SEP}{tag}:'
+            f'$(printf "%s" "$answer" | tail -c {_STATE_FILE_BYTES} | base64 | tr -d "\\n")"; fi',
+            f'echo "{_MARK}{_SEP}{_KIND_CHAIN}{_SEP}{tag}:$chain:$submitted:$after"',
+            f'ids="$ids,$chain,$submitted,{recorded}"',
             # squeue's %Z is the --chdir path as given while the directory here may be the resolved one,
             # so the two are compared as the same file (-ef), never as strings.
             'while IFS="|" read -r _id _state _cwd; do',
@@ -110,6 +121,9 @@ def render_status_script(refs: Iterable[JobRef]) -> list[str]:
 def parse_status_output(output: str, refs: list[JobRef]) -> dict[JobKey, ObservedStatus]:
     """What `render_status_script` reported, as one `ObservedStatus` per job in `refs`."""
     chains: dict[str, list[str]] = {}
+    submissions: dict[str, list[str]] = {}
+    predecessors: dict[str, str] = {}
+    answers: dict[str, str] = {}
     active: dict[str, list[tuple[str, str]]] = {}
     files: dict[str, dict[str, str]] = {}
     accounting: dict[str, tuple[str, int | None]] = {}
@@ -125,7 +139,13 @@ def parse_status_output(output: str, refs: list[JobRef]) -> dict[JobKey, Observe
             acct_error = rest.strip()
         elif kind == _KIND_CHAIN:
             tag, _, ids = rest.partition(":")
-            chains[tag] = [job_id for job_id in ids.split(",") if job_id.isdigit()]
+            started, _, rest = ids.partition(":")
+            submitted, _, predecessors[tag] = rest.partition(":")
+            chains[tag] = [job_id for job_id in started.split(",") if job_id.isdigit()]
+            submissions[tag] = [job_id for job_id in submitted.split(",") if job_id.isdigit()]
+        elif kind == _KIND_ANSWER:
+            tag, _, encoded = rest.partition(":")
+            answers[tag] = base64.b64decode(encoded).decode("utf-8", errors="replace").strip()
         elif kind == _KIND_ACTIVE:
             tag, _, job = rest.partition(":")
             job_id, _, state = job.partition("|")
@@ -144,6 +164,9 @@ def parse_status_output(output: str, refs: list[JobRef]) -> dict[JobKey, Observe
         ref.key: _observe(
             ref,
             chain=chains.get(f"r{index}", []),
+            submitted=submissions.get(f"r{index}", []),
+            after=predecessors.get(f"r{index}"),
+            answer=answers.get(f"r{index}"),
             active=active.get(f"r{index}", []),
             files=files.get(f"r{index}", {}),
             accounting=accounting,
@@ -182,15 +205,40 @@ def _observe(
     ref: JobRef,
     *,
     chain: list[str],
+    submitted: list[str],
+    after: str | None,
+    answer: str | None,
     active: list[tuple[str, str]],
     files: dict[str, str],
     accounting: dict[str, tuple[str, int | None]],
     squeue_error: str | None,
     acct_error: str | None,
 ) -> ObservedStatus:
-    recorded = [ref.job.job_id] if ref.job.job_id and ref.job.job_id.isdigit() else []
-    job_ids = sorted({*chain, *recorded, *(job_id for job_id, _ in active)}, key=int)
+    # The chain records starts in order. An answer outside it is newer only if it followed the last
+    # start. Otherwise a missing answer (or a manual start) has left the saved answers behind.
+    job_ids = list(dict.fromkeys(chain))
+    if submitted and submitted[-1] not in job_ids:
+        if not chain or after == chain[-1]:
+            job_ids.append(submitted[-1])
+        else:
+            job_ids.insert(0, submitted[-1])
+    recorded = ref.job.job_id
+    if recorded and recorded.isdigit() and recorded not in job_ids:
+        # A resubmit can reach the manifest without reaching the answers. Use its predecessor, since
+        # Slurm ids wrap. Conversely a lost reply can leave the manifest at an earlier submission.
+        previous = ref.job.resubmitted_after
+        newer = not job_ids or (job_ids[-1] in previous and recorded not in submitted)
+        if job_ids and not submitted and not previous:
+            # Runs predating both saved answers and predecessor ids have only the original numeric ordering.
+            newer = int(recorded) > int(job_ids[-1])
+        if newer:
+            job_ids.append(recorded)
+        else:
+            job_ids.insert(0, recorded)
+    job_ids.extend(job_id for job_id, _ in active if job_id not in job_ids)
     common = {"job_ids": job_ids, "files": files}
+    # With an unknown state too: an id that only the saved answers have is shown nowhere else.
+    newest = job_ids[-1] if job_ids else None
 
     running = [job_id for job_id, state in active if state not in _PENDING_STATES]
     if running or active:
@@ -201,7 +249,7 @@ def _observe(
 
     if squeue_error:
         # A failed queue query cannot show that no newer job is active, so an old completion proves nothing.
-        return ObservedStatus(state=JobState.UNKNOWN, detail=f"squeue failed: {squeue_error}", **common)
+        return ObservedStatus(state=JobState.UNKNOWN, detail=f"squeue failed: {squeue_error}", job_id=newest, **common)
 
     # Nothing of this run is queued or running, so its newest job says how it ended; an older job's outcome
     # is never borrowed, because accounting can lag behind the newest one.
@@ -215,10 +263,24 @@ def _observe(
             )
 
     if acct_error:
-        return ObservedStatus(state=JobState.UNKNOWN, detail=f"sacct failed: {acct_error}", **common)
-    if ref.job.job_id is None and ref.job.error:
-        return ObservedStatus(state=JobState.FAILED, detail=ref.job.error, **common)
-    return ObservedStatus(state=JobState.UNKNOWN, detail="Slurm has no record of this job", **common)
+        return ObservedStatus(state=JobState.UNKNOWN, detail=f"sacct failed: {acct_error}", job_id=newest, **common)
+    said = None
+    # A job with an id was queued after whatever the record says went wrong, so the old error does not describe it.
+    if ref.job.job_id is None and ref.job.error and not job_ids:
+        if not is_sbatch_unanswered(ref.job.error):
+            return ObservedStatus(state=JobState.FAILED, detail=ref.job.error, **common)
+        said = ref.job.error
+    elif answer and not job_ids:
+        # No job of this directory has an id, and the submitter never read why.
+        output, _, status = answer.rpartition(":")
+        if is_sbatch_refusal(status, output):
+            return ObservedStatus(state=JobState.FAILED, detail=output.strip(), **common)
+        said = output.strip() or f"exit status {status} and no output"
+    if said:
+        return ObservedStatus(
+            state=JobState.UNKNOWN, detail=f"sbatch did not say whether it queued the job: {said}", **common
+        )
+    return ObservedStatus(state=JobState.UNKNOWN, detail="Slurm has no record of this job", job_id=newest, **common)
 
 
 def state_from_sacct(native: str) -> JobState:

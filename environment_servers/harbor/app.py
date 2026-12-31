@@ -23,9 +23,10 @@ rows were materialized (see ``nemo_gym.data.tasks.harbor``).
   ``harbor_oracle_agent``, first gets the snapshot's ``solution/`` at ``/solution`` and the
   task's ``[solution].env``), post the task's ``responses_create_params`` to it, then close
   the session and keep what the agent observed;
-- verify: write the agent transcript to ``/logs/agent/trajectory.json`` (ATIF v1.7), run
-  ``tests/test.sh`` inside the same sandbox (Harbor's shared verifier mode) or in a fresh one
-  (separate mode), then read ``/logs/verifier/reward.json`` or ``reward.txt``;
+- verify: write the agent transcript to ``/logs/agent/trajectory.json`` (ATIF v1.7; its images
+  under ``/logs/agent/trajectory-images/``), run ``tests/test.sh`` inside the same sandbox
+  (Harbor's shared verifier mode) or in a fresh one (separate mode), then read
+  ``/logs/verifier/reward.json`` or ``reward.txt``;
 - cleanup: stop the sandbox, whatever happened before.
 
 Every episode runs under its task's own time budget unless ``enforce_task_timeouts`` is off, and
@@ -358,6 +359,8 @@ class HarborTasksetConfig(BaseModel):
     paths: dict[str, str] = Field(default_factory=dict)
     dataset_digest: str | None = None
     dataset_toml_digest: str | None = None
+    # The digest of the pinned images the run starts; a resume compares it when the folder moved.
+    images_digest: str | None = None
 
 
 class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
@@ -1733,7 +1736,7 @@ class HarborEnvironmentServer(
         Harbor main moved that reset into its step preparation, gated on the previous step having run a shared
         verifier there, and this follows main. Harbor also empties the whole ``/logs/agent`` before a step
         that does not resume (or moves the bind-mounted contents away); here only the server's
-        ``trajectory.json`` goes and the agent's own files under ``/logs/agent`` stay. The reset removes files at
+        ``trajectory.json`` and ``trajectory-images`` go and the agent's own files under ``/logs/agent`` stay. The reset removes files at
         those paths: a process the previous agent left running, or a copy it took during its verification, is out
         of scope, as under Harbor's shared mode. Harbor runs each step as its own ``[steps.agent].user``
         (else the task's ``[agent].user``), so when the turn's user differs from the one the sandbox runs as, the

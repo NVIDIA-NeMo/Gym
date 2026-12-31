@@ -597,6 +597,7 @@ def _eval_sweep(args: argparse.Namespace, overrides: list[str]) -> None:
     from pydantic import BaseModel, ConfigDict, Field
 
     from nemo_gym.config.config_types import ConfigError
+    from nemo_gym.orchestration.executors.slurm.scheduler import is_sbatch_unanswered
     from nemo_gym.orchestration.submit import submit
 
     class Cell(BaseModel):
@@ -639,11 +640,10 @@ def _eval_sweep(args: argparse.Namespace, overrides: list[str]) -> None:
                 record = submit(config)
                 if record is None:
                     raise RuntimeError("No submission receipt")
-                receipt = {
-                    **entry,
-                    "gym_job_id": record.gym_job_id,
-                    "status": "failed" if record.failed else "submitted",
-                }
+                status = "failed" if record.failed else "submitted"
+                if any(is_sbatch_unanswered(job.error or "") for job in record.failed):
+                    status = "unknown"
+                receipt = {**entry, "gym_job_id": record.gym_job_id, "status": status}
             except Exception as exc:
                 # A lost submit reply may already have dispatched a job. Leave reconciliation to the operator.
                 receipt = {**entry, "status": "unknown", "error_type": type(exc).__name__}
@@ -661,6 +661,7 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
     from rich.markup import escape
 
     from nemo_gym.orchestration.api import HOST_ENV_REFS
+    from nemo_gym.orchestration.executors.slurm.scheduler import is_sbatch_unanswered
     from nemo_gym.orchestration.submit import is_inspectable, submit
 
     config = _submit_config(Path(args.config), overrides, args.select)
@@ -676,6 +677,8 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
     if record is None:
         return
 
+    # Slurm can queue a job and still time out answering, so "failed" would invite a second one.
+    unanswered = [b.benchmark for b in record.failed if is_sbatch_unanswered(b.error or "")]
     if args.json:
         # The record alone, so the output parses.
         print(record.model_dump_json(indent=2))
@@ -686,7 +689,8 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
                 # sbatch's message is not ours to format: `escape` disables markup
                 # for it, so an error carrying square brackets is printed as
                 # written instead of being swallowed or raising MarkupError.
-                rich.print(f"[red]failed[/red] {benchmark.benchmark}: {escape(benchmark.error or '')}")
+                outcome = "[yellow]unknown[/yellow]" if benchmark.benchmark in unanswered else "[red]failed[/red]"
+                rich.print(f"{outcome} {benchmark.benchmark}: {escape(benchmark.error or '')}")
             else:
                 executor_label = {"slurm": "Slurm job", "kubernetes": "Kubernetes Job"}.get(
                     record.executor, f"{record.executor} job"
@@ -700,8 +704,15 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
             print("\n".join(_next_steps(record.gym_job_id)))
 
     if record.failed:
-        names = ", ".join(b.benchmark for b in record.failed)
-        print(f"Error: {len(record.failed)} benchmark(s) failed to submit: {names}", file=sys.stderr)
+        failed = [b.benchmark for b in record.failed if b.benchmark not in unanswered]
+        if failed:
+            print(f"Error: {len(failed)} benchmark(s) failed to submit: {', '.join(failed)}", file=sys.stderr)
+        if unanswered:
+            print(
+                f"Error: Slurm did not say whether it queued {', '.join(unanswered)}. Before submitting again, check "
+                f"`gym job status {record.gym_job_id}`.",
+                file=sys.stderr,
+            )
         sys.exit(1)
 
 
@@ -1974,6 +1985,7 @@ COMMANDS = {
             ),
             _value_flag("rollouts", "rollouts_jsonl_fpath", "Gym rollouts JSONL to export.", quote=True),
             _value_flag("output-dir", "output_dirpath", "New directory for exported trajectories.", quote=True),
+            _value_flag("profile", "profile", "ATIF conversion profile (strict or diagnostic).", quote=True),
             _value_flag("session-id", "session_id", "Stable identifier for the source evaluation run.", quote=True),
             _value_flag(
                 "agent-version", "agent_version", "Version of the agent that produced the rollouts.", quote=True

@@ -55,9 +55,10 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, computed_field, field_validator
 
 from nemo_gym._moved_paths import moved_names_getattr
+from nemo_gym.artifacts import run_files
 
 
 logger = logging.getLogger(__name__)
@@ -66,10 +67,10 @@ SCHEMA_VERSION = 1
 
 # The manifest's name inside the run directory, wherever that directory lives.
 # Readers look for exactly this.
-MANIFEST_NAME = "gym-job.json"
+MANIFEST_NAME = run_files.JOB_MANIFEST_FILENAME
 
 # The fully-resolved submit config, written next to the manifest by every
-# executor via `BaseExecutor.persist()`. This is what was actually submitted
+# executor through `BaseExecutor`. This is what was actually submitted
 # (interpolations resolved, overrides applied) rather than the config file on
 # disk, which may have changed since, or the overrides, which are meaningless
 # without the file they were applied to.
@@ -77,12 +78,15 @@ RESOLVED_CONFIG_NAME = "resolved-config.yaml"
 
 # What a benchmark's directory (`<run dir>/<benchmark>/`) holds, by name. The executors create it, the job script
 # writes into it and the exports read from it, so the names live in one place.
-LOGS_DIRNAME = "logs"
+LOGS_DIRNAME = run_files.LOGS_DIRNAME
 ROLLOUTS_FILENAME = "rollouts.jsonl"
 # The exit code of `gym eval run`, which is also the job's.
 EVAL_EXIT_FILENAME = "eval.exit"
 # Created by the export tail when the evaluation succeeded; one file per attempt, so `.<Slurm job id>` follows.
 EVAL_SUCCEEDED_FILENAME = "eval.succeeded"
+# How the export tail asks the job script to stop the telemetry collector before an upload, and learns that it has:
+# `.<Slurm job id>.requested` and `.<Slurm job id>.done` follow.
+TELEMETRY_FLUSH_FILENAME = "telemetry.flush"
 
 
 # State files a job writes into its job directory. An executor returns the ones it can read in
@@ -114,8 +118,10 @@ class LogSource(BaseModel):
 class BenchmarkJob(BaseModel):
     """One benchmark's submission.
 
-    `job_id` is None exactly when the executor failed to enqueue this benchmark
-    (for the Slurm executor, a failed `sbatch`), in which case `error` says why.
+    `job_id` is None when the executor failed to enqueue this benchmark (for the
+    Slurm executor, a failed `sbatch`), in which case `error` says why. With no
+    `error` either, the scheduler's reply never arrived: the job may be queued or
+    running, and only the scheduler can tell.
     The other benchmarks in the same submission are unaffected -- one failure
     does not discard the record for the ones that did start.
 
@@ -123,17 +129,32 @@ class BenchmarkJob(BaseModel):
     submit time by the same code that renders the job's log flags, so the plan
     and the job cannot disagree. A plan is intent, not proof that a file exists.
     A record written before this field existed has none.
+
+    The `*_dir` fields say where the job was set up to write, as absolute paths on the machine that runs it. They are
+    a plan too. One is None when the job writes no such directory, and in a record from before the fields existed.
     """
 
     benchmark: str
     job_dir: str
     job_id: str | None = None
+    # A resubmit can receive its id even when the cluster cannot append it to the saved answers.
+    resubmitted_after: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
     error: str | None = None
     # Set by a repinned recovery: the Gym commit this benchmark's job runs, when it differs from the submission's.
     gym_commit: str | None = None
     # Set by a recovery that raised the walltime: the Slurm walltime this benchmark's job now runs with.
     walltime: str | None = None
     log_sources: list[LogSource] = []
+    artifacts_dir: str | None = None
+    otel_dir: str | None = None
+    model_calls_dir: str | None = None
+    exports_dir: str | None = None
+
+    @computed_field
+    @property
+    def bench_dir(self) -> str | None:
+        """The job directory when the executor recorded where it writes artifacts."""
+        return self.job_dir if self.artifacts_dir is not None else None
 
 
 class SubmissionTelemetry(BaseModel):
@@ -214,7 +235,8 @@ class SubmissionRecord(BaseModel):
 
     @property
     def failed(self) -> list[BenchmarkJob]:
-        return [b for b in self.benchmarks if b.job_id is None]
+        # With neither an id nor an error, the scheduler has not answered: that job may be queued.
+        return [b for b in self.benchmarks if b.job_id is None and b.error is not None]
 
     def benchmark_job(self, benchmark: str) -> BenchmarkJob:
         """This record's entry for `benchmark`; an unknown name is an error that lists the known ones."""
@@ -237,14 +259,16 @@ class SubmissionRecord(BaseModel):
     def write_local_index(self) -> Path | None:
         """Record the submission on this machine, or report why not and carry on.
 
-        Best-effort by design: this runs after the jobs are queued, so raising
-        here would report a failure for work that is really running. The durable
-        copy is the manifest in the run directory.
+        A failed update must leave the pending record readable. Readers need its
+        run directory even when the manifest already holds the scheduler's reply.
         """
+        from nemo_gym.rollouts.rollout_recovery import atomic_output_file
+
         path = local_index_dir() / f"{self.gym_job_id}.json"
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(self.dumps(), encoding="utf-8")
+            with atomic_output_file(path) as output:
+                output.write(self.dumps().encode("utf-8"))
         except OSError as error:
             print(f"Could not write the local job index at {path}: {error}", file=sys.stderr)
             return None
@@ -283,8 +307,8 @@ INDEX_RESTORE_JOURNAL_NAME = "index-restores.jsonl"
 def restore_index_entry(gym_job_id: str, run_dir: str | Path) -> SubmissionRecord:
     """Rebuild this machine's job index entry for `gym_job_id` from the run directory's own record.
 
-    A recycled machine loses its index while the run directory keeps the `gym-job.json` that `persist()` wrote
-    there. That record is taken only as this submission's and this directory's: its `gym_job_id` is the one asked
+    A recycled machine loses its index while the run directory keeps the `gym-job.json` that the executor
+    wrote there. That record is taken only as this submission's and this directory's: its `gym_job_id` is the one asked
     for and names the directory, its `run_dir` is the directory, and every benchmark's `job_dir` lies inside it.
     An existing entry is kept as it is. One that names another run directory is refused: a copy of a run keeps the
     submission id, so the command would otherwise act on a directory it was not given. Each restore is journaled in
@@ -548,7 +572,7 @@ def list_submissions(*, limit: int | None = None) -> list[SubmissionRecord]:
 
 def load_submission_record(gym_job_id: str) -> SubmissionRecord:
     """The record of submission `gym_job_id`: the run's manifest when its run dir is on this machine, else
-    this machine's job index. Both are written by `BaseExecutor.persist()`."""
+    this machine's job index. Both are written by the executor when it submits."""
     index = local_index_dir() / f"{gym_job_id}.json"
     if not index.is_file():
         raise ValueError(
@@ -558,7 +582,14 @@ def load_submission_record(gym_job_id: str) -> SubmissionRecord:
     record = SubmissionRecord.load(json.loads(index.read_text(encoding="utf-8")))
     manifest = Path(record.run_dir) / MANIFEST_NAME
     if manifest.is_file():
-        record = SubmissionRecord.load(json.loads(manifest.read_text(encoding="utf-8")))
+        indexed, record = record, SubmissionRecord.load(json.loads(manifest.read_text(encoding="utf-8")))
+        # The manifest is written before the jobs are queued and replaced after. When only the second write failed,
+        # it still has neither an id nor an error for a job, and the index has the answer.
+        for job in indexed.benchmarks:
+            if (job.job_id or job.error) and any(
+                kept.benchmark == job.benchmark and not kept.job_id and not kept.error for kept in record.benchmarks
+            ):
+                record = record.with_benchmark(job)
     return record
 
 

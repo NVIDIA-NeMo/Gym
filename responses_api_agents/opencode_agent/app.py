@@ -81,7 +81,7 @@ from nemo_gym.agents import (
     stop_and_confirm_cleanup,
     verification_failure_fields,
 )
-from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
+from nemo_gym.config import HarnessBuild, ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
     AGENT_TIMEOUT,
@@ -114,6 +114,7 @@ from nemo_gym.sandbox import (
     SandboxSpec,
     SandboxStatus,
     create_provider,
+    probe_sandbox_platform,
     provider_capabilities,
     resolve_provider_config,
 )
@@ -192,7 +193,7 @@ from responses_api_agents.opencode_agent.snapshot import stored_message_ids, sto
 
 LOG = logging.getLogger(__name__)
 
-# Where the OpenCode runtime is installed in a sandbox, shared by its sessions; the version is appended.
+# Sessions in one sandbox share a runtime per release or source build.
 SANDBOX_RUNTIME_PREFIX = "/tmp/nemo-gym-opencode-runtime-"
 REPROMPT_SCRIPT = Path(__file__).with_name("reprompt_opencode.sh")
 _INTERNAL_OBSERVATIONS_KEY = "_ng_agent_observations"
@@ -924,6 +925,8 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     context_window: int = 262144
     max_output_tokens: int = 131072
     opencode_version: str = OPENCODE_VERSION
+    opencode_repo: str | None = None
+    harness_build: HarnessBuild | None = None
 
     # Optional verified, preinstalled runtime for sandboxes without download egress.
     sandbox_path_prefix: list[str] = Field(default_factory=list)
@@ -1098,6 +1101,16 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     verify_after_agent_error: bool = False
 
     @model_validator(mode="after")
+    def _validate_source_build(self) -> Self:
+        if version := HarnessBuild.runtime_version(
+            name="opencode", repo=self.opencode_repo, version=self.opencode_version, build=self.harness_build
+        ):
+            if self.sandbox_executable_path or self.sandbox_executable_sha256:
+                raise ValueError("Unset sandbox_executable_path and sandbox_executable_sha256 for an OpenCode commit")
+            self.opencode_version = version
+        return self
+
+    @model_validator(mode="after")
     def _validate_compaction_buffer_name(self) -> Self:
         # Refused when the config loads: a config that every seed would refuse stops the server at startup, and the
         # local path, which has no seed, does not hand OpenCode the other version's name. The seed checks again, for a
@@ -1218,6 +1231,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         """Whether ``opencode_version`` selects OpenCode 2, whose interfaces the ``opencode2`` package covers."""
         return _is_opencode2(self.config.opencode_version)
 
+    @property
+    def _sandbox_runtime(self) -> str:
+        build = self.config.harness_build
+        key = f"git-{build.cache_key}" if build else self.config.opencode_version
+        return f"{SANDBOX_RUNTIME_PREFIX}{key}"
+
     def _check_row_reasoning_effort(self, effort: str | None) -> None:
         super()._check_row_reasoning_effort(effort)
         if effort is not None and self.config.model_server is None:
@@ -1225,6 +1244,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
 
     async def _ensure_local_runtime(self) -> str | None:
         """Install the local runtime once; for OpenCode 2, return the pinned release binary to run."""
+        if self.config.harness_build or re.fullmatch(r"[0-9a-fA-F]{40}", self.config.opencode_version):
+            raise HTTPException(422, "An OpenCode commit requires a sandbox agent session")
         if self._local_setup_task is None:
             if self._opencode2 and self.config.command == "opencode":
                 install = asyncio.to_thread(ensure_opencode2, self.config.opencode_version)
@@ -1790,6 +1811,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         restored: dict[str, OpenCodeSandboxSession] = {}
         for session in sessions:
             saved = session.session
+            runtime = str(saved["runtime"])
+            if runtime != self._sandbox_runtime and (
+                self.config.harness_build or runtime.startswith(f"{SANDBOX_RUNTIME_PREFIX}git-")
+            ):
+                raise AgentSeedRejectedError("OpenCode checkpoint belongs to a different build")
             request = AgentSeedSessionRequest.model_validate(
                 saved["request"] | {"episode_id": session.episode_id.model_dump(mode="json")}
             )
@@ -1798,7 +1824,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             restored[session.session_key] = OpenCodeSandboxSession(
                 request=request,
                 session=None,
-                runtime=str(saved["runtime"]),
+                runtime=runtime,
                 sandbox_id=saved.get("sandbox_id"),
                 model_ref=self.config.model_server,
                 observations=AgentObservationBundle.model_validate(observations) if observations else None,
@@ -1882,6 +1908,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             if present.error_type is not None:
                 # The check did not run, which says nothing about the files: fail this re-bind, do not install.
                 self._check_sandbox_setup(check, present)
+            build = self.config.harness_build
+            if present.return_code == 0 and build and not await self._cached_build(sandbox, build):
+                raise AgentSeedRejectedError("OpenCode checkpoint lost its executable during restore")
             if present.return_code != 0:
                 LOG.warning("Restored OpenCode session %s lacks its runtime or files; installing them again", root)
                 command = _sandbox_prepare_command(
@@ -2235,7 +2264,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 raise
         # Caller-assigned IDs are wire identifiers, never filesystem paths.
         directory = f"{self.config.sandbox_session_root.rstrip('/')}/{uuid4().hex}"
-        runtime = f"{SANDBOX_RUNTIME_PREFIX}{self.config.opencode_version}"
+        runtime = self._sandbox_runtime
         checkpointed = self.checkpoint_participant is not None and not self._seed_restarts(body)
         # A restore of this sandbox brings its processes back: the harness keeps running through checkpoints and
         # calls the model through a relay a restore can re-point.
@@ -2557,6 +2586,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         return None, None
 
     async def _release_digests(self) -> dict[str, str]:
+        if self.config.harness_build:
+            return {}
         version = self.config.opencode_version
         digests = OPENCODE_RELEASE_SHA256.get(version, {})
         if digests or not self._opencode2 or self.config.sandbox_executable_path:
@@ -2573,6 +2604,19 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             raise AgentSeedRejectedError(
                 f"{error}; pin a binary with sandbox_executable_path and sandbox_executable_sha256"
             ) from error
+
+    async def _cached_build(self, sandbox: AsyncSandbox, build: HarnessBuild) -> bool:
+        """Check the executable itself before reusing a source build, including after checkpoint restore."""
+        binary = quote(f"{self._sandbox_runtime}/opencode")
+        prefix = ":".join(self.config.sandbox_path_prefix)
+        command = (f'PATH={quote(prefix)}:"$PATH"\n' if prefix else "") + (
+            f"if [ -e {binary} ]; then test -x {binary} && sha256sum < {binary}; fi"
+        )
+        result = await sandbox.exec(command, cwd="/", timeout_s=self.config.sandbox_install_timeout_seconds)
+        self._check_sandbox_setup(command, result)
+        if result.stdout and result.stdout.partition(" ")[0] != build.sha256:
+            raise AgentSeedRejectedError(f"Cached OpenCode executable digest mismatch for {build.commit}")
+        return bool(result.stdout)
 
     async def _install_session_files(
         self,
@@ -2608,6 +2652,16 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             self._check_sandbox_setup(command, result)
         installer = f"{directory}/{RUNTIME_INSTALLER_FILE}"
         await sandbox.upload(RUNTIME_INSTALLER_SOURCE, installer)
+        executable = self.config.sandbox_executable_path
+        if build := self.config.harness_build:
+            platform = await probe_sandbox_platform(sandbox)
+            if platform.arch != "x86_64" or platform.libc != "gnu":
+                raise AgentSeedRejectedError("OpenCode source builds require a Linux x86_64 sandbox with glibc")
+            if await self._cached_build(sandbox, build):
+                executable = f"{runtime}/opencode"
+            else:
+                executable = f"{directory}/opencode-build"
+                await sandbox.upload(build.path, executable)
         if ripgrep is None and self.config.sandbox_ripgrep_upload and not self.config.sandbox_ripgrep_download:
             ripgrep = await self._upload_host_ripgrep(sandbox, directory)
         # A pinned rg (below) replaces the installer's package install of ripgrep.
@@ -2623,8 +2677,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 installer,
                 runtime,
                 self.config.opencode_version,
-                self.config.sandbox_executable_path or "",
-                self.config.sandbox_executable_sha256 or "",
+                executable or "",
+                build.sha256 if build else self.config.sandbox_executable_sha256 or "",
                 ":".join(self.config.sandbox_path_prefix),
                 " ".join(f"{arch}={digest}" for arch, digest in release_digests.items()),
             )
@@ -2643,7 +2697,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError(
                     f"{reason}; pin a binary with sandbox_executable_path and sandbox_executable_sha256"
                 )
-        self._check_sandbox_setup(command, result)
+        self._check_sandbox_setup(command, result, pinned="OpenCode executable" if build else None)
         await sandbox.upload(HARNESS_RUNNER_SCRIPT, f"{directory}/{HARNESS_RUNNER_FILE}")
         if ripgrep is not None:
             # OpenCode 1.17.11 runs the rg on PATH, else <XDG_CACHE_HOME>/opencode/bin/rg, else downloads one.
@@ -3162,6 +3216,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             metadata={
                 "harness_execution": "sandbox",
                 "opencode_version": self.config.opencode_version,
+                **(self.config.harness_build.response_metadata if self.config.harness_build else {}),
                 **(
                     {
                         "harness_launches": str(state.launch_count),

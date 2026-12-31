@@ -511,6 +511,25 @@ def _config_file(tmp_path):
     return path
 
 
+@pytest.mark.parametrize("unanswered", [True, False])
+def test_sweep_preserves_the_job_id_for_reconciliation(tmp_path, monkeypatch, unanswered):
+    record = _record(failed=True)
+    if unanswered:
+        record.benchmarks[0].error = "sbatch: error: Batch job submission failed: Socket timed out on send/recv"
+    _returning(monkeypatch, record)
+    manifest = tmp_path / "sweep.yaml"
+    manifest.write_text(yaml.safe_dump({"cells": {"first": {"config": _config_file(tmp_path).name}}}))
+
+    with pytest.raises(SystemExit) as exit_info:
+        _eval_sweep(_args(manifest), [])
+
+    assert exit_info.value.code != 0
+    (journal,) = tmp_path.glob("sweep-*.jsonl")
+    receipt = json.loads(journal.read_text().splitlines()[-1])
+    assert receipt["gym_job_id"] == record.gym_job_id
+    assert receipt["status"] == ("unknown" if unanswered else "failed")
+
+
 class TestEvalSubmitOutput:
     def test_human_output_names_each_benchmark_and_job(self, tmp_path, monkeypatch, capsys):
         _returning(monkeypatch, _record())
@@ -809,6 +828,24 @@ class TestEvalSubmitThroughTheRealCli:
             main()
 
         assert "[dev]" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("as_json", [False, True])
+    def test_a_job_slurm_may_have_queued_is_not_called_failed(self, tmp_path, monkeypatch, capsys, as_json):
+        monkeypatch.setenv("COLUMNS", "1000")
+        record = _record(failed=True)
+        record.benchmarks[0].error = "sbatch: error: Batch job submission failed: Socket timed out on send/recv"
+        self._fake_executor(monkeypatch, record)
+        self._argv(monkeypatch, _config_file(tmp_path), *(["--json"] if as_json else []))
+
+        with pytest.raises(SystemExit) as exit_info:
+            main()
+
+        assert exit_info.value.code == 1
+        captured = capsys.readouterr()
+        assert "failed to submit" not in captured.err
+        assert f"check `gym job status {record.gym_job_id}`" in captured.err
+        if not as_json:
+            assert f"unknown {record.benchmarks[0].benchmark}: sbatch: error" in captured.out
 
     def test_resolve_only_stdout_parses_whole_and_no_executor_runs(self, tmp_path, monkeypatch, capsys):
         class _NeverExecutor:

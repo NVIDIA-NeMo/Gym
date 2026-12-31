@@ -1129,11 +1129,16 @@ def test_base_agent_resolve_model_base_url(monkeypatch):
 
     assert SimpleResponsesAPIAgent.resolve_model_base_url(agent, "model", "rid") == "http://h:1/ng-rollout/rid/v1"
     assert SimpleResponsesAPIAgent.resolve_model_base_url(agent, "model", None) == "http://h:1/v1"
-    agent._token_id_capture_enabled = lambda: True
     assert (
-        SimpleResponsesAPIAgent.resolve_model_base_url(agent, "model", "rid")
-        == "http://h:1/ng-rollout/rid/training-token-capture/v1"
+        SimpleResponsesAPIAgent.resolve_model_base_url(agent, "model", "rid", agent_instance="hermes.1")
+        == "http://h:1/ng-rollout/rid/ng-agent-instance/hermes.1/v1"
     )
+    agent._token_id_capture_enabled = lambda: True
+    for agent_instance in (None, "hermes.1"):
+        assert (
+            SimpleResponsesAPIAgent.resolve_model_base_url(agent, "model", "rid", agent_instance=agent_instance)
+            == "http://h:1/ng-rollout/rid/training-token-capture/v1"
+        )
 
 
 def _make_base_agent(global_config, *, token_id_capture=False):

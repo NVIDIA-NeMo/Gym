@@ -23,6 +23,7 @@ def _write_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 _MODEL_API_KEY = "gym"
 _COMPRESSION_CONFIG_KEY = "compression"
+_OBSERVER_PLUGIN = "gym-observer"
 
 
 def _use_model_server(base_url: str, api_key: str = _MODEL_API_KEY) -> None:
@@ -33,6 +34,23 @@ def _use_model_server(base_url: str, api_key: str = _MODEL_API_KEY) -> None:
     """
     os.environ["OPENAI_BASE_URL"] = base_url
     os.environ["OPENAI_API_KEY"] = api_key
+
+
+def _install_observer_plugin(hermes_home: Path, config: dict[str, Any]) -> None:
+    """Register the observer for Hermes' documented `post_api_request` hook, as a plugin of this session's home."""
+    module = f"{__package__}.sandbox_observer" if __package__ else "sandbox_observer"
+    plugin = hermes_home / "plugins" / _OBSERVER_PLUGIN
+    plugin.mkdir(parents=True, exist_ok=True)
+    (plugin / "plugin.yaml").write_text(
+        f"name: {_OBSERVER_PLUGIN}\nversion: 1.0.0\ndescription: Records which response requested each tool call\n"
+        "provides_hooks: [post_api_request]\n"
+    )
+    (plugin / "__init__.py").write_text(
+        "def register(ctx):\n"
+        f"    from {module} import on_model_response\n\n"
+        '    ctx.register_hook("post_api_request", on_model_response)\n'
+    )
+    config["plugins"] = {"enabled": [_OBSERVER_PLUGIN]}
 
 
 def _install_request_gzip(model_base_url: str, context_compression_base_url: str) -> None:
@@ -83,6 +101,7 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
         "api_key": api_key,
         "model": payload["model"],
     }
+    _install_observer_plugin(hermes_home, config)
     (hermes_home / "config.yaml").write_text(yaml.safe_dump(config))
     os.environ["HERMES_HOME"] = str(hermes_home)
     os.environ["TERMINAL_ENV"] = payload.get("terminal_backend", "local")
