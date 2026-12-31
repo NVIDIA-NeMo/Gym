@@ -803,6 +803,8 @@ def _remote_managed_evidence(
             "checkpoint_enabled",
             # The attempt extension the Store applied (--extend-attempts); an older reader leaves it unset.
             "attempt_extension_applied",
+            # The judge attempts the Store applied (--extend-judge-attempts); an older reader leaves it unset.
+            "judge_extension_applied",
             # True from a reader whose Store applies the rerun-masked approvals; an older one leaves it unset.
             "rerun_masked_applied",
             # The admitted re-judgments without a saved outcome the Store found (a pass killed after admitting).

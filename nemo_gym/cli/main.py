@@ -749,6 +749,16 @@ def _eval_resubmit(args: argparse.Namespace, overrides: list[str]) -> None:
         args._parser.error("--acknowledge-failed-judge-jobs needs a nonempty --acknowledge-reason")
     if acknowledge_reason is not None and not acknowledge_jobs:
         args._parser.error("--acknowledge-reason goes with --acknowledge-failed-judge-jobs")
+    extend_judge = getattr(args, "extend_judge_attempts", None)
+    extend_judge_reason = getattr(args, "extend_judge_reason", None)
+    if (extend_judge is not None or extend_judge_reason is not None) and not getattr(args, "recover", False):
+        args._parser.error("--extend-judge-attempts and --extend-judge-reason need --recover")
+    if extend_judge is not None and not 0 < extend_judge <= 100:
+        args._parser.error("--extend-judge-attempts needs a whole number from 1 to 100")
+    if extend_judge is not None and not (extend_judge_reason or "").strip():
+        args._parser.error("--extend-judge-attempts needs a nonempty --extend-judge-reason")
+    if extend_judge_reason is not None and extend_judge is None:
+        args._parser.error("--extend-judge-reason goes with --extend-judge-attempts")
 
     try:
         if run_dir is not None:
@@ -802,6 +812,8 @@ def _eval_resubmit(args: argparse.Namespace, overrides: list[str]) -> None:
                 extra |= {"rerun_masked_without_artifact": True, "rerun_reason": rerun_reason.strip()}
             if acknowledge_jobs:
                 extra |= {"acknowledge_failed_judge_jobs": True, "acknowledge_reason": acknowledge_reason.strip()}
+            if extend_judge is not None:
+                extra |= {"extend_judge_attempts": extend_judge, "extend_judge_reason": extend_judge_reason.strip()}
             record_digest = None
             if record_path is not None:
                 original_record, record_digest = load_original_submission_record(record_path)
@@ -2210,6 +2222,24 @@ COMMANDS = {
                     "--acknowledge-reason",
                     metavar="TEXT",
                     help="With --acknowledge-failed-judge-jobs: why one more judge-only job may queue; recorded in the journal.",
+                ),
+            ),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--extend-judge-attempts",
+                    type=int,
+                    metavar="N",
+                    help="With --recover and --extend-judge-reason: judge the saved answers whose judge failures used "
+                    "every attempt up to N more times (1 to 100), for example after a fix to the grading. Only the saved "
+                    "answers go to the judge: no model attempt starts, recorded grades and spent attempts stay, and the "
+                    "extension is journaled with the reason (rollouts_judge_extension_journal.jsonl).",
+                ),
+            ),
+            Flag(
+                register=lambda p: p.add_argument(
+                    "--extend-judge-reason",
+                    metavar="TEXT",
+                    help="With --extend-judge-attempts: why the answers are judged again; recorded in the journal.",
                 ),
             ),
             Flag(

@@ -30,11 +30,15 @@ from nemo_gym.eval.recovery.budgets import (
     OperatorBudget,
     RecoveryBudget,
     _extend_attempts_refusal,
+    _extend_judge_attempts_refusal,
     _rerun_masked_refusal,
     _saved_attempt_cap,
     _with_attempt_extension,
+    _with_judge_extension,
 )
 from nemo_gym.eval.recovery.decision import (
+    EXTEND_JUDGE_ATTEMPTS_FLAG,
+    EXTEND_JUDGE_REASON_FLAG,
     FRESH_RESTART_REASON,
     LIVE_JOB_STATES,
     OPERATOR_CONTINUATION,
@@ -245,7 +249,7 @@ def _continuation_options(decision: RecoveryDecision) -> list[str]:
     rerun_flag = RERUN_MASKED_FLAGS.split()[0]
     # A refused extension or rerun continues only with a repin in the same call; refused for any other reason, it
     # cannot continue the run at all, and the refusal itself says what to do.
-    refused = re.match(rf"(--extend-attempts \d+|{rerun_flag}) is refused: ", reason)
+    refused = re.match(rf"(--extend-attempts \d+|{EXTEND_JUDGE_ATTEMPTS_FLAG} \d+|{rerun_flag}) is refused: ", reason)
     repin = _REPIN_IN_THE_SAME_RESUBMIT in reason
     if refused and not repin:
         return []
@@ -255,16 +259,26 @@ def _continuation_options(decision: RecoveryDecision) -> list[str]:
         or bool(refused and refused[1] == rerun_flag)
         or asked(rerun_flag)
     )
-    attempts = _ATTEMPTS_USED_TOKEN in cause or bool(refused and refused[1].startswith("--extend-attempts"))
+    exhausted = decision.counts.get(IdentityState.EXHAUSTED.value, 0)
+    judge_spent = len(decision.judge_attempts_spent)
+    # Judge failures alone take judge attempts; --extend-attempts would leave them as they are.
+    attempts = (_ATTEMPTS_USED_TOKEN in cause and not 0 < exhausted == judge_spent) or bool(
+        refused and refused[1].startswith("--extend-attempts")
+    )
+    judge_attempts = (_ATTEMPTS_USED_TOKEN in cause and 0 < exhausted == judge_spent) or bool(
+        refused and refused[1].startswith(EXTEND_JUDGE_ATTEMPTS_FLAG)
+    )
     stops = cause + (blockers if attempts or rerun else "")
     budget_unknown = decision.accounting_unknown == "budget" or UNKNOWN_BUDGET_REASON in stops
     unknown = budget_unknown or decision.accounting_unknown is not None or UNKNOWN_WALLTIME_REASON in stops
     retries = _INFRA_BUDGET_USED_PREFIX in stops
     walltime = _WALLTIME_USED_TOKEN in stops or unknown
-    if not (attempts or retries or walltime or rerun or repin):
+    if not (attempts or judge_attempts or retries or walltime or rerun or repin):
         return []
     options = {
         "--extend-attempts N": attempts or asked("--extend-attempts"),
+        f"{EXTEND_JUDGE_ATTEMPTS_FLAG} N {EXTEND_JUDGE_REASON_FLAG} TEXT": judge_attempts
+        or asked(EXTEND_JUDGE_ATTEMPTS_FLAG),
         "--extend-retries N": retries or asked("--extend-retries"),
         f"{RERUN_MASKED_FLAGS} TEXT": rerun,
         _EXPLICIT_BUDGET: walltime or asked("--max-walltime"),
@@ -317,6 +331,11 @@ def _unrecorded_notes(decision: RecoveryDecision, options: Mapping[str, Any]) ->
     asked = (
         (f"--extend-attempts {options.get('extend_attempts')}", _ATTEMPTS_USED_TOKEN, options.get("extend_attempts")),
         (
+            f"{EXTEND_JUDGE_ATTEMPTS_FLAG} {options.get('extend_judge_attempts')}",
+            _ATTEMPTS_USED_TOKEN,
+            options.get("extend_judge_attempts"),
+        ),
+        (
             f"--extend-retries {options.get('extend_retries')}",
             _INFRA_BUDGET_USED_PREFIX,
             options.get("extend_retries"),
@@ -345,12 +364,16 @@ def _decide_from_collected(
     live_job_name: str | None = None,
     operator_budget: OperatorBudget | None = None,
     extend_attempts: int = 0,
+    extend_judge_attempts: int = 0,
     rerun_masked_without_artifact: bool = False,
 ) -> RecoveryDecision:
     """Decide from what ``COLLECT_SCRIPT`` read; a missing result file stops the decision.
 
     ``extend_attempts`` is the attempts this recovery asks to add to every rollout's cap (``--extend-attempts``):
     the Store's facts are read as they would be once it is recorded (see ``_with_attempt_extension``).
+
+    ``extend_judge_attempts`` is the judge attempts it asks to add for the saved answers whose judge failures used every
+    attempt (``--extend-judge-attempts``). It applies only to a plan that judges them again and runs no policy work.
 
     ``rerun_masked_without_artifact`` asks to run again the masked results that kept a saved answer but have no gradeable
     artifact and no grade (see ``decide_recovery``); the run's Store reader must apply the approval, or the ask is refused.
@@ -477,6 +500,41 @@ def _decide_from_collected(
         rerun_masked_without_artifact=rerun_masked_without_artifact and rerun_refused is None,
     )
     decision = decide_recovery(**inputs, budget=budget)
+    if extend_judge_attempts and decision.action != RecoveryAction.NOOP:
+        refusal = _extend_judge_attempts_refusal(collected)
+        if refusal is None and not decision.judge_attempts_spent:
+            refusal = "no saved answer has used every judge attempt"
+        extended = decision
+        if refusal is None:
+            inputs["managed_selection"] = _with_judge_extension(inputs["managed_selection"], extend_judge_attempts)
+            extended = decide_recovery(**inputs, budget=budget)
+            if extended.action == RecoveryAction.RESUBMIT:
+                refusal = (
+                    "the run still has policy work, which a judge-only job does not do; recover it first, then extend "
+                    "the judge attempts"
+                )
+        if refusal is not None:
+            return decision.model_copy(
+                update={
+                    "action": RecoveryAction.STOP,
+                    "reason": f"{EXTEND_JUDGE_ATTEMPTS_FLAG} {extend_judge_attempts} is refused: {refusal}; "
+                    f"{decision.reason}",
+                    "refused_option": EXTEND_JUDGE_ATTEMPTS_FLAG,
+                    "refused_over": decision.action,
+                }
+            )
+        if extended.action == RecoveryAction.REVERIFY:
+            applied = collected.judge_extension_applied or 0
+            cap = max(fact.max_judge_attempts or 0 for fact in collected.managed_selection or [])
+            opened = len(set(decision.judge_attempts_spent) - set(extended.judge_attempts_spent))
+            extended = extended.model_copy(
+                update={
+                    "reason": f"{extended.reason} ({opened} of them used every judge attempt; judge attempt cap "
+                    f"{cap + extend_judge_attempts}: {cap - applied} configured + {applied} recorded extension + "
+                    f"{extend_judge_attempts} requested now, for saved answers only)"
+                }
+            )
+        decision = extended
     if rerun_refused:
         # The stop it would have lifted stays named, so the advice keeps every option the next call needs.
         return decision.model_copy(

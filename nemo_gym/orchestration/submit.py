@@ -28,6 +28,9 @@ from pydantic import ValidationError
 from nemo_gym.eval.recovery.budgets import OperatorBudget
 from nemo_gym.eval.recovery.decision import (
     ACKNOWLEDGE_JUDGE_JOBS_FLAGS,
+    EXTEND_JUDGE_ATTEMPTS_FLAG,
+    EXTEND_JUDGE_REASON_FLAG,
+    MAX_EXTEND_ATTEMPTS,
     RERUN_MASKED_FLAGS,
     RecoveryAction,
     RecoveryDecision,
@@ -218,6 +221,8 @@ def recover(
     rerun_reason: str | None = None,
     acknowledge_failed_judge_jobs: bool = False,
     acknowledge_reason: str | None = None,
+    extend_judge_attempts: int = 0,
+    extend_judge_reason: str | None = None,
 ) -> RecoveryOutcome:
     """Recover a saved submission, preserving its recorded retry and walltime budgets.
 
@@ -250,6 +255,9 @@ def recover(
     ``acknowledge_failed_judge_jobs`` (with a nonempty ``acknowledge_reason``) lets one more judge-only job queue when the
     last two ended without settling a saved answer; the acknowledgement, naming those jobs, is journaled with the reason
     when the new job is queued, and covers only them.
+    ``extend_judge_attempts`` (with a nonempty ``extend_judge_reason``) judges the saved answers whose judge failures used
+    every attempt up to that many more times: journaled with the reason in the run's artifacts when the judge-only job
+    is queued. It starts no model attempt, changes no recorded grade and resets no spent attempt.
     The outcome names the ``reader_token`` its login-host Store readers carry.
     """
     outcome = _recover(
@@ -281,6 +289,8 @@ def recover(
         rerun_reason=rerun_reason,
         acknowledge_failed_judge_jobs=acknowledge_failed_judge_jobs,
         acknowledge_reason=acknowledge_reason,
+        extend_judge_attempts=extend_judge_attempts,
+        extend_judge_reason=extend_judge_reason,
     )
     # The verdict's command repeats the options this call asked for (its own parameters).
     outcome = _with_requested(outcome, locals())
@@ -312,6 +322,8 @@ def inspect_recovery(
     rerun_reason: str | None = None,
     acknowledge_failed_judge_jobs: bool = False,
     acknowledge_reason: str | None = None,
+    extend_judge_attempts: int = 0,
+    extend_judge_reason: str | None = None,
 ) -> RecoveryOutcome:
     """Inspect the same saved evidence and acceptance gate as recovery, without dispatching any action.
 
@@ -347,6 +359,8 @@ def inspect_recovery(
         rerun_reason=rerun_reason,
         acknowledge_failed_judge_jobs=acknowledge_failed_judge_jobs,
         acknowledge_reason=acknowledge_reason,
+        extend_judge_attempts=extend_judge_attempts,
+        extend_judge_reason=extend_judge_reason,
     )
     # The verdict's command repeats the options this call asked for (its own parameters).
     outcome = _with_requested(outcome, locals())
@@ -357,6 +371,7 @@ def _requested(
     *,
     extend_retries: int = 0,
     extend_attempts: int = 0,
+    extend_judge_attempts: int = 0,
     max_walltime: str | None = None,
     repin: str | None = None,
     auto_repin: bool = True,
@@ -384,6 +399,10 @@ def _requested(
         (repin, f"--repin {repin} --repin-reason TEXT"),
         (not auto_repin and repin is None, "--no-auto-repin"),
         (extend_attempts, f"--extend-attempts {extend_attempts}"),
+        (
+            extend_judge_attempts,
+            f"{EXTEND_JUDGE_ATTEMPTS_FLAG} {extend_judge_attempts} {EXTEND_JUDGE_REASON_FLAG} TEXT",
+        ),
         (extend_retries, f"--extend-retries {extend_retries}"),
         (max_walltime, f"--max-walltime {max_walltime} --walltime-reason TEXT"),
         (unsafe_resume_reason, "--allow-unsafe-resume --unsafe-resume-reason TEXT"),
@@ -463,6 +482,8 @@ def _recover(
     rerun_reason: str | None = None,
     acknowledge_failed_judge_jobs: bool = False,
     acknowledge_reason: str | None = None,
+    extend_judge_attempts: int = 0,
+    extend_judge_reason: str | None = None,
 ) -> RecoveryOutcome:
     """Recover `benchmark` of submission `gym_job_id` from its persisted evidence (`gym eval resubmit --recover`).
 
@@ -491,6 +512,12 @@ def _recover(
         raise ValueError("--acknowledge-failed-judge-jobs needs a nonempty --acknowledge-reason")
     if acknowledge_reason is not None and not acknowledge_failed_judge_jobs:
         raise ValueError("--acknowledge-reason goes with --acknowledge-failed-judge-jobs")
+    if type(extend_judge_attempts) is not int or not 0 <= extend_judge_attempts <= MAX_EXTEND_ATTEMPTS:
+        raise ValueError(f"{EXTEND_JUDGE_ATTEMPTS_FLAG} needs a whole number from 1 to {MAX_EXTEND_ATTEMPTS}")
+    if extend_judge_attempts and not (extend_judge_reason or "").strip():
+        raise ValueError(f"{EXTEND_JUDGE_ATTEMPTS_FLAG} needs a nonempty {EXTEND_JUDGE_REASON_FLAG}")
+    if extend_judge_reason is not None and not extend_judge_attempts:
+        raise ValueError(f"{EXTEND_JUDGE_REASON_FLAG} goes with {EXTEND_JUDGE_ATTEMPTS_FLAG}")
     if max_unhealthy_fraction is not None and (
         isinstance(max_unhealthy_fraction, bool)
         or not isinstance(max_unhealthy_fraction, (int, float))
@@ -562,6 +589,7 @@ def _recover(
             **({"reader_ref": reader_ref} if reader_ref is not None else {}),
             **({"extend_retries": extend_retries} if extend_retries else {}),
             **({"extend_attempts": extend_attempts} if extend_attempts else {}),
+            **({"extend_judge_attempts": extend_judge_attempts} if extend_judge_attempts else {}),
             # Inspect only reports the masked results the flag would reopen: it plans none of them as retries.
             **({"rerun_masked_without_artifact": True} if rerun_masked_without_artifact and not inspect_only else {}),
             # A walltime raise renders a larger chain cap: the plan checks the cap the resubmit will render.
@@ -742,6 +770,11 @@ def _recover(
             options |= {
                 "acknowledge_failed_judge_jobs": True,
                 "acknowledge_reason": (acknowledge_reason or "").strip(),
+            }
+        if extend_judge_attempts:
+            options |= {
+                "extend_judge_attempts": extend_judge_attempts,
+                "extend_judge_reason": (extend_judge_reason or "").strip(),
             }
         outcome = executor.reverify_judge_failures(record, benchmark, decision, **options)
         if not outcome.ok or outcome.dispatched is None:

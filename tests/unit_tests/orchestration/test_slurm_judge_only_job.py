@@ -53,11 +53,15 @@ def _model_served_run(
     run: dict | None = None,
     prepare: dict | None = None,
     policy_nodes: int = 1,
+    outcomes: list[dict] | None = None,
+    cpu_only: bool = False,
 ) -> Path:
     """A submitted run with a vLLM policy on a GPU pool, whose managed Store holds one scored row and one result
     masked by a verify call lost in transport, with its chain accounting complete. With ``judge_pool`` it also serves
     its judge as a vLLM service ``wildguard`` on that pool: "judge", a GPU pool of its own, or "gpu", the policy's.
-    With ``policy_nodes`` above 1 the policy runs one server on each node of its pool."""
+    With ``policy_nodes`` above 1 the policy runs one server on each node of its pool. ``outcomes`` replaces the saved
+    rows, one per task. With ``cpu_only`` the run serves nothing and has no GPU pool."""
+    outcomes = outcomes or [verify_transport_masked(0), scored(1)]
     pools = {"gpu": {"partition": "gpu", "nodes": policy_nodes, "gpus_per_node": 8}}
     if cpu_pool:
         pools["scorer"] = {"partition": "cpu_long", "nodes": 1, "gpus_per_node": 0}
@@ -74,6 +78,8 @@ def _model_served_run(
             "port": 8001,
             "node_pool": judge_pool,
         }
+    if cpu_only:
+        pools, services = {"cpu": {"partition": "cpu", "gpus_per_node": 0}}, {}
     config = SubmitConfig.model_validate(
         {
             "services": services,
@@ -89,7 +95,7 @@ def _model_served_run(
             },
             "driver": {
                 "container": "python:3.12",
-                "policy_model": "policy",
+                **({} if cpu_only else {"policy_model": "policy"}),
                 "gym_install": {"ref": "a" * 40},
                 "benchmarks": {
                     "bench": {
@@ -119,7 +125,9 @@ def _model_served_run(
     )
     SlurmExecutor().persist(record, config, LocalConnection().write_text)
     (job_dir / "job.sh").write_text("#!/bin/bash\nGYM_CMD=(\n    gym eval run\n)\n")
-    rows = [{"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(2)]
+    rows = [
+        {"_ng_task_index": i, "_ng_rollout_index": 0, "agent_ref": {"name": "agent"}} for i in range(len(outcomes))
+    ]
     source = job_dir / "source.jsonl"
     source.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
@@ -130,7 +138,7 @@ def _model_served_run(
 
     output = artifacts / "rollouts.jsonl"
     with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
-        for row, outcome in zip(store.pending(), [verify_transport_masked(0), scored(1)]):
+        for row, outcome in zip(store.pending(), outcomes):
             store.record_dispatch(row)
             store.record_outcome(row | {k: v for k, v in outcome.items() if not k.startswith("_ng_task")})
     (artifacts / "rollouts_resolved_config.yaml").write_text("fixture: true\n")

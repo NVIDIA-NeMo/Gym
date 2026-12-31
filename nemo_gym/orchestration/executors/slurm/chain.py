@@ -366,6 +366,7 @@ class ChainRecovery:
         reader_ref: str | None = None,
         extend_retries: int = 0,
         extend_attempts: int = 0,
+        extend_judge_attempts: int = 0,
         max_walltime: str | None = None,
         operator_budget: OperatorBudget | None = None,
         server_spinup_timeout_seconds: int | None = None,
@@ -470,6 +471,7 @@ class ChainRecovery:
                             outcome_policy_source=policy_source,
                             extend_retries=extend_retries,
                             extend_attempts=extend_attempts,
+                            extend_judge_attempts=extend_judge_attempts,
                             rerun_masked_without_artifact=rerun_masked_without_artifact,
                         ), collected
             try:
@@ -553,6 +555,7 @@ class ChainRecovery:
             allocation_cut=allocation_cut,
             extend_retries=extend_retries,
             extend_attempts=extend_attempts,
+            extend_judge_attempts=extend_judge_attempts,
             rerun_masked_without_artifact=rerun_masked_without_artifact,
             live_job_name=live_job_name,
             operator_budget=operator_budget,

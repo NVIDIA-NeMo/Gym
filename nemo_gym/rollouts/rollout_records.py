@@ -55,6 +55,7 @@ from nemo_gym.rollouts.rollout_recovery import (
     is_terminal_failure,
     keeps_partial_response,
     load_attempt_extension,
+    load_judge_attempt_extension,
     load_rerun_masked_approvals,
     load_resubmit_offset,
     manifest_path_for,
@@ -658,6 +659,8 @@ class RolloutRecords:
         self.retry_terminal_timeouts = manifest.retry_terminal_timeouts
         # Attempts an explicit recovery added to every rollout's saved cap (`--extend-attempts`).
         self.attempt_extension = 0
+        # Judge attempts an explicit recovery added for saved answers (`--extend-judge-attempts`).
+        self.judge_attempt_extension = 0
         # The masked attempts an operator approved to run again (`--rerun-masked-without-artifact`), by (task, rollout,
         # attempt): each only for the attempt it names.
         self.rerun_masked: frozenset[tuple[int, int, int]] = frozenset()
@@ -666,6 +669,15 @@ class RolloutRecords:
     def attempt_cap(self) -> int:
         """Every rollout's attempt cap: the run's saved cap plus the extension an explicit recovery recorded."""
         return (self.manifest.max_rollout_attempts or _get_max_rollout_attempts()) + self.attempt_extension
+
+    @property
+    def judge_attempt_cap(self) -> int | None:
+        """The failed attempts at which a judge failure's saved answer is not judged again; None without a saved cap.
+
+        The extension of every rollout's cap (``attempt_extension``) does not count: it runs the policy again.
+        """
+        cap = self.manifest.max_rollout_attempts
+        return None if cap is None else cap + self.judge_attempt_extension
 
     def _key(self, row: dict) -> tuple[str, int]:
         identity = logical_rollout_id(row)
@@ -845,6 +857,7 @@ class RolloutRecords:
         # recorded order, preserving the old failure-count-based numbering.
         legacy_counts: Counter = Counter()
         state.attempt_extension = load_attempt_extension(output)
+        state.judge_attempt_extension = load_judge_attempt_extension(output)
         state.rerun_masked = load_rerun_masked_approvals(output)
         resubmit_offset = load_resubmit_offset(output)
         resubmitted = resubmit_offset_path_for(output).exists()

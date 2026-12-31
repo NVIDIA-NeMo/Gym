@@ -73,6 +73,7 @@ from nemo_gym.data.tasks.harbor.materialize import ENVIRONMENT_SERVER_IMPL as HA
 from nemo_gym.utils.path_utils import (
     attempt_extension_path_for,
     failures_path_for,
+    judge_extension_journal_path_for,
     rerun_masked_journal_path_for,
     resubmit_offset_path_for,
 )
@@ -862,6 +863,27 @@ def load_attempt_extension(output_fpath: str | Path) -> int:
         return int(text)
     except (ValueError, OSError) as error:
         raise ConfigError(f"Cannot read the recorded attempt extension {path}: {error}") from error
+
+
+def load_judge_attempt_extension(output_fpath: str | Path) -> int:
+    """Judge attempts explicit recoveries added to the run (`--extend-judge-attempts`), summed; 0 when none.
+
+    Only a re-judgment of a saved answer reads it: its cap is the run's saved ``max_rollout_attempts`` plus this. A
+    line that cannot be read stops the run rather than guess its cap.
+    """
+    path = judge_extension_journal_path_for(Path(output_fpath))
+    if not path.exists():
+        return 0
+    total = 0
+    try:
+        for line in path.read_text().splitlines():
+            added = json.loads(line)["by"]
+            if type(added) is not int or added < 1:
+                raise ValueError(f"not a positive whole number: {added!r}")
+            total += added
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        raise ConfigError(f"Cannot read the recorded judge attempt extension {path}: {error}") from error
+    return total
 
 
 def load_rerun_masked_approvals(output_fpath: str | Path) -> frozenset[tuple[int, int, int]]:
