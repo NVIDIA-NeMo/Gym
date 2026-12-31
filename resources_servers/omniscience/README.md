@@ -19,7 +19,7 @@ The server sends the model's response and the gold answer to an LLM judge, which
 - **omniscience_index**: `is_correct - is_incorrect` (per sample: +1, 0, or -1)
 - **is_hallucination**: 1.0 when INCORRECT (confident wrong answer)
 
-For each repeat, `agent_metrics.per_sample_aggregate.judge_omni_index` gives the percentage of correct answers minus the percentage of incorrect answers. It lists repeats in rollout index order and counts only scored responses.
+For each repeat, `agent_metrics.per_sample_aggregate.judge_omni_index` gives the percentage of correct answers minus the percentage of incorrect answers. It lists repeats in rollout index order, counts only scored rollouts, and leaves out a repeat that has none.
 
 ## Data Format
 
