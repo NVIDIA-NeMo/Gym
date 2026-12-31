@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from nemo_gym.client import ServerClient
@@ -466,6 +467,73 @@ class TestStrictComparisonTrials:
         assert (dumped["_ng_failure_class"], dumped["_ng_failure_terminal"]) == ("reference_missing", True)
         assert dumped["mask_sample"] is True
         assert dumped["failure_reason"].endswith("from: ref-1" if requested is None else "from: typo")
+
+    @pytest.mark.parametrize(
+        ("finish", "stage", "attempt"),
+        [(None, 0, 1), ({"reason": "abandoned"}, 0, 1), ({"reason": "done", "paths": []}, 1, None)],
+    )
+    @pytest.mark.asyncio
+    async def test_repaired_reference_judges_the_saved_empty_submission(
+        self, tmp_path, finish, stage, attempt
+    ) -> None:
+        server, body = self._missing_artifact_server_and_body(tmp_path, missing="reference", strict=True)
+        server.config.persist_deliverables_dir = str(tmp_path / "eval")
+        (Path(body.deliverables_dir) / "finish_params.json").write_text(json.dumps(finish))
+        assert (await server.verify(_NO_SESSION, body)).failure_kind == "gdpval:reference_missing"
+
+        ref = persisted_layout.repeat_dir(tmp_path / "ref", body.task_id, 0)
+        ref.mkdir(parents=True)
+        (ref / "finish_params.json").write_text("{}")
+        retry = _verify_request(
+            deliverables_dir=None, reuse_cached_deliverable=True, stage_index=stage, _ng_attempt_index=attempt
+        )
+        votes = {"winner": "[[A]]", "win_count_a": 4, "win_count_b": 0, "tie_count": 0}
+
+        response = await self._verify_with_trials(server, retry, votes)
+
+        assert response.deliverables_dir == body.deliverables_dir
+        assert response.total_losses == 4
+
+    @pytest.mark.asyncio
+    async def test_strict_reuse_does_not_dispatch_the_policy_on_a_marker_storage_error(self, tmp_path) -> None:
+        server, body = self._comparison_server_and_body(tmp_path, strict=True)
+        server.config.persist_deliverables_dir = str(tmp_path / "eval")
+        marker = Path(body.deliverables_dir) / "finish_params.json"
+        marker.unlink()
+        marker.symlink_to(marker.name)
+        retry = _verify_request(
+            deliverables_dir=None, reuse_cached_deliverable=True, stage_index=0, _ng_attempt_index=1
+        )
+        with pytest.raises(OSError) as error:
+            await server.verify(_NO_SESSION, retry)
+        assert error.value.errno == errno.ELOOP
+
+    @pytest.mark.asyncio
+    async def test_a_missing_submitted_file_is_not_a_saved_empty_submission(self, tmp_path) -> None:
+        server, body = self._comparison_server_and_body(tmp_path, strict=True)
+        server.config.persist_deliverables_dir = str(tmp_path / "eval")
+        (Path(body.deliverables_dir) / "finish_params.json").write_text('{"reason":"done","paths":["lost.txt"]}')
+        retry = _verify_request(
+            deliverables_dir=None, reuse_cached_deliverable=True, stage_index=0, _ng_attempt_index=1
+        )
+        with pytest.raises(HTTPException) as error:
+            await server.verify(_NO_SESSION, retry)
+        assert error.value.status_code == 404
+
+    @pytest.mark.parametrize("relative_path", ["task_task-1", "task_task-1/repeat_0"])
+    @pytest.mark.asyncio
+    async def test_strict_mode_does_not_settle_an_unreadable_reference_directory_as_missing(
+        self, tmp_path: Path, relative_path: str
+    ) -> None:
+        server, body = self._missing_artifact_server_and_body(tmp_path, missing="reference", strict=True)
+        directory = tmp_path / "ref" / relative_path
+        directory.parent.mkdir(parents=True)
+        directory.symlink_to(directory.name, target_is_directory=True)
+
+        with pytest.raises(OSError) as error:
+            await server.verify(_NO_SESSION, body)
+
+        assert error.value.errno == errno.ELOOP
 
     @pytest.mark.parametrize("strict", [True, False])
     @pytest.mark.asyncio

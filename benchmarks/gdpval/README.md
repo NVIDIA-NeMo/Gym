@@ -390,7 +390,10 @@ gym eval run \
 
 A resume dispatches the rows that did not finish again. A row that failed during
 verification, or that a later stage was reusing, is judged again from its
-persisted deliverable; any other row runs the policy again. Each stage's sampled tasks and per-task
+persisted deliverable. Comparison retries and later stages that reuse an answer keep a recorded empty submission
+too, including when the agent never called `finish`. A missing cache or the loss of all submitted files still
+causes the policy to run again.
+Each stage's sampled tasks and per-task
 reference assignment are recorded in the stage journal (and re-derived deterministically
 from the stage seed for older plans), so they replay identically on resume. Use
 the same `multistage.seed` so an unplanned stage draws the same tasks.

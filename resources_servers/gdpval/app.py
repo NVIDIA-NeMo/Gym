@@ -41,6 +41,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -1014,10 +1015,20 @@ class GDPValResourcesServer(SimpleResourcesServer):
         directory = persisted_layout.repeat_dir(
             self.config.persist_deliverables_dir, body.task_id, body.ng_rollout_index or 0
         )
-        finished = (directory / persisted_layout.FINISH_PARAMS_FILE).is_file()
-        if not finished or not any(is_deliverable(path) for path in directory.iterdir()):
-            raise HTTPException(status_code=404, detail=f"No cached deliverable at {directory}")
-        return str(directory)
+        marker = directory / persisted_layout.FINISH_PARAMS_FILE
+        comparison = self.config.reward_mode == "comparison"
+        strict = comparison and self.config.strict_comparison_trials
+        finished = stat.S_ISREG(persisted_layout.file_mode(marker)) if strict else marker.is_file()
+        if finished:
+            if any(is_deliverable(path) for path in directory.iterdir()):
+                return str(directory)
+            # A 404 redispatches the policy. When reusing a comparison, preserve a recorded empty
+            # submission, but never treat the loss of a file the agent actually submitted as an empty answer.
+            if comparison and body.stage_index is not None:
+                finish = json.loads(marker.read_bytes())
+                if finish is None or (isinstance(finish, dict) and "reason" in finish and not finish.get("paths")):
+                    return str(directory)
+        raise HTTPException(status_code=404, detail=f"No cached deliverable at {directory}")
 
     def _get_session(self, request: Request) -> _TaskSession:
         session = self._sessions.get(request.session.get(SESSION_ID_KEY))
@@ -1536,7 +1547,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
             if is_s3_uri(ref_root):
                 ref_root = await self._s3_references.local_root(ref_root, body.task_id)
             ref_task_root = persisted_layout.task_dir(ref_root, body.task_id)
-            repeats = persisted_layout.repeat_dirs(ref_task_root)
+            repeats = persisted_layout.repeat_dirs(ref_task_root, raise_storage_errors=strict)
             dirs = [d for d in repeats if task_attempted(str(d), raise_storage_errors=strict)]
             if dirs:
                 ref_dirs_by_id[ref_id] = dirs
