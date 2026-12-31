@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import threading
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -24,10 +25,12 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
     maybe_rollout_id_from_run_body,
 )
+from nemo_gym.data import TrainDataProcessor
 from nemo_gym.models import CaptureStore, ChatCompletionsConverter
 from nemo_gym.rollouts import rollout_collection, run_health_checks
 from nemo_gym.rollouts.harness_capabilities import EvidenceScope, inspect_record
 from nemo_gym.utils import gym_commit, materialized_path_for
+from resources_servers.agentic_if_realworld import app
 from resources_servers.agentic_if_realworld.app import ResourcesConfig, ResourcesServer, Verifier, VerifyRequest
 from resources_servers.agentic_if_realworld.benchmark import core
 from resources_servers.agentic_if_realworld.benchmark.runner import run_cell
@@ -36,6 +39,25 @@ from resources_servers.agentic_if_realworld.benchmark.transport import Retryable
 from resources_servers.agentic_if_realworld.tests.test_transport import Response
 from responses_api_agents.simple_agent.tests.test_app import _make_agent, _mock_response
 from responses_api_models.agentic_if_text import app as text_model
+
+
+PROFILE_DEFAULTS = OmegaConf.load(Path(app.__file__).parent / "configs" / "agentic_if_realworld.yaml")
+
+
+def collation_settings(prepared: Path) -> dict:
+    """The benchmark's own dataset declaration, reading ``prepared`` instead of the private file."""
+    name = "agentic_if_realworld_resources"
+    (dataset,) = OmegaConf.to_container(PROFILE_DEFAULTS[name].resources_servers.agentic_if_realworld.datasets)
+    dataset["jsonl_fpath"] = str(prepared)
+    del dataset["prepare_script"]
+    server = {"entrypoint": "app.py", "domain": "instruction_following", "verified": False, "datasets": [dataset]}
+    return {name: {"resources_servers": {"agentic_if_realworld": server}}}
+
+
+def collate(prepared: Path, output: Path) -> Path:
+    settings = {**collation_settings(prepared), "mode": "train_preparation", "output_dirpath": str(output)}
+    TrainDataProcessor().run(OmegaConf.create({**settings, "split": "benchmark"}))
+    return output / "benchmark.jsonl"
 
 
 @pytest.mark.parametrize(
@@ -304,18 +326,28 @@ def test_adaptive_capture_selected_parameters_and_resume(
         # The process umask decides who reads the files a mode opens; this is what umask 027 leaves.
         resource["output_permissions"] = permissions
         if permissions == "reports_umask":
-            # Any other numeric field of a prepared row would reach the shared aggregate, so it is refused up front.
-            frozen = prepared.read_text()
-            prepared.write_text(
-                "".join(json.dumps({**row, "account_balance": 7}) + "\n" for row in dataset.prepared())
-            )
-            with pytest.raises(ValueError, match="reports_umask needs prepared rows"):
-                asyncio.run(rollout_driver.run_rollout_collection(config, settings))
-            prepared.write_text(frozen)
+            # `gym eval run --split benchmark` collates the rows first, which adds their routing field.
+            config.input_jsonl_fpath = str(collate(prepared, tmp_path / "collated"))
+            collated = [json.loads(line) for line in Path(config.input_jsonl_fpath).read_text().splitlines()]
+            assert {row["task_source"] for row in collated} == {"agentic_if_realworld_resources"}
+            # Any other field, or another routing value, could reach the shared aggregate, so it is refused up front.
+            for extra in ({"account_balance": 7}, {"task_source": 7}, {"task_source": "another_server"}):
+                refused = tmp_path / "refused.jsonl"
+                refused.write_text("".join(json.dumps({**row, **extra}) + "\n" for row in collated))
+                other = SimpleNamespace(**{**vars(config), "input_jsonl_fpath": str(refused)})
+                with pytest.raises(ValueError, match="reports_umask needs prepared rows"):
+                    asyncio.run(rollout_driver.run_rollout_collection(other, settings))
+                refused.unlink()
+            # A private capture directory around the output would hide the two reports as well.
+            inside = {**settings, "model_call_capture_dir": str(tmp_path)}
+            with pytest.raises(ValueError, match="outside the model-call capture directory"):
+                asyncio.run(rollout_driver.run_rollout_collection(config, inside))
             assert not (tmp_path / "out.jsonl").exists()
         monkeypatch.setattr(rollout_driver, "umask_read_mode", lambda: 0o640)
         report_mode = 0o600 if permissions == "private" else 0o640
         result_mode = 0o640 if permissions == "umask" else 0o600
+    # An earlier run, or the model server, may have left the capture directory open.
+    store.root.chmod(0o755)
     if fresh_resume:
         prewritten = OmegaConf.create(settings)
         recursively_hide_secrets(prewritten)
@@ -336,6 +368,8 @@ def test_adaptive_capture_selected_parameters_and_resume(
         (tmp_path / name).stat().st_mode & 0o777 == report_mode
         for name in ["out.summary.json", "out_aggregate_metrics.json"]
     )
+    # Captures hold requests and answers; only umask, which opens the rollouts too, leaves them as they are.
+    assert store.root.stat().st_mode & 0o777 == (0o755 if permissions == "umask" else 0o700)
     assert all("_ng_attempt_index" not in row for row in inventory)
     assert [row["_ng_task_index"] for row in inventory] == list(range(len(inventory)))
     health = run_health_checks(tmp_path / "out.jsonl", workers=1).summary["run"]["artifacts"]
@@ -949,6 +983,41 @@ def test_schedule_keeps_each_attempt_within_the_output_token_limit():
     assert core.schedule() is core.PHASES
     assert core.schedule(131072) == core.PHASES
     assert core.schedule(128000) == ((17, 32768), (17, 65536), (17, 128000), (29, 128000), (43, 128000))
+
+
+@pytest.mark.parametrize("reused", [False, True])
+@pytest.mark.parametrize("private", [False, True])
+def test_start_command_keeps_the_prepared_inputs_private(tmp_path, monkeypatch, request, private, reused):
+    import nemo_gym.cli.eval as cli
+
+    request.addfinalizer(partial(os.umask, os.umask(0o022)))
+    create(tmp_path / "data")
+    prepared = tmp_path / "prepared.jsonl"
+    rows = core.Dataset(tmp_path / "data", synthetic=True).prepared()
+    prepared.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    output = tmp_path / "run" / "rollouts.jsonl"
+    inputs = output.with_suffix("") / "preprocessed_datasets"
+    if reused:
+        # A run started before the setting existed left its copy open.
+        inputs.mkdir(parents=True)
+        shutil.copyfile(prepared, inputs / "benchmark.jsonl")
+    settings = {
+        **collation_settings(prepared),
+        "split": "benchmark",
+        "output_jsonl_fpath": str(output),
+        "reuse_existing_data_preparation": reused,
+    }
+    if private:
+        settings["private_prepared_data"] = PROFILE_DEFAULTS.private_prepared_data
+    monkeypatch.setattr(cli, "get_global_config_dict", lambda: OmegaConf.create(settings))
+    # The run fails before its driver starts, so nothing after the preparation can close the directory.
+    supervisor = SimpleNamespace(start=MagicMock(side_effect=RuntimeError("servers did not start")))
+    monkeypatch.setattr(cli, "ServerSupervisor", lambda: supervisor)
+    with pytest.raises(RuntimeError, match="servers did not start"):
+        cli.e2e_rollout_collection()
+    assert rows[0]["task_id"] in (inputs / "benchmark.jsonl").read_text()
+    assert inputs.stat().st_mode & 0o777 == (0o700 if private else 0o755)
+    assert output.parent.stat().st_mode & 0o777 == 0o755
 
 
 @pytest.mark.parametrize("umask,mode", [(0o027, 0o640), (0o077, 0o600), (0o022, 0o644), (0o000, 0o644)])

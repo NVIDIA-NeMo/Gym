@@ -13,7 +13,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from nemo_gym.client import ServerClient
-from nemo_gym.config import ATTEMPT_INDEX_KEY_NAME, AggregateMetrics, AggregateMetricsRequest
+from nemo_gym.config import (
+    ATTEMPT_INDEX_KEY_NAME,
+    TASK_SOURCE_KEY_NAME,
+    AggregateMetrics,
+    AggregateMetricsRequest,
+)
 from nemo_gym.core import JUDGE_FAILED, MODEL_REQUEST_ERROR, FailureBoundary, FailureReportRow
 from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
 from nemo_gym.trajectory import NG_AGENT_OBSERVATIONS_KEY, NG_TRAJECTORY_KEY
@@ -176,8 +181,16 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
     settings = OmegaConf.to_container(OmegaConf.create(settings), resolve=True)
     helper = RolloutCollectionHelper()
     capture_dirs = model_call_capture_dirs_from_config(global_config_dict)
-    for capture_dir in capture_dirs:
-        private_path(capture_dir)
+    output = private_path(Path(config.output_jsonl_fpath))
+    for capture_dir in map(private_path, capture_dirs):
+        if output_permissions == "reports_umask" and output.is_relative_to(capture_dir):
+            raise ValueError(
+                "reports_umask needs the output outside the model-call capture directory, which is private"
+            )
+        if output_permissions != "umask":
+            # Capture files follow the umask and hold the requests and answers, so their directory must be private.
+            capture_dir.mkdir(parents=True, exist_ok=True)
+            capture_dir.chmod(0o700)
     client = helper.setup_server_client()
     raw_rows = list((await asyncio.to_thread(indexed, Path(config.input_jsonl_fpath), "task_id")).values())
     canonical_rows = [
@@ -185,11 +198,15 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
     ]
     if canonical_rows != dataset.prepared():
         raise ValueError("Prepared input differs from frozen dataset")
-    if output_permissions == "reports_umask" and raw_rows != canonical_rows:
+    if output_permissions == "reports_umask":
         # The shared aggregate carries every numeric field of a record, so no other input field may enter one.
-        raise ValueError(
-            "reports_umask needs prepared rows with only task_id, verifier_metadata and responses_create_params"
-        )
+        # Dataset collation adds the routing field.
+        for row, canonical in zip(raw_rows, canonical_rows, strict=True):
+            if row != canonical and row != {**canonical, TASK_SOURCE_KEY_NAME: "agentic_if_realworld_resources"}:
+                raise ValueError(
+                    "reports_umask needs prepared rows with only task_id, verifier_metadata, responses_create_params "
+                    f"and an optional {TASK_SOURCE_KEY_NAME} of agentic_if_realworld_resources"
+                )
     selected_rows = raw_rows[: config.limit] if config.limit else raw_rows
     rows = helper.preprocess_examples(
         selected_rows,
@@ -197,7 +214,6 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
         global_config_dict=global_config_dict,
     )
     by_id = {r["task_id"]: r for r in rows}
-    output = private_path(Path(config.output_jsonl_fpath))
     published_before = output.exists()
     if published_before and not config.resume_from_cache:
         raise ValueError("Existing rollout output requires explicit resume or a new run directory")

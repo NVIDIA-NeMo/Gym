@@ -73,8 +73,16 @@ instead. The umask then applies to the summary and the aggregate metrics, which
 hold scores and counts but no rollout or input text. Every other result file stays
 readable by its owner only. A new output directory follows the umask, so those two
 files can be reached. The aggregate metrics carry every numeric field of a record,
-so in this mode a prepared row may hold only `task_id`, `verifier_metadata` and
-`responses_create_params`; the run refuses any other field before it starts.
+so in this mode a prepared row may hold only `task_id`, `verifier_metadata`,
+`responses_create_params` and the `task_source` routing field that `gym eval run
+--split benchmark` adds; the run refuses any other field before it starts.
+
+Two directories next to the result files hold prompts as well. `gym eval run` keeps
+its prepared copy of the inputs, `rollouts/preprocessed_datasets/`, open to its owner
+only from before the first row is written (`private_prepared_data: true`, set for
+every profile). The driver does the same for `model_call_capture_dir` before the first model
+call, except with `output_permissions: umask`, which shares the rollouts anyway. With
+`reports_umask`, keep the output outside the capture directory.
 
 ## Measurement contract
 
