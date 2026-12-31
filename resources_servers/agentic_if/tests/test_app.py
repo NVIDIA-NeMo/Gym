@@ -25,6 +25,7 @@ from pydantic import TypeAdapter, ValidationError
 from nemo_gym import PARENT_DIR
 from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
+from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, AggregateMetricsRequest
 from nemo_gym.core import EpisodeId, TaskId, rollout_context
 from nemo_gym.data import validate_jsonl_rows
 from nemo_gym.sandbox.providers import SandboxExecResult
@@ -878,11 +879,12 @@ def test_the_verify_request_keeps_the_backend_fields_and_requires_the_contract_f
 # ---------------------------------------------------------------------------------------------- metrics, data
 
 
-def test_metrics_report_if_rates_beside_the_task_reward(world):
-    def rollout(reward, if_all, if_frac, statuses):
-        checks = [{"id": str(index), "status": status, "explanation": ""} for index, status in enumerate(statuses)]
-        return {"reward": reward, "if_result": {"checks": checks, "if_all": if_all, "if_frac": if_frac}}
+def rollout(reward, if_all, if_frac, statuses):
+    checks = [{"id": str(index), "status": status, "explanation": ""} for index, status in enumerate(statuses)]
+    return {"reward": reward, "if_result": {"checks": checks, "if_all": if_all, "if_frac": if_frac}}
 
+
+def test_metrics_report_if_rates_beside_the_task_reward(world):
     metrics = world.server.compute_metrics(
         [
             [rollout(1.0, 1, 1.0, ["pass"]), rollout(0.0, 1, 1.0, ["pass"])],
@@ -894,6 +896,34 @@ def test_metrics_report_if_rates_beside_the_task_reward(world):
     assert metrics["mean/if_all"] == pytest.approx(2 / 3)
     assert metrics["mean/if_frac"] == pytest.approx(2.5 / 3)
     assert metrics["mean/task_and_if"] == pytest.approx(1 / 3)
+
+
+@pytest.mark.asyncio
+async def test_each_repeat_reports_the_if_rates_of_its_own_graded_rollouts(world):
+    # Keyed by (task, repeat), out of repeat order; task 1 has no rollout in repeat 2.
+    rollouts = {
+        (2, 2): rollout(1.0, 0, 0.25, ["pass", "fail", "fail", "fail"]),
+        (0, 0): rollout(1.0, 1, 1.0, ["pass"]),
+        (0, 1): rollout(1.0, None, None, ["error"]),
+        (1, 1): rollout(1.0, 1, 1.0, ["pass"]),
+        (1, 0): rollout(0.0, 1, 1.0, ["pass"]),
+        (2, 0): rollout(1.0, 0, 0.5, ["pass", "fail"]),
+        (2, 1): rollout(1.0, 0, 0.0, ["fail"]) | {"mask_sample": True},
+        (0, 2): rollout(1.0, None, None, ["not_applicable"]),
+    }
+    rows = [
+        {TASK_INDEX_KEY_NAME: task, ROLLOUT_INDEX_KEY_NAME: repeat} | row for (task, repeat), row in rollouts.items()
+    ]
+    result = await world.server.aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))
+
+    rates = ("mean/if_all", "mean/if_frac", "mean/task_and_if")
+    by_repeat = {row[ROLLOUT_INDEX_KEY_NAME]: [row[name] for name in rates] for row in result.repeat_level_metrics}
+    assert by_repeat == {0: pytest.approx([2 / 3, 2.5 / 3, 1 / 3]), 1: [1, 1, 1], 2: [0, 0.25, 0]}
+    # The run's rates still pool all five graded rollouts, and its counts are not averaged over repeats.
+    assert [result.key_metrics[name] for name in rates] == pytest.approx([3 / 5, 3.75 / 5, 2 / 5])
+    assert result.agent_metrics["if/graded"] == 5 and "mean_across_repeats/if/graded" not in result.agent_metrics
+    # A repeat with nothing graded has no rate, rather than a zero.
+    assert world.server.compute_repeat_metrics([[rollouts[0, 1]]]) == {}
 
 
 def test_task_data_selects_the_rows_own_backend_schema_and_requires_its_digest_identity():

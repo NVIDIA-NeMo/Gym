@@ -63,6 +63,9 @@ gym eval run --no-serve --resources-server agentic_if --model-type vllm_model \
 - `mean/if_frac`: the share of applicable checks passed, averaged over graded rollouts.
 - `mean/task_and_if`: the share of graded rollouts that pass both the task and every check.
 - `if/graded`, `if/not_applicable` and `if/error` count rollouts; only graded rollouts enter the rates.
+- With two or more scored repeats, `repeat_level_metrics` holds each rate per repeat, over that repeat's graded
+  rollouts. The average over repeats can differ from the run's rate when repeats have different numbers of graded
+  rollouts. If a scored repeat has no graded rollout, Gym leaves the rates out of every repeat.
 - `judge_calls` and `judge_usage`: each judge call's reply ID and token usage, and their totals. The judge's calls are
   not among the rollout's captured model calls, which belong to the agent.
 

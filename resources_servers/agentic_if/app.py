@@ -720,6 +720,10 @@ class AgenticIFResourcesServer(SimpleResourcesServer):
             ) / len(graded)
         return metrics
 
+    def compute_repeat_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
+        """The instruction-following rates of one repeat; Gym would average the ``if/`` counts, so they stay out."""
+        return {name: value for name, value in self.compute_metrics(tasks).items() if name.startswith("mean/")}
+
 
 # Full, zero and malformed cases on the session-less path, from fixed persisted episodes; no services start.
 VERIFIER_FIXTURE = VerifierFixture(
