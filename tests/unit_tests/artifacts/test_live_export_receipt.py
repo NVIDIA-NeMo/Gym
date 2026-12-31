@@ -16,6 +16,7 @@
 
 import hashlib
 import json
+import os
 import stat
 from concurrent.futures import Future
 from pathlib import Path
@@ -31,10 +32,11 @@ import nemo_gym.artifacts.exporters.mlflow as module
 from nemo_gym.artifacts.exporters.base import ExportState, _artifact_version
 from nemo_gym.artifacts.exporters.metrics import flatten_aggregate_metrics
 from nemo_gym.artifacts.resolved_config import write_resolved_config
+from nemo_gym.artifacts.rollout_rows import _rollout_for_export
 from nemo_gym.artifacts.run_artifacts import RunArtifacts
 from nemo_gym.cli.eval import _finalize_live_exporters
 from nemo_gym.rollouts.rollout_health import run_health_checks
-from nemo_gym.rollouts.rollout_recovery import RunManifest
+from nemo_gym.rollouts.rollout_recovery import RunManifest, manifest_path_for
 from nemo_gym.rollouts.rollout_store import RolloutStore
 from tests.unit_tests.artifacts.test_export_receipt import _collected_mlflow
 
@@ -488,6 +490,29 @@ def test_the_post_run_export_and_the_live_run_it_supersedes_name_each_other(live
         k: v for k, v in metrics.items() if not k.startswith("health/")
     }
     assert client.artifacts == params
+
+
+def test_a_live_run_that_also_sent_a_superseded_row_is_not_certified(live, monkeypatch):
+    artifacts, exporter, client = live
+    output = artifacts.rollouts_jsonl_fpath
+    manifest = RunManifest.model_validate_json(manifest_path_for(output).read_bytes())
+    inputs = [orjson.loads(line) for line in artifacts.materialized_inputs_jsonl_fpath.read_bytes().splitlines()]
+    with RolloutStore.start_or_resume(output, lambda: (inputs, manifest), resume=True) as store:
+        superseded = store.selected("success")[0]
+        current = superseded | {"_ng_attempt_index": 1, "reward": 0.25}
+        store.record_dispatch(current)
+        store.record_outcome(current)
+        coverage = store.coverage()
+    exporter.export_rollouts([_rollout_for_export(current)])
+    run_health_checks(output, workers=1, run_coverage=[coverage])
+    os.utime(artifacts.aggregate_metrics_json_fpath)
+    post = _post_run_client(monkeypatch)
+
+    _finalize_live_exporters(output)
+
+    assert orjson.loads(artifacts.export_done_fpath("mlflow").read_bytes())["run_id"] == "post-run"
+    rewards = lambda backend: [orjson.loads(row[0])["reward"] for row in backend.artifacts["rollouts.json"]["data"]]
+    assert rewards(post) == [1.0, 0.25]
 
 
 def test_a_failed_supersession_tag_is_logged_and_keeps_the_receipt(live, monkeypatch, caplog):

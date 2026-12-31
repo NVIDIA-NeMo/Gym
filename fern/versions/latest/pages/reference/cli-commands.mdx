@@ -1130,8 +1130,9 @@ model attempts not selected by a turn, such as failed retries, remain in `extra.
 become canonical ATIF steps or contribute to final usage totals. The destination directory must not already exist.
 
 Use `--profile diagnostic` to inspect incomplete episodes. The exporter keeps the messages it can represent and reports
-each row's outcome in `manifest.jsonl`. See [ATIF Export](/main/reference/atif-export#diagnostic-export) for an example.
-The exporter reads the saved run configuration for a deployed agent version unless you supply `--agent-version`.
+each exported row's outcome in `manifest.jsonl`. See
+[ATIF Export](/main/reference/atif-export#diagnostic-export) for an example. The exporter reads the saved run
+configuration for a deployed agent version unless you supply `--agent-version`.
 
 | Option | Description |
 | --- | --- |
@@ -1162,6 +1163,9 @@ never from the run's saved config, which masks them. A backend SDK's own environ
 `WANDB_API_KEY`, are also used when the command sets no key. Rollouts are uploaded unless the run's saved
 `upload_rollouts` is false; pass `+upload_rollouts=true|false` to override. The rollouts file itself is only needed
 when the rollouts are uploaded, so `+upload_rollouts=false` also exports a run whose rollouts file is gone.
+
+For a run with a manifest, only the rows it selected are uploaded. A resume or a re-judgment can supersede a result: the
+rollouts file keeps the superseded row, and the export leaves it out.
 
 Once a run is exported, `<stem>_<exporter>_export_done` is written next to the rollouts: a version-1 receipt that names
 the backend run, the sha256 of each run file it sent, whether the rollouts were uploaded and the rollout projection

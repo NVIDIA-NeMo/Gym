@@ -551,15 +551,12 @@ class BaseExporter(Exporter):
 
     @staticmethod
     def _read_rollouts(artifacts: RunArtifacts) -> list[dict[str, Any]]:
-        """The rollouts a live run would have uploaded."""
-        from nemo_gym.artifacts.rollout_rows import NG_DISPATCH_DRAINED_KEY, _rollout_for_export
+        """The run's selected rollouts, trimmed as a live run trims the rollouts it uploads."""
+        from nemo_gym.artifacts.rollout_rows import _rollout_for_export, read_exported_rollouts
 
-        # Rows flagged as drained stand for tasks the dispatch budget never started, so there is nothing to upload,
-        # and a live run leaves them out of its upload too. `_rollout_for_export` preserves canonical operation metadata while
-        # dropping conversation and raw model-call payloads, the same trimming a live run applies.
-        with artifacts.rollouts_jsonl_fpath.open("rb") as f:
-            rows = (orjson.loads(line) for line in f if line.strip())
-            return [_rollout_for_export(row) for row in rows if not row.get(NG_DISPATCH_DRAINED_KEY)]
+        # `_rollout_for_export` preserves canonical operation metadata while dropping conversation and raw model-call
+        # payloads, the same trimming a live run applies.
+        return read_exported_rollouts(artifacts.rollouts_jsonl_fpath, _rollout_for_export)
 
     def __enter__(self) -> "BaseExporter":
         self.setup()
