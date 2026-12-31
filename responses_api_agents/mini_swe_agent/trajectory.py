@@ -82,6 +82,9 @@ class Projection:
     responses: list[NeMoGymResponse] = field(default_factory=list)
     # Summary text keyed by the 1-based position of its model call in responses.
     compactions: dict[int, str | None] = field(default_factory=dict)
+    # Summary requests the Model Server refused as longer than the context window: how many responses came before each,
+    # and when it was refused.
+    refused_compactions: list[tuple[int, float]] = field(default_factory=list)
     tools: list[NativeToolCall] = field(default_factory=list)
     mcp_calls: list[dict] = field(default_factory=list)
     # The 1-based positions in ``responses`` of responses mini-SWE rejected for their format; their calls never ran.
@@ -96,10 +99,11 @@ class Projection:
         """Total usage, only when every model call reported its own; a subtotal would undercount.
 
         A call that a stop or a failure interrupted is counted by mini-SWE but saved no response, so it has no usage.
+        A summary request refused for its length generated nothing and is left out.
         """
         if not self.responses or any(response.usage is None for response in self.responses):
             return None
-        if self.model_calls is not None and self.model_calls > len(self.responses):
+        if self.model_calls is not None and self.model_calls > len(self.responses) + len(self.refused_compactions):
             return None
         return NeMoGymResponseUsage.sum_from_list([response.usage for response in self.responses])
 
@@ -158,12 +162,12 @@ def mcp_call_id(number: int, call: dict) -> str:
     return f"{call.get('tool_call_id') or 'mcp'}-mcp-{number}"
 
 
-def _messages(messages: list[dict]) -> Iterator[dict]:
-    """Include summary attempts that mini-SWE billed without inserting a replacement user message."""
+def _messages(messages: list[dict]) -> Iterator[tuple[dict, dict | None]]:
+    """Each saved message, then the summary attempts after it that mini-SWE billed but that gave no complete summary."""
     for message in messages:
-        yield message
-        if empty := (message.get("extra") or {}).get("empty_compaction"):
-            yield {"extra": {"compaction": empty}}
+        yield message, None
+        for attempt in (message.get("extra") or {}).get("incomplete_compactions", []):
+            yield {}, attempt
 
 
 def project(trajectory: dict | None, mcp_calls: list[dict]) -> Projection:
@@ -176,28 +180,38 @@ def project(trajectory: dict | None, mcp_calls: list[dict]) -> Projection:
     # CompactContext always retains the system and task messages. Its replacement range uses
     # mini-SWE message indices, whereas one Responses API reply can expand to several items here.
     active_start = 2
+    message_starts: list[int] = []
     last_request_end = 0
-    for message in _messages((trajectory or {}).get("messages", [])):
+    for message, incomplete in _messages((trajectory or {}).get("messages", [])):
+        if incomplete is not None and incomplete["response"] is None:
+            projection.refused_compactions.append((len(projection.responses), incomplete["timestamp"]))
+            continue
         extra = message.get("extra") or {}
-        compaction = extra.get("compaction")
+        compaction = incomplete or extra.get("compaction")
+        if incomplete is None:
+            message_starts.append(len(conversation))
         response = message if message.get("object") == "response" else extra.get("response")
         if compaction is not None or (isinstance(response, dict) and response.get("object") == "response"):
-            last_request_end = len(conversation)
-            request = conversation[:2] + conversation[active_start:]
+            last_request_end = request_end = len(conversation)
             timestamp = extra.get("timestamp")
             try:
                 if compaction is not None:
                     reply = compaction["response"]
-                    summary = reply["content"].strip() or None
+                    summary = None if incomplete else reply["content"].strip() or None
+                    _, end = compaction["summarized_messages" if incomplete else "replaced_messages"]
+                    # A second request ends before the steps it keeps.
+                    request_end = message_starts[end] if end < len(message_starts) else request_end
                     response = reply["extra"]["response"]
                     timestamp = reply["extra"].get("timestamp")
-                    request.append({k: v for k, v in compaction["request"].items() if k != "extra"})
                 response = dict(response, id=original_response_id(response.get("id", "")))
                 validated = NeMoGymResponse.model_validate({k: v for k, v in response.items() if k != "extra"})
             except (AttributeError, KeyError, TypeError, ValueError):
                 LOG.exception("Unable to project a malformed mini-SWE model response")
                 projection.invalid_response = True
                 break
+            request = conversation[:2] + conversation[active_start:request_end]
+            if compaction is not None:
+                request.append({k: v for k, v in compaction["request"].items() if k != "extra"})
             projection.responses.append(validated)
             projection.history.append(
                 {"input": request, "timestamp": timestamp if timestamp is not None else validated.created_at}
@@ -205,7 +219,7 @@ def project(trajectory: dict | None, mcp_calls: list[dict]) -> Projection:
             if compaction is not None:
                 projection.compactions[len(projection.responses)] = summary
                 if summary:
-                    active_start = len(conversation)
+                    active_start = request_end
             elif message.get("object") != "response":
                 # Format errors are billed, but their output is never replayed.
                 projection.rejected.add(len(projection.responses))
@@ -285,18 +299,22 @@ def observation_records(
                     detail=f"turn:{index}",
                 )
             )
+    # A refused request has no response to join; it sorts before a repeat that followed the same response.
+    compactions = [(before, None, None, refused_at) for before, refused_at in projection.refused_compactions]
+    for index, summary in projection.compactions.items():
+        compactions.append((index - 1, index, summary, projection.history[index - 1]["timestamp"]))
     records: list[ContextCompactionObservation | ToolCallObservation] = [
         ContextCompactionObservation(
             invocation_id=invocation.invocation_id,
             trigger="automatic",
             outcome="completed" if summary else "failed",
             summary=summary,
-            observed_at=projection.history[index - 1]["timestamp"],
-            before_model_call=refs.get(index - 1),
+            observed_at=observed_at,
+            before_model_call=refs.get(before),
             model_calls=[refs[index]] if index in refs else [],
-            after_model_call=refs.get(index + 1),
+            after_model_call=refs.get((index or before) + 1),
         )
-        for index, summary in projection.compactions.items()
+        for before, index, summary, observed_at in sorted(compactions, key=lambda compaction: compaction[0])
     ]
     for tool in projection.tools:
         status, error_type = tool.status, tool.error_type

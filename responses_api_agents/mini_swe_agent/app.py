@@ -108,6 +108,7 @@ from responses_api_agents.mini_swe_agent.sandbox import (
     MiniSWEArtifacts,
     MiniSWESession,
 )
+from responses_api_agents.mini_swe_agent.sandbox_runner import context_overflow
 from responses_api_agents.mini_swe_agent.trajectory import observation_records, project
 from responses_api_agents.mini_swe_agent.utils import MiniSWEAgentUtils
 
@@ -245,19 +246,6 @@ def _instruction(body: NeMoGymResponseCreateParamsNonStreaming) -> str:
     return instruction
 
 
-def _context_overflow(exit_status: str | None, error: str) -> bool:
-    """Whether a failed model call reported the model's context window as exceeded (mini-SWE 3.1.0, LiteLLM)."""
-    if exit_status == "ContextWindowExceededError":
-        return True
-    lowered = error.lower()
-    return exit_status == "BadRequestError" and (
-        "context_length_exceeded" in error
-        or "context length" in lowered
-        or "maximum model length" in lowered
-        or ("max_tokens" in error and "too large" in lowered)
-    )
-
-
 class MiniSWEAgent(SimpleResponsesAPIAgent):
     ray_enabled = True
     # Agent sessions run mini-SWE inside the task sandbox, which calls the Model Server from there.
@@ -284,7 +272,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             return AgentOutcome(failure_kind=AGENT_TIMEOUT)
         if exit_status == "LimitsExceeded":
             return AgentOutcome(failure_kind=AGENT_LIMIT)
-        if _context_overflow(exit_status, str(native_result.get("error") or "")):
+        if context_overflow(exit_status, str(native_result.get("error") or "")):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         status = native_result.get("status_code")
         if exit_status not in MODEL_NO_ANSWER_EXIT_STATUSES and type(status) is int and 400 <= status <= 599:
@@ -740,7 +728,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         }
         # Gym's vLLM Model Server answers a prompt over the context window with an empty reply that it marks; mini-SWE
         # rejects that reply for its format until it gives up.
-        context_limit = _context_overflow(exit_status, error) or (
+        context_limit = context_overflow(exit_status, error) or (
             exit_status in ("RepeatedFormatError", "FormatError")
             and bool(projection.responses)
             and (projection.responses[-1].metadata or {}).get(CONTEXT_WINDOW_EXCEEDED_METADATA_KEY) == "true"

@@ -151,13 +151,23 @@ first model call with HTTP 422. Use `++miniswe_context_class=full` to reproduce 
 By [upstream default](https://github.com/SWE-agent/mini-swe-agent/pull/1125), mini-SWE asks the same model for a
 summary when it estimates the next input has reached 90% of the window. The estimate uses the last reply's
 `usage.total_tokens` plus an estimate for later messages. Without reported usage, the check skips that step.
-The next request keeps the system prompt, task and summary. An empty summary leaves the history unchanged.
-Summary calls count toward the step limit. The limit is checked at the start of a step, so a final step with
-a summary can exceed it by one call.
+The next request keeps the system prompt, task and summary.
 
-The close bundle retains the full conversation and tool records. Each `context_compaction` observation links
-the summary call to the policy calls on either side when available. Summary calls contribute to usage and
-model-call capture and stay out of the policy turns and verifier output.
+mini-SWE checks the limit after a step, so a long reply or tool output can leave too little room for the summary, or
+make the summary request itself longer than the window. When a summary is empty or was cut at the token limit, or the
+Model Server refused the request for its length, the adapter discards it and asks once more with a shorter history,
+which ends where the model last answered a prompt below the 90% mark. The later steps, usually one, stay in the
+history next to the summary. A second summary is used even when it was cut, because it had about a tenth of the
+window unless `max_output_tokens` is smaller. If there is no such prompt or the second request returns no text either,
+the history stays unchanged and the run continues until it finishes or reaches the context limit. Summary calls count
+toward the step limit. The limit is checked at the start of a step, so a final step with a summary can exceed it by
+two calls.
+
+The close bundle retains the full conversation and tool records. A discarded summary has its own `context_compaction`
+observation with outcome `failed`, so a repeated request shows as a second observation right after it. A refused
+request has no model call in its observation and is left out of the usage total. Each observation links the summary
+call to the policy calls on either side when available. Summary calls contribute to usage and model-call capture and
+stay out of the policy turns and verifier output.
 
 ### Model calls
 
