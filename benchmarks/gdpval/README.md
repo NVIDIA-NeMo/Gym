@@ -111,7 +111,8 @@ the deliverable files (the same layout the Stirrup agent persists).
 
 A reference directory can also be an `s3://bucket/prefix` URI with that layout. `/verify` then downloads only the
 task it judges, skipping `history.json` and `history.pkl`, into `reference_cache_dir` (default: a directory under
-the temp dir), using the server's AWS credentials.
+the temp dir), using the server's AWS credentials. It does not download a cached task again, so after adding files to
+a task in the bucket, delete that task from the cache.
 
 ## Run multi-stage adaptive ELO (Best Practice - AA v2 Benchmark Method)
 
@@ -201,7 +202,7 @@ finite. Until then the next stage is not planned:
   (default 3) attempts per row.
 - If no row is left to retry (the rest are terminal or out of attempts), the run
   writes its rollouts and then fails, without aggregate metrics. That needs a
-  `partial_completion` policy or a data fix, not a resume.
+  `partial_completion` policy or a data fix first; a resume alone does not help.
 
 An agent timeout (`agent_timeout`) that kept the agent's answer is the model's
 result: it is never run again, in process or on `--resume`, and it holds no
@@ -232,9 +233,13 @@ agent stage is never retried in process, and is waived only with
 `tolerate_unresolved: true`, which waives any persisted failure class, including
 agent-server outages (`agent_request_failed`), so set the coverage floors tight.
 A missing reference deliverable (`reference_missing`) is terminal: the row is an
-omission from the first launch, with or without `tolerate_unresolved`, and
-`--resume` does not retry it. `transport_assignment_repair` with
-`reference_availability_only: true` avoids it when a stage is planned.
+omission from the first launch, with or without `tolerate_unresolved`, and its
+`failure_reason` names the reference. Until a policy accepts the stage without the row,
+add the deliverable and `--resume` judges the saved answer again, if the row has
+attempts left (`NEMO_GYM_MAX_ROLLOUT_ATTEMPTS`).
+`transport_assignment_repair` with `reference_availability_only: true` avoids the failure
+when a stage is planned. Set it from the first launch, because adding it on a resume
+starts the run fresh.
 Undispatched or drained rows always keep the stage open. Terminal and
 max-attempt omissions still count against every coverage floor.
 
@@ -292,8 +297,8 @@ file as `judge_failed`, and `gym eval reverify --judge-failed-only` judges it
 again. In comparison mode a judging failure is a retryable environment-server
 failure. In a multi-stage run, a retry (in process with
 `multistage.retry_inprocess`, or on `--resume`) judges the persisted deliverable
-again without the policy. A single-pass `--resume` runs the policy again and
-replaces the persisted deliverable, and `--judge-failed-only` does not cover
+again without the policy. A single-pass `--resume` does not judge or run a row
+again if its failure kept the answer, and `--judge-failed-only` does not cover
 comparison mode.
 
 To collect deliverables without judging them, for example for a reference set,
@@ -308,6 +313,7 @@ For a targeted run, `task_ids` restricts the sampling pool before each stage. A 
 `num_models` cap selects the anchors closest to the median reference ELO, breaking ties by ID.
 For single-pass comparison, set `default_reference_ids` on the GDPVal resources server to
 limit the references. An explicit request list takes precedence, including an empty list.
+An ID that is not configured counts as a missing reference.
 
 The default (no `multistage.*`) is unchanged: all tasks vs. all references (each
 deliverable judged against every configured reference). A single **multi-stage**
@@ -384,7 +390,10 @@ gym eval run \
 
 A resume dispatches the rows that did not finish again. A row that failed during
 verification, or that a later stage was reusing, is judged again from its
-persisted deliverable; any other row runs the policy again. Each stage's sampled tasks and per-task
+persisted deliverable. Comparison retries and later stages that reuse an answer keep a recorded empty submission
+too, including when the agent never called `finish`. A missing cache or the loss of all submitted files still
+causes the policy to run again.
+Each stage's sampled tasks and per-task
 reference assignment are recorded in the stage journal (and re-derived deterministically
 from the stage seed for older plans), so they replay identically on resume. Use
 the same `multistage.seed` so an unplanned stage draws the same tasks.
@@ -717,8 +726,17 @@ returns exactly `num_comparison_trials` valid votes, with no skipped matchup or
 invalid verdict. The option defaults to `false` for backward compatibility; set
 it with
 `++gdpval_resources_server.resources_servers.gdpval.strict_comparison_trials=true`.
-Rejected rows remain retryable with the normal `--resume` workflow instead of
-silently contributing fewer votes to the ELO fit.
+In a multi-stage run, a row rejected for its votes remains retryable with the normal
+`--resume` workflow instead of silently contributing fewer votes to the ELO fit.
+
+Strict mode also fails a row as `reference_missing`, before any judge call, if any of its
+references has no finished deliverable; `failure_reason` names them. A multi-stage
+`--resume` judges the saved answer once the deliverable is added, but a single-pass run
+cannot judge a failed row again. If the reference set of a single-pass run may have gaps,
+collect without strict mode: each row is judged against the references it has, and
+`judge_response.ref_errors` lists the missing ones. Then add those and run
+`gym eval reverify` with strict mode, which judges every scored row again without the
+policy. A row with no reference at all fails in either mode, and reverify leaves it out.
 
 ### Reproducibility
 
@@ -821,7 +839,7 @@ Fields on `gdpval_resources_server.resources_servers.gdpval`:
 | `judge_max_images_per_request` | `450` | Comparison only: request-wide image budget. An `images_and_text` member is not used for a matchup that needs more images, and overflow members rasterize within it. |
 | `judge_reference_files_recursive` | `false` | Comparison only: include files in subdirectories of the task's `reference_files/`. Submission directories stay shallow. |
 | `judge_reference_files_from_eval` | `false` | Comparison only: read `reference_files/` from the eval task directory instead of each reference model's directory. Enable only after validating those prepared inputs. |
-| `strict_comparison_trials` | `false` | See [How sampling works](#how-sampling-works). |
+| `strict_comparison_trials` | `false` | Fail a row unless every planned comparison is judged, including when any of its references is missing. See [How sampling works](#how-sampling-works). |
 | `count_eval_missing_as_loss`, `missing_eval_task_ids` | `false`, `[]` | Comparison, multi-stage `stage_index` 1 only (indices start at 0): a listed task whose eval deliverable has no `finish_params.json` is scored as a loss against every reference instead of failing. |
 | `judge_handles_audio`, `judge_handles_video` | `false` | Audio/video capability of the single judge when `judge_panel` is `null`. |
 | `on_missing_av_judge` | `warn` | See [Audio / video routing](#audio--video-routing). |

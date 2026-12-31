@@ -214,12 +214,15 @@ class StageResume:
 
 
 _REFERENCE_MISSING_FAILURE_CLASS = "reference_missing"
+_REFERENCE_UNRENDERED_FAILURE_CLASS = "reference_unrendered"
 _TRANSPORT_INELIGIBLE_FAILURE_CLASS = "transport_ineligible"
 
 # Terminal failures that a resume judges again from the persisted deliverable, without running the policy: the
 # reference tree or the judge panel's limits may have been repaired between launches. A missing evaluated
 # deliverable (``eval_missing``) has nothing to judge, so it stays closed.
-_REVERIFIABLE_FAILURE_CLASSES = frozenset({_REFERENCE_MISSING_FAILURE_CLASS, _TRANSPORT_INELIGIBLE_FAILURE_CLASS})
+_REVERIFIABLE_FAILURE_CLASSES = frozenset(
+    {_REFERENCE_MISSING_FAILURE_CLASS, _REFERENCE_UNRENDERED_FAILURE_CLASS, _TRANSPORT_INELIGIBLE_FAILURE_CLASS}
+)
 
 
 def _is_rejudgeable_judge_failure(row: Mapping[str, Any]) -> bool:
@@ -229,6 +232,11 @@ def _is_rejudgeable_judge_failure(row: Mapping[str, Any]) -> bool:
     stays closed. This is separate from ``_REVERIFIABLE_FAILURE_CLASSES``, which also reopens terminal failures.
     """
     return row.get(NG_FAILURE_CLASS_KEY) == JUDGE_FAILED and not row.get(NG_TERMINAL_KEY)
+
+
+def _keeps_its_answer(row: Mapping[str, Any]) -> bool:
+    """Whether a failure left a saved answer to judge again, so the policy must not run over it."""
+    return row.get(NG_FAILURE_CLASS_KEY) in _REVERIFIABLE_FAILURE_CLASSES or _is_rejudgeable_judge_failure(row)
 
 
 # Stamped on every row of a stage accepted by its partial-completion policy, so
@@ -1822,7 +1830,7 @@ def _require_final_stage_rows(
         f"(stages reached: {reached}, {len(all_results)} row(s) total). "
         f"Stage {int(blocked[-1].get('stage_index', -1) or 0)} was rejected on coverage with nothing left to "
         "retry, so no downstream stage was planned and there is no final-stage result to report. "
-        "This needs an explicit policy or data change, not a resume."
+        "This needs an explicit policy or data change first; a resume alone does not help."
     )
 
 
@@ -2467,7 +2475,7 @@ def load_reuse_cached_keys(output_fpath: str | Path) -> Dict[int, set[Tuple[Any,
             if not line:
                 continue
             row = orjson.loads(line)
-            if not (row.get("reuse_cached_deliverable") or _is_rejudgeable_judge_failure(row)):
+            if not (row.get("reuse_cached_deliverable") or _keeps_its_answer(row)):
                 continue
             if TASK_INDEX_KEY_NAME not in row or ROLLOUT_INDEX_KEY_NAME not in row:
                 continue
@@ -2884,11 +2892,7 @@ async def run_e2e_multistage(
         async def finish(completed: Any) -> None:
             # A failure while verifying comes after the rollout, so a retry judges the persisted deliverable;
             # without one, /verify answers 404 and the policy runs again.
-            if (
-                completed.result.get("_ng_failure_stage") == "verification"
-                or completed.result.get(NG_FAILURE_CLASS_KEY) in _REVERIFIABLE_FAILURE_CLASSES
-                or _is_rejudgeable_judge_failure(completed.result)
-            ):
+            if completed.result.get("_ng_failure_stage") == "verification" or _keeps_its_answer(completed.result):
                 completed.result["reuse_cached_deliverable"] = True
             if completed.environment_server is not None:
                 completed.result[NG_ENVIRONMENT_SERVER_KEY] = completed.environment_server

@@ -13,13 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import base64
+import errno
 import json
+import os
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from nemo_gym.client import ServerClient
@@ -276,6 +279,17 @@ class TestStrictComparisonTrials:
         return server, _verify_request(deliverables_dir=str(eval_dir))
 
     @staticmethod
+    def _fail_stat(monkeypatch, marker: Path) -> None:
+        real_stat = os.stat
+
+        def stat(path, *args, **kwargs):
+            if path == str(marker):
+                raise OSError(errno.ESTALE, os.strerror(errno.ESTALE), path)
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", stat)
+
+    @staticmethod
     async def _verify_with_trials(server, body, side_effect):
         run_trials = MagicMock()
         if isinstance(side_effect, dict):
@@ -373,14 +387,13 @@ class TestStrictComparisonTrials:
             == "matchups=0 judged=0/0 invalid=0 reference_errors=0"
         )
 
-    @pytest.mark.parametrize("missing", ["reference", "eval"])
     @pytest.mark.asyncio
-    async def test_missing_artifact_fails_when_enabled(self, tmp_path, missing) -> None:
-        server, body = self._missing_artifact_server_and_body(tmp_path, missing=missing, strict=True)
+    async def test_a_missing_eval_deliverable_fails_when_enabled(self, tmp_path) -> None:
+        # Unlike a gap in the reference set, running the agent again can produce it, so it stays retryable.
+        server, body = self._missing_artifact_server_and_body(tmp_path, missing="eval", strict=True)
 
         with pytest.raises(
-            RuntimeError,
-            match=rf"strict comparison trial contract failed for task task-1: {missing}_missing",
+            RuntimeError, match="strict comparison trial contract failed for task task-1: eval_missing"
         ):
             await server.verify(_NO_SESSION, body)
 
@@ -397,19 +410,180 @@ class TestStrictComparisonTrials:
 
     @pytest.mark.parametrize("strict", [True, False])
     @pytest.mark.asyncio
-    async def test_missing_reference_strictness_contract(self, tmp_path, strict) -> None:
+    async def test_a_missing_reference_is_a_terminal_failure_that_names_it(self, tmp_path, strict) -> None:
         server, body = self._missing_artifact_server_and_body(tmp_path, missing="reference", strict=strict)
 
-        if strict:
-            with pytest.raises(RuntimeError, match="reference_missing"):
-                await server.verify(_NO_SESSION, body)
-            return
+        with patch("resources_servers.gdpval.comparison.run_trials") as judge:
+            response = await server.verify(_NO_SESSION, body)
 
-        response = await server.verify(_NO_SESSION, body)
+        judge.assert_not_called()
         dumped = response.model_dump()
         assert dumped["_ng_failure_class"] == "reference_missing"
         assert dumped["_ng_failure_terminal"] is True
         assert (dumped["failure_kind"], dumped["mask_sample"]) == ("gdpval:reference_missing", True)
+        assert dumped["failure_reason"] == "No finished reference deliverable for task task-1 from: reference"
+
+    @pytest.mark.parametrize(
+        ("row_ids", "default_ids", "named"),
+        [
+            (["ref-1"], None, "ref-1"),
+            (["unknown"], None, "unknown"),
+            ([], None, "no reference requested"),
+            (None, None, "ref-0, ref-1"),
+            (None, ["ref-1"], "ref-1"),
+            (["ref-1"], ["ref-0"], "ref-1"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_missing_reference_failure_names_only_the_references_it_looked_for(
+        self, tmp_path, row_ids, default_ids, named
+    ) -> None:
+        server, body = self._comparison_server_and_body(tmp_path, strict=True, num_references=2)
+        for ref_id in ("ref-0", "ref-1"):
+            (tmp_path / ref_id / "task_task-1" / "repeat_0" / "finish_params.json").unlink()
+        server.config.default_reference_ids = default_ids
+        body.reference_ids = row_ids
+
+        response = await server.verify(_NO_SESSION, body)
+
+        assert response.failure_kind == "gdpval:reference_missing"
+        assert response.failure_reason.endswith(f"from: {named}")
+
+    @pytest.mark.parametrize("requested", [None, ["ref-0", "ref-1", "typo"]])
+    @pytest.mark.asyncio
+    async def test_strict_mode_fails_a_row_with_some_references_missing_before_judging(
+        self, tmp_path, requested
+    ) -> None:
+        server, body = self._comparison_server_and_body(tmp_path, strict=True, num_references=3)
+        if requested is None:
+            (tmp_path / "ref-1" / "task_task-1" / "repeat_0" / "finish_params.json").unlink()
+        body.reference_ids = requested
+
+        with patch("resources_servers.gdpval.comparison.run_trials") as judge:
+            response = await server.verify(_NO_SESSION, body)
+
+        judge.assert_not_called()
+        dumped = response.model_dump()
+        assert (dumped["_ng_failure_class"], dumped["_ng_failure_terminal"]) == ("reference_missing", True)
+        assert dumped["mask_sample"] is True
+        assert dumped["failure_reason"].endswith("from: ref-1" if requested is None else "from: typo")
+
+    @pytest.mark.parametrize(
+        ("finish", "stage", "attempt"),
+        [(None, 0, 1), ({"reason": "abandoned"}, 0, 1), ({"reason": "done", "paths": []}, 1, None)],
+    )
+    @pytest.mark.asyncio
+    async def test_repaired_reference_judges_the_saved_empty_submission(
+        self, tmp_path, finish, stage, attempt
+    ) -> None:
+        server, body = self._missing_artifact_server_and_body(tmp_path, missing="reference", strict=True)
+        server.config.persist_deliverables_dir = str(tmp_path / "eval")
+        (Path(body.deliverables_dir) / "finish_params.json").write_text(json.dumps(finish))
+        assert (await server.verify(_NO_SESSION, body)).failure_kind == "gdpval:reference_missing"
+
+        ref = persisted_layout.repeat_dir(tmp_path / "ref", body.task_id, 0)
+        ref.mkdir(parents=True)
+        (ref / "finish_params.json").write_text("{}")
+        retry = _verify_request(
+            deliverables_dir=None, reuse_cached_deliverable=True, stage_index=stage, _ng_attempt_index=attempt
+        )
+        votes = {"winner": "[[A]]", "win_count_a": 4, "win_count_b": 0, "tie_count": 0}
+
+        response = await self._verify_with_trials(server, retry, votes)
+
+        assert response.deliverables_dir == body.deliverables_dir
+        assert response.total_losses == 4
+
+    @pytest.mark.asyncio
+    async def test_strict_reuse_does_not_dispatch_the_policy_on_a_marker_storage_error(self, tmp_path) -> None:
+        server, body = self._comparison_server_and_body(tmp_path, strict=True)
+        server.config.persist_deliverables_dir = str(tmp_path / "eval")
+        marker = Path(body.deliverables_dir) / "finish_params.json"
+        marker.unlink()
+        marker.symlink_to(marker.name)
+        retry = _verify_request(
+            deliverables_dir=None, reuse_cached_deliverable=True, stage_index=0, _ng_attempt_index=1
+        )
+        with pytest.raises(OSError) as error:
+            await server.verify(_NO_SESSION, retry)
+        assert error.value.errno == errno.ELOOP
+
+    @pytest.mark.asyncio
+    async def test_a_missing_submitted_file_is_not_a_saved_empty_submission(self, tmp_path) -> None:
+        server, body = self._comparison_server_and_body(tmp_path, strict=True)
+        server.config.persist_deliverables_dir = str(tmp_path / "eval")
+        (Path(body.deliverables_dir) / "finish_params.json").write_text('{"reason":"done","paths":["lost.txt"]}')
+        retry = _verify_request(
+            deliverables_dir=None, reuse_cached_deliverable=True, stage_index=0, _ng_attempt_index=1
+        )
+        with pytest.raises(HTTPException) as error:
+            await server.verify(_NO_SESSION, retry)
+        assert error.value.status_code == 404
+
+    @pytest.mark.parametrize("relative_path", ["task_task-1", "task_task-1/repeat_0"])
+    @pytest.mark.asyncio
+    async def test_strict_mode_does_not_settle_an_unreadable_reference_directory_as_missing(
+        self, tmp_path: Path, relative_path: str
+    ) -> None:
+        server, body = self._missing_artifact_server_and_body(tmp_path, missing="reference", strict=True)
+        directory = tmp_path / "ref" / relative_path
+        directory.parent.mkdir(parents=True)
+        directory.symlink_to(directory.name, target_is_directory=True)
+
+        with pytest.raises(OSError) as error:
+            await server.verify(_NO_SESSION, body)
+
+        assert error.value.errno == errno.ELOOP
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.asyncio
+    async def test_strict_mode_raises_on_a_storage_error_instead_of_reporting_a_missing_reference(
+        self, tmp_path, monkeypatch, strict
+    ) -> None:
+        """The reference may well exist, so a strict row must not fail as a missing one."""
+        server, body = self._comparison_server_and_body(tmp_path, strict=strict, num_references=2)
+        self._fail_stat(monkeypatch, tmp_path / "ref-0" / "task_task-1" / "repeat_0" / "finish_params.json")
+        votes = {"winner": "[[B]]", "win_count_a": 0, "win_count_b": 4, "tie_count": 0}
+
+        if strict:
+            with pytest.raises(OSError, match="finish_params.json"):
+                await self._verify_with_trials(server, body, votes)
+        else:
+            response = await self._verify_with_trials(server, body, votes)
+            assert list(response.per_reference) == ["ref-1"]
+            assert response.judge_response["ref_errors"] == {"ref-0": ["no finished deliverable"]}
+
+    @pytest.mark.asyncio
+    async def test_strict_mode_does_not_score_a_loss_for_an_answer_it_could_not_read(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """A model that hit its context limit loses only if it left no answer, not if the storage failed."""
+        server, body = self._comparison_server_and_body(tmp_path, strict=True)
+        body.response.metadata = {"stop_reason": "context_limit"}
+        self._fail_stat(monkeypatch, tmp_path / "eval" / "task_task-1" / "repeat_0" / "finish_params.json")
+
+        with pytest.raises(OSError, match="finish_params.json"):
+            await server.verify(_NO_SESSION, body)
+
+    @pytest.mark.parametrize("answered", [True, False])
+    @pytest.mark.asyncio
+    async def test_without_strict_mode_a_missing_reference_is_skipped_and_listed(self, tmp_path, answered) -> None:
+        server, body = self._comparison_server_and_body(tmp_path, strict=False, num_references=3)
+        (tmp_path / "ref-1" / "task_task-1" / "repeat_0" / "finish_params.json").unlink()
+        votes = {"winner": "[[B]]", "win_count_a": 1, "win_count_b": 3, "tie_count": 0, "task_count": 4}
+        model_failure = None if answered else {"failure_kind": "agent_timeout"}
+
+        with (
+            patch("resources_servers.gdpval.comparison.run_trials", return_value=votes),
+            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
+            patch("openai.OpenAI", return_value=MagicMock()),
+        ):
+            response = await server._verify_comparison(body, model_failure=model_failure)
+
+        assert set(response.per_reference) == {"ref-0", "ref-2"}
+        assert response.judge_response["total_judged"] == 8
+        assert response.judge_response["ref_errors"] == {"ref-1": ["no finished deliverable"]}
 
     @pytest.mark.parametrize("existing_dir", [False, True])
     @pytest.mark.parametrize(
@@ -666,9 +840,10 @@ class TestApp:
         assert (eval_dir / "report.pdf").is_file() and (ref_dir / "report.pdf").is_file()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("strict", [False, True])
     @pytest.mark.parametrize("reference_has_pdf", [False, True])
     async def test_verify_comparison_with_sandbox_rendering_never_converts_on_the_host(
-        self, tmp_path, monkeypatch, reference_has_pdf
+        self, tmp_path, monkeypatch, reference_has_pdf, strict
     ) -> None:
         import fitz
 
@@ -695,6 +870,7 @@ class TestApp:
                 preconvert_office_to_pdf=True,
                 sandbox_libreoffice_command=["libreoffice"],
                 persist_deliverables_dir=str(tmp_path / "persist"),
+                strict_comparison_trials=strict,
             )
         client = MagicMock()
         client.chat.completions.create.return_value.choices = [MagicMock(message=MagicMock(content="BOXED[B]"))]
@@ -715,6 +891,7 @@ class TestApp:
             }
             dumped = response.model_dump()
             assert (dumped["_ng_failure_class"], dumped["_ng_failure_terminal"]) == ("reference_unrendered", True)
+            assert dumped["failure_reason"] == "Reference Office files without a PDF for task task-1 from: reference"
 
     @pytest.mark.asyncio
     async def test_verify_rubric_renders_office_with_configured_command(self, tmp_path, monkeypatch) -> None:
@@ -1795,7 +1972,7 @@ class TestMultiReference:
     @pytest.mark.parametrize("requested", [None, ["gpt5", "nonexistent"]])
     async def test_reference_ids_filter_judges_subset(self, tmp_path, requested) -> None:
         """``reference_ids`` on the verify request restricts judging to the named
-        references; unknown ids are ignored."""
+        references; an unknown id is skipped and listed."""
         eval_dir = tmp_path / "eval" / "task_task-1" / "repeat_0"
         eval_dir.mkdir(parents=True)
         (eval_dir / "finish_params.json").write_text("{}")
@@ -1833,6 +2010,7 @@ class TestMultiReference:
             resp = await server.verify(_NO_SESSION, body)
 
         assert set(resp.per_reference) == ({"kimi"} if requested is None else {"gpt5"})
+        assert set(resp.judge_response["ref_errors"]) == (set() if requested is None else {"nonexistent"})
         assert resp.total_wins == 3
         assert resp.total_losses == 1
         assert resp.judge_response["reference_count"] == 1
