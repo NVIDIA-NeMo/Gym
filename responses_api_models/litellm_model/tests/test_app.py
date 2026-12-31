@@ -336,6 +336,41 @@ class TestNormalizeToResponse:
         assert function_call["call_id"] == "call_123"
         assert function_call["name"] == "lookup_weather"
 
+    @pytest.mark.parametrize(
+        ("finish_reason", "expected_status", "expected_incomplete_details"),
+        [
+            ("length", "incomplete", {"reason": "max_output_tokens"}),
+            ("content_filter", "incomplete", {"reason": "content_filter"}),
+            ("stop", "completed", None),
+            ("tool_calls", "completed", None),
+        ],
+    )
+    def test_chat_completion_finish_reason_mapped_to_status(
+        self, finish_reason: str, expected_status: str, expected_incomplete_details
+    ) -> None:
+        """chat.completion finish_reason maps to Responses status and incomplete_details."""
+        data = deepcopy(CHAT_COMPLETION_RESPONSE)
+        data["choices"][0]["finish_reason"] = finish_reason
+        result = _normalize_to_response(data)
+        assert result["status"] == expected_status
+        assert result["incomplete_details"] == expected_incomplete_details
+        validated = NeMoGymResponse.model_validate(result)
+        assert validated.status == expected_status
+        if expected_incomplete_details is None:
+            assert validated.incomplete_details is None
+        else:
+            assert validated.incomplete_details is not None
+            assert validated.incomplete_details.reason == expected_incomplete_details["reason"]
+
+    def test_chat_completion_truncated_empty_content(self) -> None:
+        """chat.completion with finish_reason='length' and empty content stays incomplete."""
+        data = deepcopy(CHAT_COMPLETION_RESPONSE)
+        data["choices"][0]["finish_reason"] = "length"
+        data["choices"][0]["message"]["content"] = None
+        result = _normalize_to_response(data)
+        assert result["status"] == "incomplete"
+        assert result["incomplete_details"] == {"reason": "max_output_tokens"}
+
 
 # -- Shared fixture: mock version check so existing tests don't make real HTTP calls --
 
