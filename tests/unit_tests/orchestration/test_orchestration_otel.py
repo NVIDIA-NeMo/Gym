@@ -184,7 +184,7 @@ def test_hosted_diagnostics_only_writes_local_files(monkeypatch):
     config = _config(
         services={}, driver={"benchmarks": {"scicode": {}}}, otel={"remote_export": False, "vllm_traces": True}
     )
-    assert config.otel.gym_span_groups == "diagnostics"
+    assert config.otel.gym_span_groups == "default,per_rollout,sandbox"
     assert config.otel.gpu_metrics_port is None
     assert not config.otel.vllm_traces
     assert resolve_token(config) is None
@@ -729,6 +729,7 @@ def test_local_only_script_keeps_collection_without_forwarding_the_token():
     script = _script(_config(otel={"remote_export": False}, driver=_DRIVER_WITH_INSTALL))
     assert "--output=logs/otel_collector-$SLURM_JOB_ID.log" in script
     assert "NEMO_GYM_OTEL_ENABLED=1" in _driver_line(script)
+    assert "NEMO_GYM_OTEL_SPAN_GROUPS=default,per_rollout,sandbox" in _driver_line(script)
     assert 'export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:$GYM_OTEL_HTTP_PORT"' in script
     assert "OTEL_TOKEN" not in script
     assert "DRIVER_RC=$?" in script

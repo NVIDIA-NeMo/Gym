@@ -23,15 +23,17 @@ This applies to submission, dry runs, and resubmission.
 
 ## Inspect a hosted rollout
 
-With explicit `remote_export: false`, NeMo Gym selects the `diagnostics` preset unless you set
-`gym_span_groups` yourself. It includes the default and per-rollout groups plus sandbox operations.
-For a hosted run without model services, or an allocation that explicitly requests zero GPUs,
+With explicit `remote_export: false`, NeMo Gym selects `default,per_rollout,sandbox` unless you set
+`gym_span_groups` yourself. This enables the same groups as `diagnostics` and works with drivers
+pinned to revisions that predate that preset.
+For a hosted run with `services: {}`, or an allocation that explicitly requests zero GPUs,
 NeMo Gym disables the GPU metrics scrape and vLLM tracing. To skip the node exporter too, set
 `otel.node_metrics_port: null`.
 
 For local collection on Slurm, make the collector executable available on the submission host
-and the compute nodes, or set `otel.container` to an image that includes it. Submission checks
-the host binary before queuing the job when no collector image is configured.
+and the compute nodes, or set `otel.container` to an image that includes it. Without a collector
+image, submission checks the host binary before queuing the job. This check also applies when
+a missing token switches the job to local collection.
 
 To include tool spans, request [trajectory schema 2.0](/main/model-server/model-call-capture#trajectory-schema-selection)
 in the benchmark's `run` block. The default 1.0 projection omits the timing boundaries used for tool spans.

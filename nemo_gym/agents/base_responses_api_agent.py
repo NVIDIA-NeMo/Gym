@@ -1199,9 +1199,10 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
                 # its restore installed the session without a connection to the sandbox the seed names.
                 if not self._rebinds(record, body):
                     raise AgentSessionConflictError("agent_session_id is already bound to another seed request")
-                record.state = await self._rebind_restored_agent_session_state(
-                    record.state, body.model_copy(deep=True)
-                )
+                with rollout_context(body.episode_id.capture_key):
+                    record.state = await self._rebind_restored_agent_session_state(
+                        record.state, body.model_copy(deep=True)
+                    )
                 record.state.request = body.model_copy(deep=True)
                 record.restored = False
             if participant is not None and self.rebinds_tool_accesses and response is not None:

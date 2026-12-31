@@ -841,7 +841,8 @@ class SubmitConfig(_StrictModel):
             self.otel.gpu_metrics_port = None
             self.otel.vllm_traces = False
         if not self.otel.remote_export and "gym_span_groups" not in self.otel.model_fields_set:
-            self.otel.gym_span_groups = "diagnostics"
+            # A pinned driver may predate the diagnostics preset and ignore an unknown name.
+            self.otel.gym_span_groups = "default,per_rollout,sandbox"
 
         for name, service in self.services.items():
             if isinstance(service, VllmPDServiceConfig):

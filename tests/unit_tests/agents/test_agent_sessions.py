@@ -295,6 +295,25 @@ async def test_agent_setup_and_release_carry_the_attempt_into_sandbox_operations
     assert seen == [("seed", "rollout-a2"), ("close", "rollout-a2")]
 
 
+async def test_restored_session_rebind_carries_the_replacement_attempt() -> None:
+    seen = []
+
+    class RestoredAgent(_GrantCheckingAgent):
+        async def _rebind_restored_agent_session_state(self, state, body):
+            seen.append(current_rollout_id())
+            return state
+
+    agent = RestoredAgent.model_construct(config=MagicMock(num_workers=1), server_client=MagicMock())
+    seed = _seed_request()
+    agent._checkpoint_participant = MagicMock()
+    agent._checkpoint_participant.restored_episode.return_value = seed.episode_id
+    agent._install_restored_session(seed.agent_session_id, AgentSessionState(request=seed))
+    with rollout_context("caller"):
+        await agent.seed_agent_session(MagicMock(session={}), seed)
+        assert current_rollout_id() == "caller"
+    assert seen == ["rollout-a2"]
+
+
 def test_seed_response_carries_the_harness_task_tool_context_declaration() -> None:
     """The environment server refuses a task with MCP servers or skills to a harness that answers False here."""
 
