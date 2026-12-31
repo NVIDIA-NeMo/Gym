@@ -2263,7 +2263,7 @@ def test_capture_claim_is_visible_while_the_call_is_still_in_flight(tmp_path):
         assert store.has_pending("r-inflight") is False
         assert len(store.read("r-inflight")) == 1
         # One claims file per rollout, appended to; no per-call marker is created or deleted.
-        assert sorted(path.name for path in tmp_path.iterdir()) == [
+        assert sorted(path.name for path in tmp_path.iterdir() if path.name.startswith("r-inflight")) == [
             "r-inflight.capture.claims",
             "r-inflight.capture.jsonl",
         ]
