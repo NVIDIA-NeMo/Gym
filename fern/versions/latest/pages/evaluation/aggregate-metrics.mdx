@@ -210,11 +210,40 @@ Receives all verify responses grouped by task. Use this for metrics that need th
 
 ### `compute_repeat_metrics(tasks)`
 
-Receives one repeat grouped by task. Return eligible finite numeric point estimates to include them in cross-repeat aggregates.
+Receives one repeat grouped by task. Return eligible finite numeric point estimates to include them in cross-repeat aggregates. See [Report the headline metric for each repeat](#report-the-headline-metric-for-each-repeat) for when a benchmark needs this hook.
 
 ### `get_key_metrics(agent_metrics)`
 
 Selects headline numbers from full-run `agent_metrics`. Default returns all `mean/*` entries.
+
+### Report the headline metric for each repeat
+
+A benchmark's headline metric, the `primary_metric` in its manifest, needs a value for each repeat. `gym eval compare` calculates the confidence interval for the difference between two runs from these values, and `gym eval compare-suite` stops with an error when they are missing. See [Compare Results](/main/evaluation/compare-results).
+
+| Headline metric | What to do |
+|---|---|
+| `mean/{field}`, where `{field}` is a top-level numeric field of the verify response | Nothing. NeMo Gym stores it for each repeat |
+| Any other metric from `compute_metrics()`, such as a score read from a nested field | Also return it from `compute_repeat_metrics()`, under the same name |
+| `pass@k` or `pass@1[avg-of-k]` | These describe several repeats together. Return the score behind them from `verify()` as a top-level numeric field, and compare runs on its `mean/{field}` |
+
+Often the hook can apply the full-run calculation to one repeat:
+
+```python
+class JudgedServer(SimpleResourcesServer):
+    # verify() returns a nested `judgement`, or None when the judge gave no verdict.
+
+    def compute_metrics(self, tasks):
+        verdicts = [r["judgement"]["correct"] for rollouts in tasks for r in rollouts if r.get("judgement")]
+        if not verdicts:
+            return {}
+        return {"judge_accuracy": sum(verdicts) / len(verdicts)}
+
+    def compute_repeat_metrics(self, tasks):
+        return self.compute_metrics(tasks)
+```
+
+- **Leave a metric out when a repeat has nothing to measure.** A `0.0` would count as a real score. If one scored repeat returns no value for a metric, NeMo Gym leaves that metric out of every repeat.
+- **Return scores and rates, not counts.** Reports show the mean across repeats in place of the full-run value, which is misleading for a count.
 
 ### Example: pass@k
 

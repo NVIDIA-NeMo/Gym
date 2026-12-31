@@ -38,6 +38,9 @@ and the [add-benchmark exit checks](../../../../../.agents/skills/add-benchmark/
 - Match each scored response and reward to its grader using the [grading evidence paths](../../../../../.agents/skills/add-benchmark/SKILL.md#step-7b-failure-handling-conformance).
   A captured grading operation, shared verifier record, bound artifact or agent grading record
   can provide that evidence. Try a stale record from a different response.
+- Check that the headline metric (`primary_metric`) has a value for each repeat. A metric that only
+  `compute_metrics()` returns has none, so `gym eval compare` cannot give it a confidence interval. See
+  [Report the headline metric for each repeat](../../../../../fern/versions/latest/pages/evaluation/aggregate-metrics.mdx#report-the-headline-metric-for-each-repeat).
 - Use the [outcome and retry contract](../../../../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#keep-execution-health-separate-from-reward)
   to trace one failure from the environment server through collector resume. For a custom
   namespaced kind, compare its recorded action, attribution and saved answer against
