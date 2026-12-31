@@ -308,6 +308,31 @@ class HarborTask:
         return own if own.is_dir() else self.path / "solution"
 
 
+def with_agent_timeout_override(task: HarborTask, override_sec: float | None) -> HarborTask:
+    """``task`` with every agent time limit resolved as Harbor resolves it: ``override_sec`` (Harbor's
+    ``agent.override_timeout_sec``) when set, else the step's ``[steps.agent].timeout_sec``, else the task's
+    ``[agent].timeout_sec`` (``trial/multi_step.py``'s ``_step_agent_timeout_sec``).
+
+    Materialization and the server's snapshot load both call it, so the rows, the session seed, every activation's
+    ``metadata.agent_timeout_sec`` and the episode budget read one limit. The folder and its digest are unchanged.
+    """
+    if override_sec is None:
+        return task
+    seconds = float(override_sec)
+
+    def step(config: HarborTaskStep) -> HarborTaskStep:
+        return config.model_copy(update={"agent": config.agent.model_copy(update={"timeout_sec": seconds})})
+
+    config = task.config.model_copy(
+        update={
+            "agent": task.config.agent.model_copy(update={"timeout_sec": seconds}),
+            "steps": [step(config) for config in task.config.steps],
+        }
+    )
+    turns = tuple(replace(turn, config=step(turn.config)) for turn in task.turns)
+    return replace(task, config=config, turns=turns)
+
+
 def has_compose_file(task_folder: Path) -> bool:
     """Whether the task ships a Compose overlay under ``environment/`` (:data:`COMPOSE_FILE_NAMES`)."""
     return any((Path(task_folder) / "environment" / name).is_file() for name in COMPOSE_FILE_NAMES)

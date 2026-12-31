@@ -58,6 +58,7 @@ from nemo_gym.agents import (
     check_sandbox_access_env,
     confirmed_policy_response_timeout,
     failure_outcome_policy,
+    resolve_agent_timeout,
     sandbox_server_url,
 )
 from nemo_gym.agents.agent_outcome import POLICY_TIMEOUT_OPERATION, policy_timeout_failure
@@ -1480,6 +1481,9 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         tool_access = kwargs.get("tool_access")
         cookies = kwargs.get("resources_server_cookies")
         model_cookies = kwargs.get("model_server_cookies")
+        # The task's agent budget (`metadata.agent_timeout_sec`), capped by this agent's own limit, before the metadata
+        # the loop does not need is stripped.
+        timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.sandbox_runner_timeout_seconds)
         if body.metadata:
             body = self._strip_resource_only_metadata(body)
         trace_headers: dict[str, str] = {}
@@ -1506,7 +1510,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         }
         output = await state.sandbox_loop.run(
             payload,
-            timeout=self.config.sandbox_runner_timeout_seconds,
+            timeout=timeout,
             close_timeout=self.config.session_close_timeout_seconds,
         )
         trajectory = output.get("trajectory")

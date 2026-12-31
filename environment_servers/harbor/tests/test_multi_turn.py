@@ -49,6 +49,7 @@ from nemo_gym.data.tasks.harbor import (
     context_digest,
     load_task,
     materialize_task,
+    with_agent_timeout_override,
 )
 from nemo_gym.sandbox import SandboxExecResult
 
@@ -1050,6 +1051,8 @@ async def test_the_agent_time_limit_override_replaces_every_steps_own(tmp_path, 
         agent_timeout_sec_override=1000,
     )
 
+    # Prepare resolves the override into every step's limit before it writes the row, as the snapshot does.
+    task = with_agent_timeout_override(task, 1000)
     response = await server.run_request(request_for(task))
 
     assert response.result is not None, response.failure
@@ -1081,7 +1084,7 @@ async def test_a_continued_session_carries_the_agent_time_limit_override_on_ever
     )
     server.server_client.continuation_capabilities = CONTINUES
 
-    response = await server.run_request(request_for(task))
+    response = await server.run_request(request_for(with_agent_timeout_override(task, 1000)))
 
     assert response.result is not None, response.failure
     (seed,) = server.server_client.seed_bodies()

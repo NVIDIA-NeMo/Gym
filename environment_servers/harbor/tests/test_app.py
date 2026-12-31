@@ -99,6 +99,7 @@ from nemo_gym.data.tasks.harbor import (
     HarborEnvironment,
     HarborTaskError,
     load_task,
+    with_agent_timeout_override,
 )
 from nemo_gym.sandbox import (
     CPU_CAP_ENV_VARS,
@@ -695,15 +696,16 @@ class TestEpisode:
 
 
 class TestAgentTimeoutOverride:
-    """`agent_timeout_sec_override` gives every task one agent time limit in place of its `[agent].timeout_sec`."""
+    """`agent_timeout_sec_override` is Harbor's `agent.override_timeout_sec`: prepare and the snapshot resolve it into
+    every task's `[agent].timeout_sec`, so the rows, the seed, the activations and the budget read one limit."""
 
     @staticmethod
-    def _request(task, **kwargs) -> HarborEpisodeRequest:
-        """A row as materialization writes it: the task's own limit (300 s) in the request's metadata."""
+    def _request(task, seconds: str = "300.0", **kwargs) -> HarborEpisodeRequest:
+        """A row as materialization writes it: the resolved limit in the request's metadata."""
         request = episode(task, **kwargs)
         params = request.task.task_input.responses_create_params
         request.task.task_input.responses_create_params = type(params).model_validate(
-            {**params.model_dump(mode="json", exclude_unset=True), "metadata": {"agent_timeout_sec": "300.0"}}
+            {**params.model_dump(mode="json", exclude_unset=True), "metadata": {"agent_timeout_sec": seconds}}
         )
         return request
 
@@ -729,21 +731,42 @@ class TestAgentTimeoutOverride:
             config.harness_setup_allowance_s + 300 + 120 + config.verifier_grace_s
         )
 
+    def test_one_helper_resolves_it_into_the_tasks_own_limit(self, tmp_path, monkeypatch):
+        _, task, _, _ = make_server(tmp_path, monkeypatch)
+
+        resolved = with_agent_timeout_override(task, 14400)
+
+        assert resolved.config.agent.timeout_sec == 14400.0
+        assert task.config.agent.timeout_sec == 300.0
+        # The folder and its digest stay the task's: only the limit is resolved.
+        assert (resolved.digest, resolved.path) == (task.digest, task.path)
+        assert with_agent_timeout_override(task, None) is task
+
     async def test_it_reaches_the_seed_every_activation_and_the_result(self, tmp_path, monkeypatch):
         server, task, _, _ = make_server(tmp_path, monkeypatch, agent_timeout_sec_override=14400)
 
-        response = await server.run_request(self._request(task))
+        response = await server.run_request(self._request(task, "14400.0"))
 
         assert response.failure is None, response.failure
-        # The harness is seeded with the override and reads it again from the activation, in place of the row's 300.
+        # The snapshot resolves the task's 300 s to the override, so the seed carries the row's limit.
         assert server.server_client.seed_bodies()[0]["agent_timeout_sec"] == 14400.0
         assert self._activation_metadata(server) == [{"agent_timeout_sec": "14400.0"}]
         # The result records the limit the episode ran with.
         assert response.result.responses_create_params.metadata == {"agent_timeout_sec": "14400.0"}
 
+    async def test_a_row_prepared_without_it_is_refused_at_seed(self, tmp_path, monkeypatch):
+        server, task, _, created = make_server(tmp_path, monkeypatch, agent_timeout_sec_override=14400)
+
+        response = await server.run_request(self._request(task))
+
+        assert response.failure.stage == "seed" and response.failure.terminal
+        assert "agent_timeout_sec=300.0, not agent_timeout_sec_override=14400" in response.failure.failure_reason
+        assert created == [] and server.server_client.calls == []
+
     def test_the_episode_budget_and_sandbox_lifetime_count_it(self, tmp_path, monkeypatch):
         server, task, _, _ = make_server(tmp_path, monkeypatch, agent_timeout_sec_override=14400)
         config = server.config
+        task = server._snapshot_task(task.path, task.digest)
 
         after_seed = config.harness_setup_allowance_s + 14400 + 120 + config.verifier_grace_s
         assert server._post_seed_budget_s(task) == pytest.approx(after_seed)
@@ -769,7 +792,7 @@ class TestAgentTimeoutOverride:
             tmp_path, monkeypatch, agent_timeout_sec_override=20000, default_episode_timeout_seconds=21300
         )
 
-        response = await server.run_request(self._request(task))
+        response = await server.run_request(self._request(task, "20000.0"))
 
         assert response.failure.stage == "seed" and response.failure.terminal
         assert "raise default_episode_timeout_seconds to at least 21350" in response.failure.failure_reason

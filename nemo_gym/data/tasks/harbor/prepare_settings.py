@@ -9,6 +9,7 @@ and the caller's overrides on top. Each caller hands the readers a `SettingsSour
 about which key a setting comes from or what an unset or malformed one means.
 """
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -51,6 +52,10 @@ SANDBOX_PROVIDER_OPTIONS_KEY = f"{HARBOR_SERVER_KEY}.sandbox_provider_options"
 COMPOSE_OVERLAY_KEY = f"{HARBOR_SERVER_KEY}.compose_overlay"
 
 
+# One agent time limit for every task, read at prepare so each row carries the limit the server resolves at seed.
+AGENT_TIMEOUT_OVERRIDE_KEY = f"{HARBOR_SERVER_KEY}.agent_timeout_sec_override"
+
+
 # The sandbox provider block's image credentials (OpenSandbox's `images.auth`: image prefix to username and
 # password), the one place a deployment names registry credentials; prepare reads private images with the same.
 SANDBOX_IMAGES_AUTH_KEY = "images.auth"
@@ -90,7 +95,7 @@ def command_line_source(overrides: list[str], sandbox: str | None) -> SettingsSo
 def preparation_settings(source: SettingsSource) -> dict[str, Any]:
     """The keyword arguments of :func:`~nemo_gym.data.tasks.harbor.prepare.prepare_target` that the configuration
     decides: the `builds:` block, the sandbox providers and what they can apply or mount, the registry credentials,
-    and the Compose overlay.
+    the Compose overlay and the agent time limit override.
 
     `gym eval run`, `gym eval prepare`, `gym dataset validate` and the in-process API prepare a target with the same
     settings, so each passes these along with what is its own (selection, output folder, rows file, agent).
@@ -106,6 +111,7 @@ def preparation_settings(source: SettingsSource) -> dict[str, Any]:
         "gpu_shared_storage": gpu_shared_storage(source),
         "compose_overlay": compose_overlay(source),
         "registry_credentials": registry_credentials(source),
+        "agent_timeout_sec_override": agent_timeout_sec_override(source),
     }
 
 
@@ -183,6 +189,17 @@ def compose_overlay(source: SettingsSource) -> HarborComposeOverlay | None:
     except ValidationError as exc:
         raise ValueError(f"`{COMPOSE_OVERLAY_KEY}`: {exc}") from exc
     return overlay if overlay.configured else None
+
+
+def agent_timeout_sec_override(source: SettingsSource) -> float | None:
+    """The environment server's `agent_timeout_sec_override` in seconds, or None when unset; a value the server would
+    refuse (not a positive, finite number) is a :class:`ValueError` naming the key."""
+    value = source.select(AGENT_TIMEOUT_OVERRIDE_KEY)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"`{AGENT_TIMEOUT_OVERRIDE_KEY}` must be a positive number of seconds; got {value!r}")
+    return float(value)
 
 
 def block_volume_sources(source: SettingsSource, block: str) -> dict[str, str] | None:

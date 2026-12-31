@@ -57,8 +57,8 @@ harness's `report_agent_sandbox_oom`, and the row scores 0 with `failure_kind: p
 or masked. See the [`harbor` environment server](../../environment_servers/harbor/README.md#what-it-does).
 
 To run every task with one agent budget instead, as some published Terminal-Bench 2.1 results do, set the server's
-`agent_timeout_sec_override` and raise the harness's own limit and the episode bound with it. For six hours with
-Terminus 2:
+`agent_timeout_sec_override` (Harbor's `agent.override_timeout_sec`, which takes precedence over each step's and the
+task's own limit) and raise the harness's own limit and the episode bound with it. For six hours with Terminus 2:
 
 ```bash
 ++harbor_environment_server.environment_servers.harbor.agent_timeout_sec_override=21600 \
@@ -69,9 +69,10 @@ Terminus 2:
 The episode bound has to hold a sandbox start (900 seconds), the harness setup (300), the agent budget, and the
 task's verifier with its 30-second grace; 36,000 leaves 13,170 seconds for the verifier. The server refuses a bound
 that cannot hold the rest at startup, and a task whose verifier does not fit at seed, with the bound it needs.
-Report the budget with the score. Each result's `responses_create_params.metadata.agent_timeout_sec` records the
-requested budget. The harness can cap it. With an explicit override, resume rejects a change to the harness limit
-that would change the effective budget.
+Prepare resolves the override into every task's `timeout_sec` before writing the rows, and the server resolves the
+task it serves the same way, so each row's `responses_create_params.metadata.agent_timeout_sec` (copied into its
+result) is the requested budget, and a resume with a different override is refused as changed inputs. The harness
+can still cap it with its own limit. Report the budget with the score.
 
 ### Tasks the resources server repairs
 

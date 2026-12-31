@@ -2180,6 +2180,51 @@ class TestCli:
         assert [t.task_id for t in prepared.tasks] == ["a"]
         assert prepared.skipped == {}
 
+    def test_prepare_resolves_the_agent_time_limit_override_into_every_row(self, tmp_path):
+        # Harbor's precedence: the override, then a step's own `[steps.agent].timeout_sec`, then the task's.
+        folder = tmp_path / "ds"
+        write_task(folder / "a")
+        write_multi_step_task(folder / "m")
+
+        def limits(prepared) -> list[list[str]]:
+            """Each row's `metadata.agent_timeout_sec`, per turn, in task order (a, then m)."""
+            inputs = [json.loads(line)["task_input"] for line in prepared.rows_path.read_text().splitlines()]
+            return [
+                [
+                    params["metadata"]["agent_timeout_sec"]
+                    for params in [turn["responses_create_params"] for turn in task_input.get("turns", [])]
+                    or [task_input["responses_create_params"]]
+                ]
+                for task_input in inputs
+            ]
+
+        own = prepare_target(str(folder), output_root=tmp_path / "own")
+        assert limits(own) == [["120.0"], ["2400.0", "120.0"]]
+        override = prepare_target(str(folder), output_root=tmp_path / "override", agent_timeout_sec_override=21600)
+        assert limits(override) == [["21600.0"], ["21600.0", "21600.0"]]
+        assert [task.config.agent.timeout_sec for task in override.tasks] == [21600.0, 21600.0]
+        # The task folders and their digests are the same either way: only the rows' limits differ.
+        assert [task.digest for task in override.tasks] == [task.digest for task in own.tasks]
+
+    def test_prepare_reads_the_override_from_the_environment_servers_setting(self):
+        from nemo_gym.data.tasks.harbor.prepare_settings import (
+            AGENT_TIMEOUT_OVERRIDE_KEY,
+            agent_timeout_sec_override,
+            command_line_source,
+        )
+
+        assert (
+            AGENT_TIMEOUT_OVERRIDE_KEY
+            == "harbor_environment_server.environment_servers.harbor.agent_timeout_sec_override"
+        )
+        assert agent_timeout_sec_override(command_line_source([], None)) is None
+        assert (
+            agent_timeout_sec_override(command_line_source([f"++{AGENT_TIMEOUT_OVERRIDE_KEY}=21600"], None)) == 21600
+        )
+        for bad in ("0", "-1", "soon", "true"):
+            with pytest.raises(ValueError, match="must be a positive number of seconds"):
+                agent_timeout_sec_override(command_line_source([f"++{AGENT_TIMEOUT_OVERRIDE_KEY}={bad}"], None))
+
     def test_prepare_records_base_images_before_loading_and_resolves_the_dockerfiles(self, tmp_path, capsys):
         folder = tmp_path / "ds"
         write_task(folder / "a")

@@ -345,6 +345,45 @@ async def test_a_subclass_config_default_reaches_the_sandboxed_loop() -> None:
     assert agent._new_session_state(_seed(sandbox_access=ACCESS)).request.sandbox_access == ACCESS
 
 
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({"agent_timeout_sec": "600.0"}, 600.0),
+        ({"agent_timeout_sec": "21600.0", "baseline_model": "m"}, 10800.0),
+        (None, 10800.0),
+    ],
+)
+async def test_the_sandboxed_loop_runs_under_the_tasks_agent_budget(metadata, expected) -> None:
+    # The task's `metadata.agent_timeout_sec`, capped by `sandbox_runner_timeout_seconds`, bounds the loop; without
+    # one the agent's own limit does.
+    agent = SimpleAgent(config=_config(sandbox_runner_timeout_seconds=10800), server_client=_client(1))
+    loop = _LoopInProcess()
+    state = SimpleAgentSessionState(
+        request=_seed(sandbox_access=ACCESS),
+        tool_access=None,
+        resources_cookies=None,
+        sandbox_loop=loop,
+        model_server_endpoint=("127.0.0.1", 1),
+    )
+    timeouts: list[float] = []
+
+    async def run(payload: dict[str, Any], *, timeout: float, close_timeout: float) -> dict[str, Any]:
+        timeouts.append(timeout)
+        return {
+            "response": _reply("done"),
+            "trajectory": None,
+            "model_server_cookies": {},
+            "resources_server_cookies": None,
+        }
+
+    loop.run = run  # type: ignore[method-assign]
+    await agent._create_session_episode(
+        state, NeMoGymResponseCreateParamsNonStreaming(input="hi", metadata=metadata), **_loop_arguments()
+    )
+
+    assert timeouts == [expected]
+
+
 async def test_the_runner_unpacked_from_the_harness_archive_runs_the_loop(tmp_path: Path) -> None:
     """The archive holds everything the loop imports: the runner runs from it alone, as in the sandbox."""
     sandbox_module._harness_bytes.cache_clear()

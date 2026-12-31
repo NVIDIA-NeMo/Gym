@@ -1524,6 +1524,7 @@ class TestSandboxProviderAtPrepare:
             monkeypatch.setattr(f"{settings}.{reader}", lambda source: None)
         monkeypatch.setattr(f"{settings}.compose_overlay", lambda source: None)
         monkeypatch.setattr(f"{settings}.registry_credentials", lambda source: {})
+        monkeypatch.setattr(f"{settings}.agent_timeout_sec_override", lambda source: None)
         monkeypatch.setattr(cli_eval, "pairing_override_from_overrides", lambda overrides: False)
         # The rows file is scoped to the agent, so the stub has to name one.
         monkeypatch.setattr(
