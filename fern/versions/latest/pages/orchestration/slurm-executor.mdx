@@ -20,8 +20,9 @@ The Slurm executor is the only executor today. It targets clusters with [Pyxis](
 3. Render one script per benchmark and stage it locally, in a temporary directory, with its `logs/` and `artifacts/` directories.
 4. Open the connection and check that every mount source path exists (see [Troubleshooting](/orchestration/troubleshooting#a-mount-source-does-not-exist)).
 5. Copy the staged tree to `<job.output_path>/<gym_job_id>/`. Over SSH this is `rsync -az --delete`; locally, an existing target directory is replaced.
-6. Run one `sbatch --parsable` per benchmark in a single shell session, each reporting its own benchmark name, exit status, and output, so one failure cannot shift later benchmarks onto the wrong job ID.
-7. Build the record and [persist it](/orchestration/job-records).
+6. Write `resolved-config.yaml` and [the record](/orchestration/job-records), still without job IDs, so the submission can be found even if Slurm's reply is lost.
+7. Run one `sbatch --parsable` per benchmark in a single shell session, each reporting its own benchmark name, exit status, and output, so one failure cannot shift later benchmarks onto the wrong job ID.
+8. Add each job ID or error to the record and write it again.
 
 A benchmark whose `sbatch` fails is recorded with its error and no job ID. The others are unaffected.
 
@@ -41,6 +42,7 @@ A benchmark whose `sbatch` fails is recorded with its error and no job ID. The o
     │   └── rollouts.jsonl       # plus the sibling files gym eval run writes
     ├── model-calls/             # captured model calls (observability on by default)
     ├── otel/                    # collector.yaml and exported *.jsonl, when the collector is on
+    ├── .gym_submitted_job       # what sbatch answered
     └── .gym_*                   # resume bookkeeping, when resumable
 ```
 

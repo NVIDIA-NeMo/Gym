@@ -62,9 +62,10 @@ def agent(monkeypatch):
         server_client=MagicMock(spec=ServerClient, global_config_dict={}),
     )
 
-    def resolve_model_base_url(*args, trained=True):
+    def resolve_model_base_url(*args, trained=True, agent_instance=None):
         # As in a run that carries sampling values: a role the framework does not train gets null.
-        return f"http://model:8000/ng-rollout/episode-a1{'' if trained else '/ng-sampling/null'}/v1"
+        prefix = f"/ng-agent-instance/{agent_instance}" if agent_instance else ""
+        return f"http://model:8000/ng-rollout/episode-a1{prefix}{'' if trained else '/ng-sampling/null'}/v1"
 
     monkeypatch.setattr(HermesAgent, "resolve_model_base_url", resolve_model_base_url)
     return result
@@ -1096,9 +1097,11 @@ async def test_exec_reads_final_output_after_confirmed_cleanup(agent, state, out
     assert state.session.cleanup is not None and state.session.cleanup["cleanup_confirmed"] is True
     agent.server_client.post.assert_not_called()
     payload = state.upload_json.await_args.args[1]
-    assert payload["model_base_url"] == "http://model:8000/ng-rollout/episode-a1/v1"
+    instance = agent.session_agent_instance("hermes", payload["agent_session_id"])
+    prefix = f"http://model:8000/ng-rollout/episode-a1/ng-agent-instance/{instance}"
+    assert payload["model_base_url"] == f"{prefix}/v1"
     # Compression is a side call no training framework trains, so it keeps its own sampling.
-    assert payload["compression_model_base_url"] == "http://model:8000/ng-rollout/episode-a1/ng-sampling/null/v1"
+    assert payload["compression_model_base_url"] == f"{prefix}/ng-sampling/null/v1"
 
 
 @pytest.mark.parametrize(

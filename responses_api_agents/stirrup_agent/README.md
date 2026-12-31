@@ -156,11 +156,9 @@ stirrup_agent:
 - The response's output items keep each image the model was sent, viewed or in the task's input, as an `input_image`
   part with the data URL of the PNG the model got.
 
-Gym's ATIF converter (`nemo_gym/trajectory/atif_export.py`) takes text content only, so a run with an image in its
-transcript is not graded where the transcript goes to ATIF: the `harbor` environment server masks the turn as
-`harbor:trajectory_export_failed` instead of running the task's verifier, the `reward_hacking_judge` resources server
-masks its verdict, and `gym eval export atif` fails on the rollout. Use `view_image` where a resources server grades
-the response or the sandbox's state, not on Harbor task folders.
+The `harbor` environment server and `gym eval export atif` save each inline image as a PNG beside the ATIF
+trajectory and reference it by relative path. The `reward_hacking_judge` resources server exports without image
+files, so it masks its verdict when the transcript contains an inline image.
 
 ## Dynamic `max_completion_tokens` sizing
 

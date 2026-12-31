@@ -36,7 +36,10 @@ from nemo_gym.orchestration.executors.otel import (
     validate_destination,
 )
 from nemo_gym.orchestration.executors.slurm.resume_script import (
+    JOB_CHAIN_NAME,
     RESUBMIT_LOCK_NAME,
+    SUBMITTED_JOB_NAME,
+    SUBMITTING_NAME,
     _walltime_to_seconds,
 )
 
@@ -110,8 +113,34 @@ _VALID_BENCHMARK_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 # whitespace-delimited token is checked against this, not the whole line.
 _JOB_ID_RE = re.compile(r"^\d+(;\S+)?$")
 
+# The same phrase introduces both refusals and transport errors. Only text after it describes the failure.
+# Keep this expression compatible with Python and grep -E in the resubmit shell.
+_SBATCH_FAILURE = "Batch job submission failed"
+_SBATCH_TRANSPORT_ERROR = (
+    _SBATCH_FAILURE + ".*(timed out|unable to contact|socket|zero bytes|connection|not connected|broken pipe)"
+)
+_UNCONFIRMED = "sbatch did not confirm submission: "
+
 # Held by `gym eval resubmit` from its scheduler check to its sbatch, so two resubmits cannot both queue a job.
 _RESUBMIT_LOCK = RESUBMIT_LOCK_NAME
+
+# Status and resubmit must agree on the last accepted id, even after a later refusal. Parse the last
+# word before the optional cluster suffix in bash, since status may cover hundreds of job directories.
+_READ_SBATCH_ANSWERS = (
+    "_gym_read_answers() {",
+    '  submitted=""; answer=""; after=""',
+    '  while IFS= read -r _line || [ -n "$_line" ]; do',
+    '    _previous=""',
+    '    if [[ $_line =~ ^after=([0-9]+)" " ]]; then _previous=${BASH_REMATCH[1]}; _line=${_line#* }; fi',
+    "    answer=$_line",
+    "    [[ $_line == *:0 ]] || continue",
+    '    _id=${_line%:0}; _id=${_id%"${_id##*[![:space:]]}"}; _id=${_id##*[[:space:]]}',
+    "    if [[ $_id =~ ^([0-9]+)(\\;[^[:space:]]+)?$ ]]; then",
+    '      submitted="$submitted,${BASH_REMATCH[1]}"; after=$_previous',
+    "    fi",
+    f'  done 2>/dev/null < "$1/{SUBMITTED_JOB_NAME}" || true',
+    "}",
+)
 
 
 def _chain_live_check(chain: list[str], live_error: str) -> list[str]:
@@ -139,23 +168,52 @@ def _chain_live_check(chain: list[str], live_error: str) -> list[str]:
     ]
 
 
-def _sbatch_command(benchmark: str, script: Path) -> str:
+def _sbatch_command(benchmark: str, script: Path, *, keep_answer: bool = False) -> str:
     """One `sbatch` that reports its own benchmark, exit status and output.
 
     `rc` is captured immediately: `$?` after the `tr` pipeline would be *tr's*
     status, which is zero however badly sbatch failed. `tr` flattens sbatch's
     multi-line error messages so the whole result stays on one marker line.
+
+    `keep_answer` also adds the output and exit status to a file beside the script, for a submitter that is gone before
+    it reads the marker. They are saved first: with nobody reading, printing the marker ends the shell. The job may be
+    queued by then, so a failed write is ignored.
     """
     if not _VALID_BENCHMARK_NAME.match(benchmark):
         raise ValueError(
             f"Invalid benchmark name {benchmark!r}: names must match {_VALID_BENCHMARK_NAME.pattern} "
             "so they can be reported back from the submit script."
         )
+    before = save = ""
+    if keep_answer:
+        # A job may start before sbatch returns. Capture the last started job before asking, so a later
+        # reader can place even an unstarted submission relative to the chain, across job id rollover.
+        chain = shlex.quote(str(script.with_name(JOB_CHAIN_NAME)))
+        kept = shlex.quote(str(script.with_name(SUBMITTED_JOB_NAME)))
+        before = f'previous=""; if [ -s {chain} ]; then previous=$(tail -n 1 {chain}) || previous=""; fi; '
+        save = f'echo "${{previous:+after=$previous }}$out:$rc" 2>/dev/null >> {kept} || true; '
     return (
-        f"out=$(sbatch --parsable {shlex.quote(str(script))} 2>&1); rc=$?; "
-        "out=$(echo \"$out\" | tr '\\n' ' '); "
-        f'echo "{_MARKER}{benchmark}:$rc:$out"'
+        before
+        # A job that inherits PWD keeps the symlinked path, while the first job of the run resolved it.
+        + f"out=$(env -u PWD sbatch --parsable {shlex.quote(str(script))} 2>&1); rc=$?; "
+        "out=$(echo \"$out\" | tr '\\n' ' '); " + save + f'echo "{_MARKER}{benchmark}:$rc:$out"'
     )
+
+
+def _submit_commands(scripts: dict[str, Path]) -> list[str]:
+    """One `sbatch` per benchmark, with a marker in each job directory until its `sbatch` has answered.
+
+    The markers arrive with the scripts, before the record is visible. A job may start before `sbatch` answers,
+    so only resubmit checks them. The exit trap also clears the markers of benchmarks the shell never reached.
+
+    In braces, bash reads every line before it runs one: a connection dropped while sending queues nothing, instead of
+    queueing a job whose answer is not kept.
+    """
+    markers = [shlex.quote(str(script.with_name(SUBMITTING_NAME))) for script in scripts.values()]
+    lines = ["{", f"trap {shlex.quote('rm -f ' + ' '.join(markers))} EXIT"]
+    for (benchmark, script), marker in zip(scripts.items(), markers, strict=True):
+        lines += [_sbatch_command(benchmark, script, keep_answer=True), f"rm -f {marker} || true"]
+    return [*lines, "}"]
 
 
 def _parse_sbatch_results(output: str) -> dict[str, tuple[str | None, str | None]]:
@@ -174,14 +232,34 @@ def _parse_sbatch_results(output: str) -> dict[str, tuple[str | None, str | None
                 # A federated sbatch answers "jobid;cluster"; the ledger wants the id.
                 results[benchmark] = (candidate.split(";")[0], None)
             else:
-                # Exit 0 but the last token isn't an id: no output at all, or a
-                # warning with nothing that looks like a job id after it. Either
-                # way there is no id to trust, so this is a failure, not a
-                # success with garbage (or an empty string) in job_id.
-                results[benchmark] = (None, payload or "sbatch exited 0 with no output")
+                # Exit 0 with no usable id is no evidence that the job was refused.
+                results[benchmark] = (None, _UNCONFIRMED + (payload or "exit 0 with no output"))
+        elif not status.isdigit() or int(status) >= 128:
+            # A signal may have killed sbatch after the controller accepted the job.
+            results[benchmark] = (None, _UNCONFIRMED + (payload or f"sbatch exited {status}"))
         else:
             results[benchmark] = (None, payload or f"sbatch exited {status}")
     return results
+
+
+def is_sbatch_unanswered(output: str) -> bool:
+    """Whether a recorded error leaves open the possibility that Slurm queued the job."""
+    return output.startswith(_UNCONFIRMED) or re.search(_SBATCH_TRANSPORT_ERROR, output, re.IGNORECASE) is not None
+
+
+def is_sbatch_refusal(status: str, output: str) -> bool:
+    """Whether sbatch said that it queued nothing, rather than that it could not find out."""
+    if not status.isdecimal() or not 0 < int(status) < 128:
+        return False
+    return _SBATCH_FAILURE in output and not is_sbatch_unanswered(output)
+
+
+def _sbatch_refusal_check() -> str:
+    """Test the same refusal under the resubmit lock, before checking that the queue is empty."""
+    return (
+        f'[[ $rc -gt 0 && $rc -lt 128 && $out == *"{_SBATCH_FAILURE}"* ]] '
+        f'&& ! grep -qiE {shlex.quote(_SBATCH_TRANSPORT_ERROR)} <<< "$out"'
+    )
 
 
 def _submission_env_exports(compute: SlurmComputeConfig) -> list[str]:
