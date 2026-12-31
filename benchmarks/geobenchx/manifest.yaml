@@ -1,0 +1,51 @@
+name: geobenchx
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: other
+description: GeoBenchX, 202 multistep geospatial tool-calling tasks (GIS data loading, merging,
+  spatial operations, maps) scored by the deterministic reference-solution matcher.
+modality:
+- text
+licensing: unknown
+authors:
+- Varvara Krechetova
+- Denis Kochedykov
+maintainers:
+- patdevinwilson
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/tool_calling
+- planning_and_autonomy
+- data_analysis/data_visualization
+domains:
+- geography
+- earth_environmental_science
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: allowlist
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+resources_server: geobenchx
+agent_server: simple_agent
+datasets:
+- name: geobenchx
+  type: benchmark
+  jsonl_fpath: benchmarks/geobenchx/data/geobenchx_benchmark.jsonl
+  prepare_script: benchmarks/geobenchx/prepare.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: test
+prompt_source: prepared
+adopted_from:
+  source: https://github.com/Solirinai/GeoBenchX
+  ref: 0edf6109ea5dca3e70fdfe081d39c9ccd0f832fb  # pragma: allowlist secret
+  reconciled: '2026-12-03'
+lifecycle: active
