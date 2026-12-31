@@ -1181,7 +1181,7 @@ def test_script_switches_on_gym_lens_telemetry_toward_the_collector():
     # The endpoint is the job's own collector port, which job.sh exports for every step.
     assert "OTEL_EXPORTER_OTLP_ENDPOINT=" not in line
     assert "OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf" in line
-    assert _sync_extras(script) == " --extra telemetry --extra ray"
+    assert _sync_extras(script) == " --extra telemetry --extra sandbox --extra ray"
 
 
 def test_script_installs_the_sdk_of_a_configured_exporter():
@@ -1191,13 +1191,16 @@ def test_script_installs_the_sdk_of_a_configured_exporter():
         "mlflow_run_name": "run",
     }
     driver = {**_DRIVER_WITH_INSTALL, "benchmarks": {"scicode": {"run": run}}}
-    assert _sync_extras(_script(_config(driver=driver))) == " --extra telemetry --extra mlflow --extra ray"
+    assert (
+        _sync_extras(_script(_config(driver=driver)))
+        == " --extra telemetry --extra mlflow --extra sandbox --extra ray"
+    )
 
 
 def test_script_skips_the_sdk_of_a_partly_configured_exporter():
     # A tracking URI alone (a registry lookup) opens no exporter, so needs no SDK.
     driver = {**_DRIVER_WITH_INSTALL, "benchmarks": {"scicode": {"run": {"mlflow_tracking_uri": "https://x"}}}}
-    assert _sync_extras(_script(_config(driver=driver))) == " --extra telemetry --extra ray"
+    assert _sync_extras(_script(_config(driver=driver))) == " --extra telemetry --extra sandbox --extra ray"
 
 
 @pytest.mark.parametrize("section", ["prepare", "run"])
@@ -1206,7 +1209,7 @@ def test_script_installs_mlflow_for_gitlab_dataset_storage(section):
     creds = {"mlflow_tracking_uri": "https://gitlab.example", "mlflow_tracking_token": "token"}
     driver = {**_DRIVER_WITH_INSTALL, "benchmarks": {"scicode": {section: creds}}}
     script = _script(_config(driver=driver))
-    assert _sync_extras(script) == " --extra telemetry --extra mlflow --extra ray"
+    assert _sync_extras(script) == " --extra telemetry --extra mlflow --extra sandbox --extra ray"
     assert "uv pip install" not in script
 
 
@@ -1219,7 +1222,7 @@ def test_script_installs_mlflow_once_for_an_exporter_and_gitlab_storage():
     }
     driver = {**_DRIVER_WITH_INSTALL, "benchmarks": {"scicode": {"prepare": run, "run": run}}}
     script = _script(_config(driver=driver))
-    assert _sync_extras(script) == " --extra telemetry --extra mlflow --extra ray"
+    assert _sync_extras(script) == " --extra telemetry --extra mlflow --extra sandbox --extra ray"
     assert script.count("--extra mlflow") == 1
     assert "uv pip install" not in script
 
@@ -1383,7 +1386,7 @@ def test_gym_telemetry_off_keeps_the_collector_and_skips_lens():
     script = _script(_config(otel={"gym_telemetry": False}, driver=_DRIVER_WITH_INSTALL))
     assert "--output=logs/otel_collector-$SLURM_JOB_ID.log" in script
     assert "NEMO_GYM_OTEL_ENABLED" not in script
-    assert _sync_extras(script) == " --extra ray"
+    assert _sync_extras(script) == " --extra sandbox --extra ray"
 
 
 def test_submit_without_a_token_stages_and_persists_local_only_collection(tmp_path, monkeypatch, caplog):
@@ -1464,7 +1467,7 @@ def test_submit_stages_the_collector_config_and_exports_the_token_only_to_the_sh
 
     commands = conn.commands[0]
     assert commands[0] == "export OTEL_TOKEN=secret-token"
-    assert commands[1].startswith("out=$(env -u PWD sbatch --parsable ")
+    assert sum(command.count("out=$(env -u PWD sbatch --parsable ") for command in commands[1:]) == 1
 
 
 def test_submit_without_otel_neither_stages_nor_exports(tmp_path, monkeypatch):

@@ -120,9 +120,11 @@ Session install/close timeouts default to 600/60 seconds.
   a stopped run's history.
 - `env`: extra env vars for the subprocess (e.g. provider API keys)
 - `openclaw_config`: deep-merged into the generated `openclaw.json` for local calls only.
-- `openclaw_version`: exact OpenClaw release or `"latest"`, resolved once at Gym startup.
+- `openclaw_version`: exact OpenClaw release, `"latest"` or a [full commit SHA](../../fern/versions/latest/pages/evaluation/harness.mdx#test-a-commit-before-release).
+  For a fork, set `openclaw_repo` to its GitHub HTTPS URL. Commits use [runtime upload](#upload-the-runtime-from-the-agent-server-host)
+  and require `sha256sum` in the sandbox and an unset `sandbox_runtime_dir`.
   A training row requesting `max` reasoning effort requires OpenClaw 2026.9.5 or later.
-  Wrapped agents accept the setting under `agent_kwargs`. The concrete version reaches the task installer.
+  Wrapped agents accept release settings under `agent_kwargs`. The concrete version reaches the task installer.
   The host installer honors `OPENCLAW_VERSION` and falls back to `setup_openclaw.DEFAULT_OPENCLAW_VERSION`.
   An already-installed `openclaw` is only
   reused when `openclaw --version` reports exactly the resolved version; anything else
@@ -268,7 +270,7 @@ openclaw_agent:
       sandbox_runtime_upload: true
 ```
 
-It is off by default, and the in-sandbox installer stays the default. With it on, installing needs only Bash,
+For releases it is off by default. With it on, installing a release needs only Bash,
 `tar` and `gzip` in the sandbox, and a `/tmp` its user can write: no `curl`, no network, no root and no package
 manager. Running is another matter: the image must hold the shared libraries the official Node.js build links to,
 such as `libstdc++.so.6`, as it must for the in-sandbox installer. Setup cannot add them.

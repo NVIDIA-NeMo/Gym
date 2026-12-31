@@ -142,6 +142,9 @@ def staged(sandbox) -> dict:
 
 
 class Sandbox:
+    provider_name = "test"
+    sandbox_id = "resources-owned"
+
     def __init__(self):
         self.files = {}
         self.result = {
@@ -442,7 +445,7 @@ def test_direct_run_without_resources_rejected_before_execution(setup):
     agent.server_client.post.assert_not_called()
 
 
-@pytest.mark.parametrize("option", ["no-sandbox", "required-tool", "no-model", "unpinned", "openclaw_config"])
+@pytest.mark.parametrize("option", ["no-sandbox", "required-tool", "no-model", "latest", "a" * 40, "openclaw_config"])
 def test_unsupported_seed_rejected_before_connection(setup, option):
     agent, sandbox = setup
     body = seed().model_dump(mode="json")
@@ -450,8 +453,8 @@ def test_unsupported_seed_rejected_before_connection(setup, option):
         body["sandbox_access"] = None
     elif option == "no-model":
         agent.config.model_server = None
-    elif option == "unpinned":
-        agent.config.openclaw_version = "latest"
+    elif option in ("latest", "a" * 40):
+        agent.config.openclaw_version = option
     elif option == "openclaw_config":
         agent.config.openclaw_version = "2026.11.5"
         agent.config.openclaw_config = {"agents": {"defaults": {"compaction": {"enabled": False}}}}
@@ -2502,7 +2505,7 @@ def test_uploaded_runtime_is_published_then_checked_instead_of_installed_in_the_
         _, created = seed_owned(agent, sandbox, owned_seed_with_search_grant(), failure_reports=True)
 
     upload.assert_awaited_once_with(
-        sandbox, runtime_dir=_UPLOADED_RUNTIME, openclaw_version="2026.6.11", timeout_s=600
+        sandbox, runtime_dir=_UPLOADED_RUNTIME, openclaw_version="2026.6.11", timeout_s=600, harness_build=None
     )
     commands = [call.args[0] for call in sandbox.exec.await_args_list]
     # Nothing is downloaded inside the sandbox.

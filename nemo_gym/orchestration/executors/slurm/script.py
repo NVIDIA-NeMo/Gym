@@ -1660,6 +1660,8 @@ def build_sbatch_script(
             + export_install_extras(list(exports))
             + gitlab_storage_extras(benchmark.prepare)
             + gitlab_storage_extras(benchmark.run)
+            # The driver builds pinned harnesses even when the pin is only in a benchmark config.
+            + ("sandbox",)
         )
     )
     if export_tail is not None:
@@ -1734,7 +1736,7 @@ def build_sbatch_script(
             f"--no-container-mount-home{driver_mounts_flag} --account={shlex.quote(compute.account)} "
             f"--container-image={shlex.quote(config.driver.container)} {admission_entrypoint}"
         )
-        resume_prologue = render_resume_prologue(resume, admission_command=admission_command)
+        resume_prologue = render_resume_prologue(resume, admission_command=admission_command, exports=tuple(exports))
 
     # Every service step but the collector, whose loss costs telemetry, not the run.
     watched = [
