@@ -15,22 +15,13 @@
 
 import re
 import shlex
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 from nemo_gym.config.global_config import ABSOLUTE_IP_ROUTE_FALLBACK_KEY_NAME, FORWARD_CONFIGURATION_REFUSALS_KEY_NAME
 from nemo_gym.data.tasks.harbor.prepare import HARBOR_OUTPUT_ROOT_KEY
+from nemo_gym.orchestration.api import iter_run_overrides
 from nemo_gym.utils.text import hydra_literal
-
-
-def iter_run_overrides(run: Mapping[str, object], prefix: str = "") -> Iterator[tuple[str, object]]:
-    """Yield every override as a dotted path and raw value, including repeated paths."""
-    for key, value in run.items():
-        full_key = f"{prefix}.{key}" if prefix else key
-        if isinstance(value, dict):
-            yield from iter_run_overrides(value, full_key)
-        else:
-            yield full_key, value
 
 
 def flatten_run_args(run: dict[str, Any], prefix: str = "") -> list[str]:

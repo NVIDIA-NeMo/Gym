@@ -18,6 +18,7 @@ import os
 import re
 import shlex
 import warnings
+from collections.abc import Iterator, Mapping
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -38,7 +39,6 @@ from pydantic import (
 
 from nemo_gym.config.secret_utils import MASKED_VALUE, mask_url_passwords
 from nemo_gym.orchestration.executors.script_templates import bash_var
-from nemo_gym.orchestration.executors.utils import iter_run_overrides
 
 
 # Reject unknown fields on all config models so typos in YAML surface immediately.
@@ -597,6 +597,16 @@ class ReverifyStepConfig(_StrictModel):
     config: list[str] = Field(min_length=1)
     # Hydra overrides for `gym eval reverify`, flattened to +key=value tokens.
     overrides: dict[str, Any] = {}
+
+
+def iter_run_overrides(run: Mapping[str, object], prefix: str = "") -> Iterator[tuple[str, object]]:
+    """Yield every override as a dotted path and raw value, including repeated paths."""
+    for key, value in run.items():
+        full_key = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            yield from iter_run_overrides(value, full_key)
+        else:
+            yield full_key, value
 
 
 class BenchmarkRunConfig(_StrictModel):
