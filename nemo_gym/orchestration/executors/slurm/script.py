@@ -1351,19 +1351,21 @@ def planned_directories(config: SubmitConfig, benchmark_name: str, remote_bench_
     }
 
 
+# Set to 1 for the driver of a job that only has exports to finish.
+EXPORTS_ONLY_ENV = "GYM_EXPORTS_ONLY"
+
 # Set for each reverify step: the run's rollouts file, so a resources server can read what /verify is not sent
 # (the saved rewards, for instance) from its config with ${oc.env:NEMO_GYM_REVERIFY_SOURCE_ROLLOUTS}.
 REVERIFY_SOURCE_ROLLOUTS_ENV = "NEMO_GYM_REVERIFY_SOURCE_ROLLOUTS"
 
 
-def reverify_steps(benchmark: BenchmarkRunConfig, remote_bench_dir: Path) -> list[tuple[str, str, str]]:
-    """(step name, shell-quoted output path, command) for each reverify step of a benchmark."""
+def reverify_steps(benchmark: BenchmarkRunConfig, remote_bench_dir: Path) -> list[tuple[str, str]]:
+    """(step name, command) for each reverify step of a benchmark."""
     artifacts = remote_bench_dir / ARTIFACTS_DIRNAME
     rollouts = shlex.quote(str(artifacts / ROLLOUTS_FILENAME))
     inputs = shlex.quote(str(artifacts / "rollouts_materialized_inputs.jsonl"))
     steps = []
     for name, step in benchmark.reverify.items():
-        output = shlex.quote(str(artifacts / f"rollouts_{name}.jsonl"))
         command = " ".join(
             [
                 f"{REVERIFY_SOURCE_ROLLOUTS_ENV}={rollouts}",
@@ -1371,12 +1373,29 @@ def reverify_steps(benchmark: BenchmarkRunConfig, remote_bench_dir: Path) -> lis
                 *(f"--config {shlex.quote(path)}" for path in step.config),
                 f"--inputs {inputs}",
                 f"--rollouts {rollouts}",
-                f"--output {output}",
+                f"--output {shlex.quote(str(artifacts / f'rollouts_{name}.jsonl'))}",
                 *flatten_export_args(step.overrides),
             ]
         )
-        steps.append((name, output, command))
+        steps.append((name, command))
     return steps
+
+
+def _reverify_services(config: SubmitConfig, benchmark: BenchmarkRunConfig, remote_bench_dir: Path) -> set[str]:
+    """The deployed services the reverify steps of a benchmark may call: any that can serve their judge.
+
+    A step does not run the policy again, so the policy's own services count only when a step names the policy's port
+    in its settings, to judge with the policy model.
+    """
+    if not benchmark.reverify:
+        return set()
+    policy = config.driver.policy_model
+    service = config.services.get(policy or "")
+    commands = [command for _, command in reverify_steps(benchmark, remote_bench_dir)]
+    if service is None or any(re.search(rf"\b{service.port}\b", command) for command in commands):
+        return set(config.deployed_services)
+    tiers = service.tiers(policy) if isinstance(service, VllmPDServiceConfig) else {}
+    return set(config.deployed_services) - {policy, *tiers}
 
 
 def _command_env(benchmark: BenchmarkRunConfig, remote_bench_dir: Path) -> dict[str, str]:
@@ -1486,6 +1505,17 @@ def build_sbatch_script(
         if block
     )
 
+    exports = effective_exports(config, benchmark_name)
+    # What a follow-up of a complete run still has to do (see render_resume_prologue) decides which services it starts.
+    finishes_end_steps = resume is not None and bool(exports or benchmark.reverify)
+    reverify_services = _reverify_services(config, benchmark, remote_bench_dir)
+
+    def when_needed(service_name: str, block: str) -> str:
+        if not finishes_end_steps:
+            return block
+        not_needed = "_gym_exports_only" if service_name in reverify_services else "_gym_end_steps_only"
+        return f'if [[ -z "${not_needed}" ]]; then\n{block}\nfi'
+
     offsets = _pool_offsets(compute)
     observed = otel_active(config)
     instrumented = gym_telemetry_active(config)
@@ -1506,26 +1536,29 @@ def build_sbatch_script(
             else []
         )
         + [
-            _render_service_command(
+            when_needed(
                 name,
-                service.container,
-                _build_service_command(
-                    service,
-                    _build_nodes(service, compute, total_nodes),
-                    gpus_per_node_values,
-                    offsets,
+                _render_service_command(
+                    name,
+                    service.container,
+                    _build_service_command(
+                        service,
+                        _build_nodes(service, compute, total_nodes),
+                        gpus_per_node_values,
+                        offsets,
+                    ),
+                    service.env or None,
+                    service.mounts or None,
+                    # Only services that actually span multiple nodes need --nodes/--ntasks - not every
+                    # service in a multi-node job (e.g. a plain Ray head service runs on a single node
+                    # regardless of how many nodes the overall job spans). A pinned service always gets
+                    # them, so the node list and the step size agree.
+                    nodes=_srun_nodes(service, compute, total_nodes),
+                    ntasks=_srun_ntasks(service, compute, total_nodes, total_ntasks),
+                    pre_command=_service_pre_command(service),
+                    nodelist=_service_nodelist(service, driver_node, total_nodes),
+                    account=compute.account,
                 ),
-                service.env or None,
-                service.mounts or None,
-                # Only services that actually span multiple nodes need --nodes/--ntasks - not every
-                # service in a multi-node job (e.g. a plain Ray head service runs on a single node
-                # regardless of how many nodes the overall job spans). A pinned service always gets
-                # them, so the node list and the step size agree.
-                nodes=_srun_nodes(service, compute, total_nodes),
-                ntasks=_srun_ntasks(service, compute, total_nodes, total_ntasks),
-                pre_command=_service_pre_command(service),
-                nodelist=_service_nodelist(service, driver_node, total_nodes),
-                account=compute.account,
             )
             for name, service in (
                 (name, _with_vllm_traces(name, service, config, compute, driver_node))
@@ -1534,7 +1567,7 @@ def build_sbatch_script(
             if not isinstance(service, RayServiceConfig)
         ]
         + [
-            _render_ray_service(name, service, config, compute, driver_node)
+            when_needed(name, _render_ray_service(name, service, config, compute, driver_node))
             for name, service in config.deployed_services.items()
             if isinstance(service, RayServiceConfig)
         ]
@@ -1543,23 +1576,29 @@ def build_sbatch_script(
     # The collector is waited for where it starts (see _render_collector_service).
     health_checks = "\n\n".join(
         [
-            render_health_check(
+            when_needed(
                 name,
-                service.health_check.port,
-                service.health_check.path,
-                service.health_check.timeout_seconds,
-                _health_check_host(service, config, compute, driver_node, total_nodes),
+                render_health_check(
+                    name,
+                    service.health_check.port,
+                    service.health_check.path,
+                    service.health_check.timeout_seconds,
+                    _health_check_host(service, config, compute, driver_node, total_nodes),
+                ),
             )
             for name, service in config.deployed_services.items()
             if service.health_check
         ]
         + [
-            render_health_check(
-                f"{name}-node{i}",
-                service.health_check.port,
-                service.health_check.path,
-                service.health_check.timeout_seconds,
-                _probe_host(start + i),
+            when_needed(
+                name,
+                render_health_check(
+                    f"{name}-node{i}",
+                    service.health_check.port,
+                    service.health_check.path,
+                    service.health_check.timeout_seconds,
+                    _probe_host(start + i),
+                ),
             )
             for name, service in config.deployed_services.items()
             if isinstance(service, VllmNodeServiceConfig) and service.server_per_node and service.health_check
@@ -1616,6 +1655,13 @@ def build_sbatch_script(
             f'if [ "${{_gym_keep_budget:-${{{KEEP_BUDGET_ENV}:-}}}}" = 1 ]; then GYM_CMD+=(++resume_from_cache=True); '
             "else GYM_CMD+=(++resubmit=True ++resume_from_cache=True); fi; fi"
         )
+        if finishes_end_steps:
+            # A complete run is never started fresh, which would delete its rollouts. Once its evaluation has succeeded,
+            # the driver goes straight to the later steps, and the marker keeps the watch from missing the services.
+            gym_cmd += (
+                f'\nif [[ -n "$_gym_end_steps_only" ]]; then GYM_CMD=(true); : > "${EVAL_SUCCEEDED_MARKER_ENV}"; '
+                'elif [[ -n "$_gym_open_steps" ]]; then GYM_CMD+=(++resume_from_cache=True); fi'
+            )
     else:
         # A command replaces `gym eval run`, so the run args it would have carried
         # have nowhere to go. What the script still needs is where to write and how
@@ -1625,7 +1671,6 @@ def build_sbatch_script(
         driver_env |= _command_env(benchmark, remote_bench_dir)
     # Host PWD can resolve to an alias that is absent from the container bind mounts.
     driver_env["NEMO_GYM_BENCH_DIR"] = str(remote_bench_dir)
-    exports = effective_exports(config, benchmark_name)
     # `evalrdl` uploads the benchmark's directory, which must hold the telemetry by then.
     flush_before_exports = observed and "evalrdl" in exports
     export_tail = (
@@ -1664,6 +1709,10 @@ def build_sbatch_script(
             + ("sandbox",)
         )
     )
+    if prepare_cmd and finishes_end_steps:
+        # The exports read what the run saved, not the prepared data.
+        prepare_cmd = f'[ -n "${{{EXPORTS_ONLY_ENV}:-}}" ] || {prepare_cmd}'
+        driver_env[EXPORTS_ONLY_ENV] = f"{RUNTIME_ENV_PREFIX}_gym_exports_only"
     if export_tail is not None:
         # One file per attempt, so the marker of an earlier attempt of this run never counts for this one.
         driver_env = {**driver_env, EVAL_SUCCEEDED_MARKER_ENV: f"{RUNTIME_ENV_PREFIX}{EVAL_SUCCEEDED_MARKER_ENV}"}
@@ -1736,7 +1785,12 @@ def build_sbatch_script(
             f"--no-container-mount-home{driver_mounts_flag} --account={shlex.quote(compute.account)} "
             f"--container-image={shlex.quote(config.driver.container)} {admission_entrypoint}"
         )
-        resume_prologue = render_resume_prologue(resume, admission_command=admission_command, exports=tuple(exports))
+        resume_prologue = render_resume_prologue(
+            resume,
+            admission_command=admission_command,
+            reverify_steps=tuple(benchmark.reverify),
+            exports=tuple(exports),
+        )
 
     # Every service step but the collector, whose loss costs telemetry, not the run.
     watched = [

@@ -18,10 +18,11 @@ import re
 import shlex
 from pathlib import Path
 
-from nemo_gym.artifacts.run_files import EXPORTS_DIRNAME
+from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME, EXPORTS_DIRNAME
 from nemo_gym.core.failure_kinds import DRIVER_INSTALL_FAILED
 from nemo_gym.eval.recovery.markers import DRIVER_FAILURE_ENV
-from nemo_gym.orchestration.jobs import EVAL_EXIT_FILENAME
+from nemo_gym.orchestration.jobs import EVAL_EXIT_FILENAME, REVERIFY_SUCCEEDED_FILENAME, ROLLOUTS_FILENAME
+from nemo_gym.utils.path_utils import failures_path_for
 
 
 _RAY_PRELUDE = """\
@@ -281,10 +282,53 @@ def _render_telemetry_flush_request(timeout_seconds: int) -> list[str]:
     ]
 
 
+def _reverify_outputs(bench_dir: str, name: str) -> tuple[Path, Path]:
+    """Where a reverify step writes: `gym eval reverify` prefixes the name when `force` overrides a reverify mode."""
+    artifacts = Path(bench_dir) / ARTIFACTS_DIRNAME
+    return artifacts / f"rollouts_{name}.jsonl", artifacts / f"unsafe_rollouts_{name}.jsonl"
+
+
+def reverify_step_done(bench_dir: str, name: str) -> str:
+    """The shell test of a reverify step that succeeded on the current rollouts and still has its output.
+
+    The paths are in double quotes, so `bench_dir` and `name` can be shell variables.
+    """
+    rollouts = f'"{bench_dir}/{ARTIFACTS_DIRNAME}/{ROLLOUTS_FILENAME}"'
+    succeeded = f'"{bench_dir}/{REVERIFY_SUCCEEDED_FILENAME}.{name}"'
+    output, forced_output = _reverify_outputs(bench_dir, name)
+    return (
+        f"[ -e {succeeded} ] && [ ! {rollouts} -nt {succeeded} ] && "
+        f'{{ [ -e "{output}" ] || [ -e "{forced_output}" ]; }}'
+    )
+
+
+def _render_reverify_step(name: str, command: str) -> list[str]:
+    """The lines of one reverify step in the export tail (see `render_export_tail`), which sets `$gym_bench_dir`.
+
+    The command exits 0 even if a judgment failed. It adds that one to the failures file beside the output, which also
+    keeps those of earlier passes, and only `--resume` tries it again. So a pass has succeeded only if it added none.
+    """
+    bench_dir = "$gym_bench_dir"
+    output, forced_output = _reverify_outputs(bench_dir, name)
+    failures = f'"{failures_path_for(output)}" "{failures_path_for(forced_output)}"'
+    failures_size = f"$(cat {failures} 2>/dev/null | wc -c || true)"
+    return [
+        f"    gym_failures_size={failures_size}",
+        f"    if {reverify_step_done(bench_dir, name)}; then",
+        f'        echo "Reverify step {name} already succeeded; it is not repeated."',
+        f'    elif {{ if [ -e "{output}" ] || [ -e "{forced_output}" ]; then {command} --resume; else {command}; fi; }}; then',
+        f'        [ "{failures_size}" != "$gym_failures_size" ] || '
+        f': > "{bench_dir}/{REVERIFY_SUCCEEDED_FILENAME}.{name}" || true',
+        "    else",
+        f'        echo "Reverify step {name} failed; the run itself is unchanged." >&2',
+        "    fi",
+    ]
+
+
 def render_export_tail(
     bench_dir: Path,
     exports: list[tuple[str, list[str]]],
-    reverify_steps: list[tuple[str, str, str]] = (),
+    reverify_steps: list[tuple[str, str]] = (),
     telemetry_flush_timeout: int | None = None,
 ) -> str:
     """Render the part of the driver script that runs `gym eval run`, then its reverify steps and exports.
@@ -296,10 +340,10 @@ def render_export_tail(
     and cannot change it. They run only after a successful run, so a partial run is never exported, and an
     export that already succeeded is not repeated (the export step decides that from its result file).
 
-    `reverify_steps` holds (step name, shell-quoted output path, `gym eval reverify` command) for each reverify
-    step. They run after a successful run and before the exports, so an export sees their output. A step whose
-    output exists resumes it, so a requeued job judges only what is left; a failed step is reported and does not
-    change the exit code.
+    `reverify_steps` holds (step name, `gym eval reverify` command) for each reverify step. They run after a
+    successful run and before the exports, so an export sees their output. A step whose output exists resumes it, so
+    a later job judges only what is left, and one that succeeded on these rollouts is not repeated; a failed step is
+    reported and does not change the exit code.
 
     `telemetry_flush_timeout` is set when an export uploads telemetry the collector has not written yet: the tail
     then has the job script stop the collector before the first export, and waits for it at most that many seconds.
@@ -320,11 +364,8 @@ def render_export_tail(
         f'echo "$gym_run_rc" > {bench}/{EVAL_EXIT_FILENAME} || true',
         'if [ "$gym_run_rc" -eq 0 ]; then',
         f'    [ -z "${{{EVAL_SUCCEEDED_MARKER_ENV}:-}}" ] || : > "${EVAL_SUCCEEDED_MARKER_ENV}" || true',
-        *(
-            f"    if [ -e {output} ]; then {command} --resume; else {command}; fi"
-            f' || echo "Reverify step {name} failed; the run itself is unchanged." >&2'
-            for name, output, command in reverify_steps
-        ),
+        *([f"    gym_bench_dir={bench}"] if reverify_steps else []),
+        *(line for step in reverify_steps for line in _render_reverify_step(*step)),
         *(_render_telemetry_flush_request(telemetry_flush_timeout) if telemetry_flush_timeout is not None else ()),
         *(
             f"    python3 -m {EXPORT_STEP_MODULE} {shlex.quote(name)} {' '.join(args)} || true"

@@ -60,6 +60,8 @@ from nemo_gym.eval.recovery.markers import (
     RETRY_FILE_NAME,
 )
 from nemo_gym.orchestration.api import ResumeConfig
+from nemo_gym.orchestration.executors.script_templates import reverify_step_done
+from nemo_gym.orchestration.jobs import EVAL_SUCCEEDED_FILENAME
 
 
 logger = logging.getLogger(__name__)
@@ -167,6 +169,8 @@ EXPORT_RECEIPT_MISSING_REASON = (
     "the chain does not export the run; "
     "continue with gym eval resubmit --recover"
 )
+# How a stop of a complete run starts to name its open end steps. A resubmission that finds it finishes these alone.
+OPEN_END_STEPS_NOTE = "The run is complete, but these end steps are open:"
 # Appended in the job dir by a job whose driver step finished the run: how the chain ended there and the sentinel and
 # follow-up it had queued and then cancelled, each with its job id and whether scancel took it.
 CHAIN_END_JOURNAL_NAME = "chain-end-journal.jsonl"
@@ -191,20 +195,30 @@ _prev_slurm_job_id="${{1:-}}"
 _walltime_file="$OUTPUT_DIR/{accumulated_walltime_name}"
 _retry_file="$OUTPUT_DIR/{retry_file_name}"
 _incomplete_file="$OUTPUT_DIR/{incomplete_marker_name}"
+# Set by _gym_find_open_steps, for a complete run only.
+_gym_open_steps=""
+_gym_open_note=""
+_gym_end_steps_only=""
+_gym_exports_only=""
 
 # The chain only stops here after a job that did not finish the run: a finished run's job COMPLETEs,
 # and its follow-up never starts. So the stop exits non-zero, and sacct does not read the run as done.
 _gym_stop_incomplete() {{
+    local _reason="$1"
+    # Whatever stops a complete run, the stop names its open end steps.
+    [[ -z "$_gym_open_note" || "$_reason" == *"$_gym_open_note" ]] || _reason="${{_reason%.}}. $_gym_open_note"
     if ! grep -q '^{accounting_unknown_prefix}' "$_incomplete_file" 2>/dev/null; then
-        echo "$1" > "$_incomplete_file"
+        echo "$_reason" > "$_incomplete_file"
     fi
-    echo "$1"
+    echo "$_reason"
     # The run's standing in one line: how many rollouts have no final result, from the Store's coverage report
     # (its ``open`` count), so the stop never reads as a finished run.
     local _open _expected _report="$OUTPUT_DIR/artifacts/rollouts_coverage.json"
     _open=$(_gym_report_value open "$_report")
     _expected=$(_gym_report_value expected "$_report")
-    if [[ "$_open" =~ ^[0-9]+$ && "$_expected" =~ ^[0-9]+$ ]]; then
+    if [[ -n "$_gym_open_steps" ]]; then
+        echo "Run complete: all $_expected rollouts have a final result; open end steps: $_gym_open_steps."
+    elif [[ "$_open" =~ ^[0-9]+$ && "$_expected" =~ ^[0-9]+$ ]]; then
         echo "Run incomplete: $_open of $_expected rollouts open (no final result); see $_report."
     else
         echo "Run incomplete: the open rollout count is unknown (no readable coverage report at $_report)."
@@ -215,6 +229,8 @@ _gym_stop_incomplete() {{
 
 # The marker keeps the reason alone (readers match it); the log line also names the operator's next step.
 _gym_stop_accounting_unknown() {{
+    # A complete run has no budget to reconcile, and the prefix refuses the plain resubmission that finishes its end steps.
+    [[ -z "$_gym_open_note" ]] || _gym_stop_incomplete "$1"
     echo "{accounting_unknown_prefix} $1" > "$_incomplete_file"
     _gym_stop_incomplete "$1 Reconcile the queue and the job chain, then continue with gym eval resubmit --recover --max-walltime HH:MM:SS --walltime-reason TEXT, adding --extend-retries N when the retries are spent."
 }}
@@ -261,15 +277,17 @@ _gym_live_export_required() {{
     done
     return 0
 }}
-# The export receipt is current only when every file it binds still has the digest it records.
 _gym_export_required() {{
     [[ -n {exports} ]] || _gym_live_export_required
 }}
+_gym_export_finished() {{
+    python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["state"] not in ("succeeded","skipped"))' \
+        "$OUTPUT_DIR/exports/$1.result.json" 2>/dev/null
+}}
 _gym_receipt_current() {{
-    local _receipt _pair _re _have _name
+    local _name
     for _name in {export_words}; do
-        python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["state"] not in ("succeeded","skipped"))' \
-            "$OUTPUT_DIR/exports/$_name.result.json" 2>/dev/null || {{
+        _gym_export_finished "$_name" || {{
             echo "Missing or unfinished export: $_name"
             return 1
         }}
@@ -278,6 +296,12 @@ _gym_receipt_current() {{
         _gym_export_note="all configured exports finished"
         return 0
     fi
+    _gym_live_receipt_current || return 1
+    _gym_export_note="its MLflow export receipt is current"
+}}
+# The live export's receipt is current only when every file it binds still has the digest it records.
+_gym_live_receipt_current() {{
+    local _receipt _pair _re _have
     _receipt=$(cat "$_gym_artifacts/rollouts_mlflow_export_done" 2>/dev/null) || return 1
     for _pair in {receipt_artifacts}; do
         _re='"'"${{_pair%%:*}}"'":"([0-9a-f]{{64}})"'
@@ -285,13 +309,41 @@ _gym_receipt_current() {{
         _have=$(sha256sum < "$_gym_artifacts/${{_pair#*:}}" 2>/dev/null) || return 1
         [[ "${{_have%% *}}" == "${{BASH_REMATCH[1]}}" ]] || return 1
     done
-    _gym_export_note="its MLflow export receipt is current"
 }}
-# Ends the chain of a complete run before any retry or budget decision. A deliberate stop already in the marker says
-# why the chain ended and stays; only a missing marker or a provisional line gives way to the run's completion.
+# The end steps of a complete run: what is left of its evaluation (scores, health report, live MLflow export), then the
+# reverify steps and exports the driver runs after it. A job cut after its last rollout leaves some of them open.
+_gym_find_open_steps() {{
+    local _name _writer _evaluation="" _reverify="" _exports=""
+    [[ -n {end_steps} ]] || return 0
+    # The evaluation finished if the job that last opened the Store (the previous one, if the report names none) left
+    # its success marker, or if a receipt binds the scores. Otherwise only `gym eval run` finishes it. It must not run
+    # again over a current receipt: it rewrites the scores, and an existing receipt is never replaced.
+    _writer=$(_gym_report_value allocation_id "$_gym_artifacts/rollouts_coverage.json")
+    [[ "$_writer" =~ ^[0-9]+$ ]] || _writer=$_prev_slurm_job_id
+    [[ -e "$OUTPUT_DIR/{eval_succeeded_name}.$_writer" ]] || _gym_live_receipt_current || \
+        _evaluation=", evaluation (scores, health report, MLflow export)"
+    for _name in {reverify_steps}; do
+        {reverify_step_done} || _reverify+=", reverify $_name"
+    done
+    for _name in {export_words}; do
+        _gym_export_finished "$_name" || _exports+=", export $_name"
+    done
+    _gym_open_steps="$_evaluation$_reverify$_exports"
+    _gym_open_steps=${{_gym_open_steps#, }}
+    [[ -n "$_gym_open_steps" ]] || return 0
+    [[ -n "$_evaluation" ]] || _gym_end_steps_only=1
+    [[ -n "$_evaluation$_reverify" ]] || _gym_exports_only=1
+    # --recover makes only the exports, on the login host.
+    _gym_open_note="{open_end_steps_note} $_gym_open_steps. Finish them with gym eval resubmit, ${{_gym_exports_only:+with or }}without --recover."
+}}
+# Ends the chain of a complete run before any retry or budget decision, unless an end step is open. A deliberate stop
+# already in the marker says why the chain ended and stays; only a missing marker or a provisional line gives way to
+# the run's completion.
 _gym_end_if_complete() {{
     [[ ! -s "$_incomplete_file" ]] || grep -q '^{provisional_marker_prefix}' "$_incomplete_file" 2>/dev/null || return 0
     _gym_run_complete || return 0
+    _gym_find_open_steps
+    [[ -z "$_gym_open_steps" ]] || return 0
     if _gym_export_required && ! _gym_receipt_current; then
         _gym_stop_incomplete "{export_receipt_missing_reason}"
     fi
@@ -553,7 +605,7 @@ if [[ -n "$_gym_sentinel_for" ]]; then
             _gym_record_own_allocation
             exit 0
         fi
-        _gym_cancel_note="Follow-up $_gym_sentinel_for {cancelled_followup_marker} (job $_prev_slurm_job_id ended ${{_gym_parent_state:-in an unknown state}}); the chain stopped. Continue with gym eval resubmit --recover."
+        _gym_cancel_note="Follow-up $_gym_sentinel_for {cancelled_followup_marker} (job $_prev_slurm_job_id ended ${{_gym_parent_state:-in an unknown state}}); the chain stopped. ${{_gym_open_note:-Continue with gym eval resubmit --recover.}}"
         # A deliberate stop already says why the chain ended: only a missing marker or a provisional line is replaced.
         if [[ ! -s "$_incomplete_file" ]] || grep -q '^{provisional_marker_prefix}' "$_incomplete_file" 2>/dev/null; then
             echo "$_gym_cancel_note" > "$_incomplete_file"
@@ -587,6 +639,11 @@ fi
 [[ "${{SLURM_JOB_ID:-}}" =~ ^[0-9]+$ ]] || _gym_stop_accounting_unknown "Current allocation identity is unknown."
 if ! grep -qxF "$SLURM_JOB_ID" "$OUTPUT_DIR/{job_chain_name}" 2>/dev/null; then
     echo "$SLURM_JOB_ID" >> "$OUTPUT_DIR/{job_chain_name}" || _gym_stop_accounting_unknown "Cannot record the allocation."
+fi
+# A resubmission answers the stop in the marker, which the line below replaces. If that stop named open end steps, the
+# job finishes these alone: a repeated evaluation would change the saved config its MLflow receipt binds.
+if [[ "${{{resubmit_env}:-}}" == 1 ]] && grep -qF "{open_end_steps_note}" "$_incomplete_file" 2>/dev/null && _gym_run_complete; then
+    _gym_find_open_steps
 fi
 # Until this job has queued its follow-up, the marker says so. A stop below replaces the line with its reason; the
 # line goes once the follow-up is claimed or the run turns out complete. If the job dies in between (a node failure
@@ -695,7 +752,7 @@ if [[ "$_prev_slurm_job_id" != "" ]]; then
             _gym_record_own_allocation
             exit 0 ;;
         CANCELLED)
-            _gym_stop_incomplete "Previous job $_prev_slurm_job_id was cancelled. Chain stopped with rollouts missing; continue with gym eval resubmit --recover, which carries the retry and walltime budgets over." ;;
+            _gym_stop_incomplete "Previous job $_prev_slurm_job_id was cancelled. ${{_gym_open_note:-Chain stopped with rollouts missing; continue with gym eval resubmit --recover, which carries the retry and walltime budgets over.}}" ;;
         TIMEOUT)
             # Scheduler allocation timeout continues the planned segments. This is not a model timeout.
             ;;
@@ -706,7 +763,7 @@ if [[ "$_prev_slurm_job_id" != "" ]]; then
             # These states do not establish a retryable infrastructure cause. A FAILED exit code can come
             # from invalid configuration, an OOM may be workload-dependent, and a deadline has passed.
             # Stop after the elapsed time is counted below; a typed recovery goes through "gym eval resubmit --recover".
-            _gym_stop_reason="Previous job $_prev_slurm_job_id ended $_prev_state without an infrastructure cause. Chain stopped with rollouts missing; it does not retry." ;;
+            _gym_stop_reason="Previous job $_prev_slurm_job_id ended $_prev_state without an infrastructure cause. ${{_gym_open_note:-Chain stopped with rollouts missing; it does not retry.}}" ;;
         *)
             _gym_stop_accounting_unknown "Previous job state is unknown or nonterminal; refusing to resume." ;;
     esac
@@ -725,10 +782,13 @@ if [[ "$_prev_slurm_job_id" != "" ]]; then
     fi
     _gym_accumulated=$((_gym_accumulated + 10#$_prev_elapsed + _gym_sentinel_debit))
     echo "$_gym_accumulated" > "$_walltime_file" || _gym_stop_incomplete "Cannot preserve elapsed walltime."
-    # A driver that failed before collection ran anything left its kind; the next segment would fail the same way.
+    # A driver that failed before collection ran anything left its kind; the next segment would fail the same way. A
+    # reverify step leaves its kind there too, but fails no job.
     _gym_failure_kind=""
     _gym_failure_file="$OUTPUT_DIR/{driver_failure_name}.$_prev_slurm_job_id"
-    [[ ! -e "$_gym_failure_file" ]] || _gym_failure_kind=$(head -n 1 "$_gym_failure_file") || _gym_failure_kind=""
+    if [[ -e "$_gym_failure_file" && ( -z "$_gym_end_steps_only" || "$_prev_state" == FAILED ) ]]; then
+        _gym_failure_kind=$(head -n 1 "$_gym_failure_file") || _gym_failure_kind=""
+    fi
     case "$_gym_failure_kind" in
         {server_spinup_timeout})
             _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {spinup_timeout_reason}" ;;
@@ -781,7 +841,10 @@ if [[ "$_gym_needs_retry" == 1 && $_retries -ge $_gym_max_retries ]]; then
     _gym_stop_incomplete "Infra retry limit ($_gym_max_retries) reached. Stopping."
 fi
 {max_walltime_check}
-if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/artifacts/rollouts_manifest.json" ) ]]; then
+# The saved evidence decides which rollouts may run again. A complete run has none, so only its previous job decides.
+if [[ -n "$_gym_open_steps" ]]; then
+    [[ -z "$_gym_stop_reason" ]] || _gym_stop_incomplete "$_gym_stop_reason"
+elif [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/artifacts/rollouts_manifest.json" ) ]]; then
     if [[ "$_prev_state" == FAILED || "$_prev_state" == TIMEOUT || "$_prev_state" == PREEMPTED || "$_prev_state" == NODE_FAIL || "$_prev_state" == BOOT_FAIL ]]; then
         _gym_exit_code=$(sacct -X -P -n -j "$_prev_slurm_job_id" --format=ExitCode) || \
             _gym_stop_accounting_unknown "Previous exit accounting is unknown."
@@ -872,8 +935,13 @@ if [[ "$_prev_state" == TIMEOUT && -n "$_prev_slurm_job_id" ]]; then
     _gym_rows_then=$(head -n 1 "$OUTPUT_DIR/{rows_at_start_name}.$_prev_slurm_job_id" 2>/dev/null) || _gym_rows_then=""
     if [[ "$_gym_rows_then" =~ ^[0-9]+$ ]] && _gym_rows_now=$(_gym_progress_rows) && \
         (( _gym_rows_now == 10#$_gym_rows_then )); then
-        _gym_run_dir="${{OUTPUT_DIR%/*}}"
-        _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended TIMEOUT after $((10#$_prev_elapsed))s: {no_progress_segment_reason}: {fresh_restart_command}"
+        if [[ -n "$_gym_open_steps" ]]; then
+            # Every rollout was final before that segment started: repeating it for the end steps spends a retry.
+            _gym_needs_retry=1
+        else
+            _gym_run_dir="${{OUTPUT_DIR%/*}}"
+            _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended TIMEOUT after $((10#$_prev_elapsed))s: {no_progress_segment_reason}: {fresh_restart_command}"
+        fi
     fi
 fi
 # A resumed segment (a continuation or a recovery) records its own start for the next one. The first segment does not:
@@ -895,6 +963,11 @@ if [[ "$_gym_needs_retry" == 1 ]]; then
         : > "$OUTPUT_DIR/{fresh_restart_marker_name}.$SLURM_JOB_ID" || _gym_stop_incomplete "Cannot record the fresh restart."
     fi
     echo "Infra retry $_retries/$_gym_max_retries..."
+fi
+if [[ -n "$_gym_open_steps" ]]; then
+    # Not even a resubmission gives failed rollouts new attempts now: it answers a stop that named these steps.
+    _gym_resubmit=""
+    echo "Run complete: the Store covers all $_gym_complete_rollouts expected rollouts; job $SLURM_JOB_ID runs none and finishes the open end steps: $_gym_open_steps."
 fi
 
 # This job continues the run, so an earlier stop no longer describes it: its provisional line replaced that stop when
@@ -968,8 +1041,8 @@ if [[ $_gym_queue_followup == 1 ]]; then
             # Its claim names no job, so it goes, or a later reader would take it for an unobserved follow-up.
             rm -f "$_guard_marker"
             _gym_refusal=$(grep -m 3 'sbatch: error:' <<< "$_next_output" | paste -sd ' ' - | cut -c1-300)
-            echo "{follow_up_submission_refused}: sbatch exited $_gym_submit_rc: $_gym_refusal" > "$_incomplete_file"
-            echo "WARNING: The scheduler refused the auto-resume follow-up (sbatch exited $_gym_submit_rc: $_gym_refusal). Automatic continuation is stopped; this allocation still runs. Once the scheduler accepts the job, continue with gym eval resubmit --recover."
+            echo "{follow_up_submission_refused}: sbatch exited $_gym_submit_rc: $_gym_refusal${{_gym_open_note:+. $_gym_open_note}}" > "$_incomplete_file"
+            echo "WARNING: The scheduler refused the auto-resume follow-up (sbatch exited $_gym_submit_rc: $_gym_refusal). Automatic continuation is stopped; this allocation still runs. ${{_gym_open_note:-Once the scheduler accepts the job, continue with gym eval resubmit --recover.}}"
         else
             # The current allocation can finish, but a successor must not erase this uncertainty or reset budgets.
             echo "{accounting_unknown_prefix} Follow-up submission may have succeeded without an observed reply." > "$_incomplete_file"
@@ -983,11 +1056,11 @@ _gym_record_allocations
 
 _MAX_WALLTIME_CHECK_TEMPLATE = """\
 if (( _gym_accumulated >= {seconds} )); then
-    _gym_stop_incomplete "Accumulated walltime (${{_gym_accumulated}}s) reached max_walltime cap ({raw} = {seconds}s). Chain stopped at the walltime cap with rollouts missing; continue with gym eval resubmit --recover --max-walltime HH:MM:SS --walltime-reason TEXT, with HH:MM:SS above the cap: the retry and walltime budgets carry over."
+    _gym_stop_incomplete "Accumulated walltime (${{_gym_accumulated}}s) reached max_walltime cap ({raw} = {seconds}s). ${{_gym_open_note:-Chain stopped at the walltime cap with rollouts missing; continue with gym eval resubmit --recover --max-walltime HH:MM:SS --walltime-reason TEXT, with HH:MM:SS above the cap: the retry and walltime budgets carry over.}}"
 fi
 # Slurm rounds time limits up to minutes. Round the remaining allowance down instead, never granting extra time.
 _gym_remaining_minutes=$((({seconds} - _gym_accumulated) / 60))
-(( _gym_remaining_minutes > 0 )) || _gym_stop_incomplete "Less than one minute remains in the walltime budget (${{_gym_accumulated}}s of {seconds}s); continue with gym eval resubmit --recover --max-walltime HH:MM:SS --walltime-reason TEXT, with HH:MM:SS above the cap: the retry and walltime budgets carry over."
+(( _gym_remaining_minutes > 0 )) || _gym_stop_incomplete "Less than one minute remains in the walltime budget (${{_gym_accumulated}}s of {seconds}s)${{_gym_open_note:+. }}${{_gym_open_note:-; continue with gym eval resubmit --recover --max-walltime HH:MM:SS --walltime-reason TEXT, with HH:MM:SS above the cap: the retry and walltime budgets carry over.}}"
 _gym_allocation_limit_seconds() {{
     _gym_job_info=$(scontrol show job "$SLURM_JOB_ID" -o) || return 1
     [[ "$_gym_job_info" =~ (^|[[:space:]])TimeLimit=([^[:space:]]+) ]] || return 1
@@ -1141,9 +1214,19 @@ def fresh_restart_command(gym_job_id: str, benchmark: str) -> str:
 
 
 def render_resume_prologue(
-    resume: ResumeConfig, *, admission_command: str = "false", exports: tuple[str, ...] = ()
+    resume: ResumeConfig,
+    *,
+    admission_command: str = "false",
+    reverify_steps: tuple[str, ...] = (),
+    exports: tuple[str, ...] = (),
 ) -> str:
-    """Render the auto-resume prologue for one benchmark's sbatch script."""
+    """Render the auto-resume prologue for one benchmark's sbatch script.
+
+    `reverify_steps` and `exports` name what the driver runs after `gym eval run` (see `render_export_tail`). A
+    follow-up of a run whose rollouts are all final continues when one of them, or the evaluation itself, has no good
+    result. It then sets `_gym_end_steps_only` if `gym eval run` has nothing left to do, and `_gym_exports_only` if no
+    reverify step has either, for the rest of the script to start only what the open steps need.
+    """
     max_walltime_check = ""
     if resume.max_walltime is not None:
         seconds = _walltime_to_seconds(resume.max_walltime)
@@ -1217,6 +1300,11 @@ def render_resume_prologue(
         exports=shlex.quote(" ".join(exports)),
         export_words=shlex.join(exports),
         receipt_artifacts=" ".join(f"{key}:{name}" for key, name in _RECEIPT_ARTIFACTS),
+        reverify_steps=shlex.join(reverify_steps),
+        end_steps=shlex.quote(" ".join((*reverify_steps, *exports))),
+        open_end_steps_note=OPEN_END_STEPS_NOTE,
+        eval_succeeded_name=EVAL_SUCCEEDED_FILENAME,
+        reverify_step_done=reverify_step_done("$OUTPUT_DIR", "$_name"),
     )
 
 

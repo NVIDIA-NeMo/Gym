@@ -1711,6 +1711,7 @@ def test_a_sentinel_ends_the_chain_of_a_complete_exported_run_instead_of_taking_
 def test_follow_up_requires_every_configured_export_even_without_live_tracking(tmp_path, monkeypatch, state) -> None:
     _finished_run(tmp_path, monkeypatch, config="mlflow_tracking_required: false\n", receipt=None)
     (tmp_path / ".gym_job_chain").write_text("100\n")
+    (tmp_path / "eval.succeeded.100").touch()
     exports = tmp_path / "exports"
     exports.mkdir()
     (exports / "atif.result.json").write_text(json.dumps({"state": "succeeded"}))
@@ -1719,9 +1720,10 @@ def test_follow_up_requires_every_configured_export_even_without_live_tracking(t
     result = _run_prologue(tmp_path, ResumeConfig(), "TIMEOUT", exports=("atif", "evalrdl"))
     if state in ("skipped", "succeeded"):
         assert result.returncode == 0 and "Run complete" in result.stdout
+        assert "REACHED_WORK" not in result.stdout and not _sbatch_calls(tmp_path)
     else:
-        assert result.returncode == 1 and EXPORT_RECEIPT_MISSING in (tmp_path / INCOMPLETE_MARKER_NAME).read_text()
-    assert not _sbatch_calls(tmp_path)
+        assert result.returncode == 0 and "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+        assert "job 200 runs none and finishes the open end steps: export evalrdl." in result.stdout
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")

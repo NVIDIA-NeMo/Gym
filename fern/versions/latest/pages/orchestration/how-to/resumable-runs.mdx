@@ -34,7 +34,7 @@ Recovered grading attempts are reported separately and do not count toward the t
 
 The job script begins with a prologue that runs before any service starts. Each job in the chain receives its predecessor's Slurm job ID, looks at that job's final state with `sacct`, and decides whether to carry on. **Before doing any real work**, it queues its own successor with `sbatch --dependency=afternotok:<this job> --kill-on-invalid-dep=yes`, so the chain continues even if this job is killed mid-run.
 
-It then queues a sentinel for that successor, `sbatch --dependency=afterany:<successor>`. The sentinel continues the chain only if the successor dies after it started and before its own prologue recorded it; otherwise it exits without doing work. So the successor cancels that sentinel itself (its ID is in `.gym_followup_sentinel.<previous job ID>`) once it has queued its own successor and sentinel, or when its prologue finds the run complete, and the sentinel never waits for an allocation it would not use.
+It then queues a sentinel for that successor, `sbatch --dependency=afterany:<successor>`. The sentinel continues the chain only if the successor dies after it started and before its own prologue recorded it; otherwise it exits without doing work. So the successor cancels that sentinel itself (its ID is in `.gym_followup_sentinel.<previous job ID>`) once it has queued its own successor and sentinel, or when its prologue finds nothing left to do, and the sentinel never waits for an allocation it would not use.
 
 If a job finishes successfully, its queued successor has a dependency that can never be satisfied, and Slurm cancels it. That cancellation satisfies the sentinel's dependency, so a sentinel left in the queue would start and exit at once. A job whose driver finishes the run therefore ends the chain itself: after the driver step it cancels its queued sentinel and successor and journals both, with their job IDs and the `scancel` result, in `chain-end-journal.jsonl`, so no allocation starts for a finished run. A stop the chain recorded earlier (a refused follow-up, unknown accounting, the walltime cap) no longer applies once a segment completes the run: that segment removes `.gym_chain_incomplete`, logs the stop it supersedes and journals `run_complete_stop_superseded`. A complete run whose required MLflow export has no current receipt ends as `run_complete_export_receipt_missing` instead, and the marker says so. A job whose driver exits 76 (nothing is eligible for another attempt) ends its chain the same way, unless its driver left one of the failure kinds the next job's guard stops on (see below): it writes the `no_eligible_retry` stop to `.gym_chain_incomplete`, cancels its sentinel and successor, and journals the end. The `ended` field of each journal line is `run_complete`, `run_complete_stop_superseded`, `run_complete_export_receipt_missing` or `no_eligible_retry`. In a `job.sh` rendered before that, or when the journal reports `scancel_failed`, cancel the sentinel yourself (its ID is in `.gym_followup_sentinel.<job ID>`).
 
@@ -46,7 +46,7 @@ What the next job does with the previous job's state:
 | state not yet visible to `sacct` | Retries the lookup for about a minute, then stops if accounting is still unavailable. |
 | `COMPLETED` | Exits successfully. |
 | `CANCELLED...` | Stops the chain. |
-| `TIMEOUT` | Continues the planned allocation segments within the remaining `max_walltime`. A segment that ended before the task inventory was written stops the chain: nothing can be resumed, and the stop names the fresh-restart command. This scheduler state does not classify a model response timeout. |
+| `TIMEOUT` | Continues the planned allocation segments within the remaining `max_walltime`. A segment that ended before the task inventory was written stops the chain: nothing can be resumed, and the stop names the fresh-restart command. When every rollout was already final, the job runs none and finishes only what is open of the [end steps](#end-steps-of-a-complete-run). This scheduler state does not classify a model response timeout. |
 | `PREEMPTED`, `NODE_FAIL`, `BOOT_FAIL` | Resumes only with remaining retry and walltime budgets; records one admitted retry before work. |
 | `FAILED`, `OUT_OF_MEMORY`, `DEADLINE` | Preserves known elapsed time and stops. These states alone do not establish a retryable infrastructure cause. A driver that failed with `server_spinup_timeout`, `driver_install_failed`, `collection_resume_refused` or `provider_credentials_rejected` stops the chain at once, before saved state is read, and the stop names that kind and its remedy. A driver that failed with `server_start_failed` (for example a port already in use) in a `FAILED` job, before the run saved any rollout, is restarted fresh once, as one infrastructure retry; a second such failure, or a spent retry budget, stops with `fresh restart exhausted` and the fresh resubmit command. Agentic IF Realworld can resume a failed allocation that recorded a deferred judge request and saved its inventory. The follow-up spends one infrastructure retry and validates the journal before dispatch. |
 | unknown, malformed or nonterminal accounting | Stops without dispatching more work. |
@@ -69,9 +69,27 @@ The prologue keeps its state in dot-files in the benchmark directory:
 | `.gym_followup_sentinel.<job ID>` | The job ID of the sentinel queued for that job's successor. |
 | `.gym_driver_failure.<job ID>` | The failure kind that job's driver left when it failed in a way the next job would repeat. |
 | `.gym_fresh_restart.<job ID>` | Written by a job that restarted the run fresh after `server_start_failed`; the next job does not restart it again. |
-| `.gym_chain_incomplete` | Why the chain stopped before the run finished (the stopping job also logs how many rollouts are open, from the coverage report's `open` count): no eligible retries, the walltime cap, a cancel, a typed driver failure, a refused follow-up submission (`follow_up_submission_refused`), unknown accounting, or a complete run without its required export receipt. A chain that continues removes it, and so does a segment that completes the run. |
+| `.gym_chain_incomplete` | Why the chain stopped before the run finished (the stopping job also logs how many rollouts are open, from the coverage report's `open` count): no eligible retries, the walltime cap, a cancel, a typed driver failure, a refused follow-up submission (`follow_up_submission_refused`), unknown accounting, a complete run whose end steps are open, or one without its required export receipt. A chain that continues removes it, and so does a segment that completes the run. |
 
 `job-allocations.jsonl` records the Slurm allocations of the run for GPU-hour accounting: one JSON line per allocation incarnation of every job of the run (segments, successors and sentinels, each requeue separately), from `sacct`. Each job appends every incarnation that has ended and has no line yet, once it has queued its successor; a job that ends with nothing after it to record it (a stop, a complete run, an idle sentinel, the segment that ends the chain) also appends its own, as of its exit, with `"ended": false`. A line has `job_id`, `restarts` (the incarnation), `state`, `start_epoch_s` and `end_epoch_s` (Unix seconds, `null` when the job never started or has not ended), `elapsed_s`, `nodes`, `node_list`, `alloc_tres`, `gpus` (the `gres/gpu` count of `alloc_tres`, `null` when absent), `ended`, `recorded_at` and `source` (`sacct`). Take the GPU-hours of an incarnation as `gpus * elapsed_s / 3600`, from its `"ended": true` line when there is one. Recording is best-effort: its `sacct` queries end within 30 seconds, and when `sacct` does not answer nothing is written for that job and a later job adds it; an incarnation that no later job saw has no line.
+
+## End steps of a complete run
+
+After the last rollout, the same job still has end steps to do. `gym eval run` computes the scores and the health report, and finishes a live MLflow export when the run has one. The driver then runs the benchmark's [reverify](/orchestration/configuration#reverify) steps and its [exports](/orchestration/configuration#export). When the scheduler kills a job during them, its successor runs no rollout. It finishes the end steps that have no good result yet, and its log names them:
+
+```text
+Run complete: the Store covers all 128 expected rollouts; job 4243 runs none and finishes the open end steps: reverify second_pass, export mlflow.
+```
+
+An end step that succeeded is not repeated, and when none is open the successor ends the chain at once. The successor starts only the services its open end steps can use, and the telemetry collector when it is enabled:
+
+| Open end step | Services |
+| --- | --- |
+| evaluation | All of them. `gym eval run` starts again and resumes from the saved rollouts. |
+| reverify | Those that can serve the step's judge: all but the policy service, which starts only when the settings of a reverify step name its port. |
+| export | None. The job does not run `gym eval prepare` either. |
+
+The first successor that has only end steps left is a planned segment like any other. If it reaches its time limit too, each further one counts against `max_retries`. A chain that stops with end steps open names them in `.gym_chain_incomplete`. `gym eval resubmit <GYM_JOB_ID> <BENCHMARK>` then finishes only these steps and runs no rollout. With `--recover` it makes only the [unfinished exports](#retry-unfinished-exports). Use that only when nothing but exports is open: an export that succeeded is not repeated, so it would miss the results of the other steps.
 
 ## Recover from saved evidence
 
@@ -116,6 +134,7 @@ Run `gym eval resubmit "$GYM_JOB_ID" gpqa --recover --inspect` to check delivery
 For a complete run with no live job, omit `--inspect` to retry missing, interrupted or failed post-run exports
 without running the model again. NeMo Gym skips exporters with a `succeeded` or `skipped` result in
 `exports/<exporter>.result.json`. It attempts each remaining exporter even if an earlier one fails.
+It does not run any other [end step](#end-steps-of-a-complete-run).
 
 An export failure sets `ok` to `false`. The operator verdict names the remaining exports separately from
 evaluation health, so a successful evaluation can still need a delivery retry.
@@ -169,7 +188,7 @@ A run that ended before its task inventory was written has nothing to recover, a
 
 Every recovery option, including the journaled budget extensions (`--extend-retries`, `--extend-attempts`, `--max-walltime`, `--server-spinup-timeout-seconds`), the pin options (`--repin`, `--no-auto-repin`) and the explicit opt-ins for masked rows without a gradeable artifact and for failed judge-only jobs, is listed under [`gym eval resubmit`](/reference/cli-commands#gym-eval-resubmit).
 
-Without `--recover`, ordinary `gym eval resubmit` keeps its existing explicit-reset behavior: it starts a fresh retry/time and per-rollout attempt allowance. Do not use it as an automatic substitute for a recovery STOP.
+Without `--recover`, ordinary `gym eval resubmit` keeps its existing explicit-reset behavior: it starts a fresh retry/time and per-rollout attempt allowance. Do not use it as an automatic substitute for a recovery STOP. After a stop that names open [end steps](#end-steps-of-a-complete-run) it finishes only these.
 
 ## Limits and caveats
 
