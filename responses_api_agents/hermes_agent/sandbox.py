@@ -26,6 +26,7 @@ from responses_api_agents.hermes_agent.runtime import (
     HERMES_MIN_GLIBC_MINOR,
     HERMES_PYTHON_VERSION,
     HERMES_SOURCE,
+    PROGRAM_CHECK,
     PROGRAM_PACKER,
     source_checkout,
     stage_programs,
@@ -116,23 +117,13 @@ _IMPORT_CHECK = (
     "import os; os.environ['HERMES_HOME'] = os.path.join(os.environ['HOME'], '.hermes'); "
     "from run_agent import AIAgent; from tools.mcp_tool_discovery import discover_mcp_tools; import mcp"
 )
-# Hermes's own check runs each packed program in the sandbox. Without a program Hermes degrades silently, so setup fails.
-_PROGRAM_CHECK = """
-import json, pathlib, sys
-from pm.registry import get_package
-from pm.store import current_target
-programs = pathlib.Path(sys.prefix, "hermes-programs")
-for name, program in json.loads((programs / "programs.json").read_text()).items():
-    if reason := get_package(name).verify(programs / program["entry"], current_target()):
-        sys.exit(f"Hermes cannot run its {name} in this sandbox: {reason}")
-"""
 _HERMES_RUNTIME = HermesPythonRuntime(
     harness="hermes",
     python_version=HERMES_PYTHON_VERSION,
     requirements=(HERMES_SOURCE,),
     constraints=(),
     excluded_programs=HERMES_EXCLUDED_PROGRAMS,
-    import_check=_IMPORT_CHECK + _PROGRAM_CHECK,
+    import_check=_IMPORT_CHECK + PROGRAM_CHECK,
 )
 # These paths are inside the task sandbox. The runner uses the absolute interpreter path regardless of the task's PATH.
 _SANDBOX_RUNTIME_DIR = _HERMES_RUNTIME.directory

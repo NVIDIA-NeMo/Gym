@@ -15,7 +15,7 @@ import pytest
 from nemo_gym.sandbox import SandboxPlatform
 from responses_api_agents.hermes_agent import runtime, sandbox_runner
 from responses_api_agents.hermes_agent.runtime import HERMES_EXCLUDED_PROGRAMS, host_python, source_checkout
-from responses_api_agents.hermes_agent.sandbox import _HERMES_RUNTIME, _PROGRAM_CHECK
+from responses_api_agents.hermes_agent.sandbox import _HERMES_RUNTIME
 
 
 def _pack(prefix: Path, sandbox: SandboxPlatform, excluded: tuple[str, ...] = HERMES_EXCLUDED_PROGRAMS) -> dict:
@@ -32,9 +32,10 @@ def _hermes(code: str, *, prefix: Path | None = None) -> subprocess.CompletedPro
 
 @pytest.fixture(scope="module")
 def packed(tmp_path_factory) -> Path:
-    """A prefix with the programs for this machine."""
+    """A prefix for a Linux task image. Only execute its programs on a matching host."""
     prefix = tmp_path_factory.mktemp("prefix")
-    _pack(prefix, SandboxPlatform(platform.machine(), "gnu"))
+    arch = "aarch64" if platform.machine() in {"aarch64", "arm64"} else "x86_64"
+    _pack(prefix, SandboxPlatform(arch, "gnu"))
     return prefix
 
 
@@ -88,17 +89,45 @@ def test_changing_the_exclusions_builds_another_runtime() -> None:
     assert replace(_HERMES_RUNTIME, excluded_programs=()).directory != _HERMES_RUNTIME.directory
 
 
+def _break_packed_program(prefix: Path) -> str:
+    programs = prefix / "hermes-programs"
+    name, program = next(iter(json.loads((programs / "programs.json").read_text()).items()))
+    for path in (programs / program["path"][0]).iterdir():
+        if path.is_file() and os.access(path, os.X_OK):
+            path.write_text("#!/bin/sh\nexit 1\n")
+    return name
+
+
+@pytest.mark.skipif(platform.system() != "Linux", reason="The packed programs are Linux executables")
 def test_the_sandbox_check_runs_each_packed_program(packed, tmp_path) -> None:
-    assert _hermes(_PROGRAM_CHECK, prefix=packed).returncode == 0
+    assert _hermes(runtime.PROGRAM_CHECK, prefix=packed).returncode == 0
 
     broken = tmp_path / "prefix"
     shutil.copytree(packed, broken)
-    name, program = next(iter(json.loads((broken / "hermes-programs/programs.json").read_text()).items()))
-    for path in (broken / "hermes-programs" / program["path"][0]).iterdir():
-        if path.is_file() and os.access(path, os.X_OK):
-            path.write_text("#!/bin/sh\nexit 1\n")
-    result = _hermes(_PROGRAM_CHECK, prefix=broken)
+    name = _break_packed_program(broken)
+    result = _hermes(runtime.PROGRAM_CHECK, prefix=broken)
     assert result.returncode != 0 and f"Hermes cannot run its {name}" in result.stderr
+
+
+@pytest.mark.skipif(platform.system() != "Linux", reason="The portable worker requires a Linux task image")
+def test_portable_worker_rejects_a_broken_packed_program(packed, tmp_path, monkeypatch) -> None:
+    """A prebuilt worker runs in the task image without the sandbox installer's import check."""
+    venv = host_python().parent.parent
+    prefix = tmp_path / "hermes-runtime"
+    shutil.copytree(packed, prefix)
+    (prefix / "bin").mkdir()
+    (prefix / "bin/python3").symlink_to(venv / "bin/python")
+    (prefix / "lib").symlink_to(venv / "lib")
+    shutil.copyfile(venv / "pyvenv.cfg", prefix / "pyvenv.cfg")
+    (prefix / "hermes-source").write_text(
+        json.dumps({"default": runtime.HERMES_DEFAULT_SOURCE, "source": runtime.HERMES_SOURCE})
+    )
+    monkeypatch.setattr(runtime.sys, "prefix", str(tmp_path))
+    assert runtime._host_python.__wrapped__() == prefix / "bin/python3"
+
+    name = _break_packed_program(prefix)
+    with pytest.raises(RuntimeError, match=f"Hermes cannot run its {name}"):
+        runtime._host_python.__wrapped__()
 
 
 def test_packed_programs_follow_the_tasks_own_tools_on_path(packed, monkeypatch) -> None:
