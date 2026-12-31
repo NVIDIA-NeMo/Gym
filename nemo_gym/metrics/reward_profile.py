@@ -14,6 +14,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import re
@@ -615,6 +616,10 @@ def compute_pass_majority_metrics(
         - ``majority@{k}/{name}``: majority-vote accuracy (only if answer_key is set)
         - ``pass@{k}/no_answer``, ``majority@{k}/no_answer``: fraction with no extracted answer
         - ``pass@1[avg-of-{k}]/{name}/std_dev_across_runs``, ``…/std_err_across_runs``: variance stats
+          over the first k values of ``per_sample_aggregate[name]``, or over all of them for the largest k
+
+        ``per_sample_aggregate[name]`` lists the pass@1 of each repeat in ``_ng_rollout_index`` order. It leaves out
+        a repeat with no score for ``name``. A task's rollouts without the index are numbered from 0 in list order.
 
         All accuracy values are percentages (0-100).
     """
@@ -706,16 +711,20 @@ def compute_pass_majority_metrics(
                     metrics[f"majority@{k}/{name}"] = 100.0 * sum(majority_values) / len(majority_values)
 
     # --- per_sample_aggregate and variance statistics ---
-    # per_sample_aggregate[score_name][i] = pass@1 using only rollout i across all tasks
-    per_sample_agg: Dict[str, List[float]] = {name: [] for name in score_names}
+    # A missing or masked rollout leaves a gap in its task's list, so match repeats by rollout index, not position.
+    scores_by_repeat: dict[int, list[dict[str, float]]] = defaultdict(list)
+    for rollouts, task_scores in zip(tasks, all_score_dicts, strict=True):
+        unindexed = itertools.count()
+        for rollout, scores in zip(rollouts, task_scores, strict=True):
+            repeat = rollout.get(ROLLOUT_INDEX_KEY_NAME)
+            if repeat is None:
+                repeat = next(unindexed)
+            scores_by_repeat[repeat].append(scores)
 
-    for run_idx in range(max_k):
+    per_sample_agg: dict[str, list[float]] = {name: [] for name in score_names}
+    for repeat in sorted(scores_by_repeat):
         for name in score_names:
-            run_scores = [
-                task_scores[run_idx].get(name)
-                for task_scores in all_score_dicts
-                if run_idx < len(task_scores) and name in task_scores[run_idx]
-            ]
+            run_scores = [scores[name] for scores in scores_by_repeat[repeat] if name in scores]
             if run_scores:
                 per_sample_agg[name].append(100.0 * sum(run_scores) / len(run_scores))
 
@@ -726,8 +735,10 @@ def compute_pass_majority_metrics(
     # Variance statistics for pass@1[avg-of-k]
     if max_k > 1:
         for k in range(2, max_k + 1):
+            # avg-of-max_k averages every rollout, so its spread covers every repeat, even when no task has them all.
+            num_repeats = k if k < max_k else len(scores_by_repeat)
             for name in score_names:
-                run_averages = per_sample_agg.get(name, [])[:k]
+                run_averages = per_sample_agg.get(name, [])[:num_repeats]
                 if len(run_averages) >= 2:
                     mean_val = sum(run_averages) / len(run_averages)
                     variance = sum((x - mean_val) ** 2 for x in run_averages) / (len(run_averages) - 1)

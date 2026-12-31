@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import statistics
 import warnings
 from copy import deepcopy
 from unittest.mock import MagicMock
@@ -468,6 +469,80 @@ class TestComputePassMajorityMetrics:
         assert "pass@1/symbolic_accuracy" in m
         assert "pass@1[avg-of-2]/accuracy" in m
         assert "pass@1[avg-of-2]/symbolic_accuracy" in m
+
+    @pytest.mark.parametrize(
+        ("rewards_by_task", "masked", "expected_by_repeat", "expected_avg_of_k"),
+        # Each task maps rollout index to reward, in the order its rows arrive. None stands for a row without an index.
+        [
+            pytest.param([{0: 1, 1: 1, 2: 0}, {0: 0, 1: 1, 2: 0}], [], [50, 100, 0], [50, 75, 50], id="complete"),
+            pytest.param(
+                [{0: 1, 1: 1, 2: 0}, {0: 0, 1: 1, 2: 0}], [(1, 0)], [100, 100, 0], [100, 75, 175 / 3], id="masked"
+            ),
+            pytest.param([{0: 1, 1: 1, 2: 0}, {1: 1, 2: 0}], [], [100, 100, 0], [100, 75, 175 / 3], id="missing"),
+            pytest.param([{2: 0, 1: 1, 0: 1}, {0: 0, 1: 1, 2: 0}], [], [50, 100, 0], [0, 50, 50], id="reordered"),
+            pytest.param(
+                [{0: 1, 1: 1, 2: 0}, {0: 0, 1: 1, 2: 0}],
+                [(0, 1), (1, 1)],
+                [50, 0],
+                [50, 25],
+                id="whole repeat masked",
+            ),
+            pytest.param([{0: 0, 1: 0}, {0: 0, 2: 1}, {1: 0, 2: 1}], [], [0, 0, 100], [0, 100 / 3], id="no full task"),
+            # Fan-out counts a task's indices across agents, so one agent's tasks can have different index ranges.
+            pytest.param([{0: 1, 1: 1}, {2: 1, 3: 0}], [], [100, 100, 100, 0], [100, 75], id="different index ranges"),
+            pytest.param([{1: 1, None: 1}, {0: 0, 1: 0}], [], [50, 50], [50, 50], id="row without an index"),
+        ],
+    )
+    def test_per_sample_aggregate_has_one_score_per_repeat(
+        self,
+        rewards_by_task: list[dict[int | None, int]],
+        masked: list[tuple[int, int]],
+        expected_by_repeat: list[int],
+        expected_avg_of_k: list[float],
+    ) -> None:
+        """Rollouts are matched by rollout index, whichever are left and whatever order they arrive in.
+
+        ``pass@1[avg-of-k]`` instead averages the first k rollouts each task has, in the order received.
+        """
+        responses = [
+            {
+                TASK_INDEX_KEY_NAME: task,
+                **({} if repeat is None else {ROLLOUT_INDEX_KEY_NAME: repeat}),
+                "reward": float(reward),
+                "mask_sample": (task, repeat) in masked,
+            }
+            for task, rewards in enumerate(rewards_by_task)
+            for repeat, reward in rewards.items()
+        ]
+        result = compute_aggregate_metrics(
+            responses, compute_metrics_fn=lambda tasks: compute_pass_majority_metrics(tasks)[0]
+        )
+
+        metrics = result.agent_metrics
+        assert metrics["per_sample_aggregate"] == {"accuracy": expected_by_repeat}
+        assert [100 * row["mean/reward"] for row in result.repeat_level_metrics] == expected_by_repeat
+        for k, expected in enumerate(expected_avg_of_k, start=1):
+            assert metrics[f"pass@1[avg-of-{k}]/accuracy"] == pytest.approx(expected)
+        # The largest k averages every rollout, so its spread covers every repeat.
+        full_run = f"pass@1[avg-of-{len(expected_avg_of_k)}]/accuracy"
+        std_dev = statistics.stdev(expected_by_repeat)
+        assert metrics[f"{full_run}/std_dev_across_runs"] == pytest.approx(std_dev)
+        assert metrics[f"{full_run}/std_err_across_runs"] == pytest.approx(std_dev / len(expected_by_repeat) ** 0.5)
+
+    @pytest.mark.parametrize("first_index", [0, 3])
+    def test_complete_run_ignores_missing_or_offset_indices(self, first_index: int) -> None:
+        """Rows may carry no rollout index, and fan-out starts an agent's indices above 0."""
+        rewards_by_task = [[1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+        unindexed = [[{"reward": reward} for reward in rewards] for rewards in rewards_by_task]
+        indexed = [
+            [{**row, ROLLOUT_INDEX_KEY_NAME: index} for index, row in enumerate(rows, start=first_index)]
+            for rows in unindexed
+        ]
+
+        metrics, _, _, _ = compute_pass_majority_metrics(unindexed)
+        assert metrics["per_sample_aggregate"] == {"accuracy": [50, 100, 0]}
+        assert metrics["pass@1[avg-of-2]/accuracy/std_dev_across_runs"] == pytest.approx(statistics.stdev([50, 100]))
+        assert compute_pass_majority_metrics(indexed)[0] == metrics
 
 
 class TestDefaultAgentAggregateMetrics:
