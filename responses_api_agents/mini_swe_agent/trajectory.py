@@ -299,6 +299,13 @@ def observation_records(
                     detail=f"turn:{index}",
                 )
             )
+
+    def policy_call(index: int, direction: int) -> ModelCallRef | None:
+        # Adjacent summary retries are model calls, but the boundary links refer only to policy calls.
+        while index in projection.compactions:
+            index += direction
+        return refs.get(index)
+
     # A refused request has no response to join; it sorts before a repeat that followed the same response.
     compactions = [(before, None, None, refused_at) for before, refused_at in projection.refused_compactions]
     for index, summary in projection.compactions.items():
@@ -310,9 +317,9 @@ def observation_records(
             outcome="completed" if summary else "failed",
             summary=summary,
             observed_at=observed_at,
-            before_model_call=refs.get(before),
+            before_model_call=policy_call(before, -1),
             model_calls=[refs[index]] if index in refs else [],
-            after_model_call=refs.get((index or before) + 1),
+            after_model_call=policy_call((index or before) + 1, 1),
         )
         for before, index, summary, observed_at in sorted(compactions, key=lambda compaction: compaction[0])
     ]

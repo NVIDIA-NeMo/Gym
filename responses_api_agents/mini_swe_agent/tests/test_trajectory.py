@@ -3,6 +3,8 @@
 import base64
 import json
 
+import pytest
+
 from nemo_gym.config import ModelServerRef
 from nemo_gym.trajectory import AgentInvocation, ContextCompactionObservation
 from responses_api_agents.mini_swe_agent.trajectory import observation_records, original_response_id, project
@@ -253,6 +255,64 @@ def test_repeated_compaction_preserves_the_previous_summary_only_until_the_next_
     assert last.model_calls == [invocation.model_calls[3]]
     assert last.observed_at == 2
     assert [r.response_id for r in invocation.model_calls] == ["resp_1", "summary_1", "resp_2", "summary_2"]
+
+
+@pytest.mark.parametrize("attempt_kind", ["empty", "cut", "refused"])
+@pytest.mark.parametrize("has_before", [False, True])
+@pytest.mark.parametrize("has_after", [False, True])
+def test_compaction_retries_link_to_policy_calls(attempt_kind: str, has_before: bool, has_after: bool) -> None:
+    messages = native_trajectory()["messages"][: 4 if has_before else 2]
+    attempt = {
+        "summarized_messages": [2, len(messages)],
+        "request": {"role": "user", "content": "summarize"},
+        "response": None,
+        "timestamp": 2.0,
+    }
+    if attempt_kind != "refused":
+        attempt["response"] = {
+            "content": "" if attempt_kind == "empty" else "cut summary",
+            "extra": {"response": model_response("summary_failed"), "timestamp": 2.0},
+        }
+    messages[-1].setdefault("extra", {})["incomplete_compactions"] = [attempt]
+    messages.append(
+        {
+            "role": "user",
+            "content": "resume",
+            "extra": {
+                "compaction": {
+                    "replaced_messages": [2, len(messages)],
+                    "request": {"role": "user", "content": "summarize again"},
+                    "response": {
+                        "content": "complete summary",
+                        "extra": {"response": model_response("summary_complete"), "timestamp": 3.0},
+                    },
+                }
+            },
+        }
+    )
+    if has_after:
+        messages.append(step(model_response("resp_after")))
+    invocation = AgentInvocation(invocation_id="retry")
+    records, gaps = observation_records(
+        project({"messages": messages}, []),
+        invocation=invocation,
+        model_server=MODEL,
+        sandbox_id=None,
+        stopped=None,
+    )
+    assert not gaps
+    failed, completed = [record for record in records if isinstance(record, ContextCompactionObservation)]
+    for event in (failed, completed):
+        assert (event.before_model_call.response_id if event.before_model_call else None) == (
+            "resp_1" if has_before else None
+        )
+        assert (event.after_model_call.response_id if event.after_model_call else None) == (
+            "resp_after" if has_after else None
+        )
+    assert failed.outcome == "failed"
+    assert [ref.response_id for ref in failed.model_calls] == ([] if attempt_kind == "refused" else ["summary_failed"])
+    assert completed.outcome == "completed"
+    assert [ref.response_id for ref in completed.model_calls] == ["summary_complete"]
 
 
 def test_a_malformed_compaction_cannot_be_mistaken_for_a_regular_user_message() -> None:
