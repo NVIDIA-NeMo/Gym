@@ -529,13 +529,16 @@ class TestComputePassMajorityMetrics:
         assert metrics[f"{full_run}/std_dev_across_runs"] == pytest.approx(std_dev)
         assert metrics[f"{full_run}/std_err_across_runs"] == pytest.approx(std_dev / len(expected_by_repeat) ** 0.5)
 
-    @pytest.mark.parametrize("first_index", [0, 3])
-    def test_complete_run_ignores_missing_or_offset_indices(self, first_index: int) -> None:
-        """Rows may carry no rollout index, and fan-out starts an agent's indices above 0."""
+    @pytest.mark.parametrize("indices", [(0, 1, 2), (3, 4, 5), (0, None, 2), (0, None, None)])
+    def test_complete_run_ignores_missing_or_offset_indices(self, indices: tuple[int | None, ...]) -> None:
+        """Any row may lack a rollout index, and fan-out starts an agent's indices above 0."""
         rewards_by_task = [[1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
         unindexed = [[{"reward": reward} for reward in rewards] for rewards in rewards_by_task]
         indexed = [
-            [{**row, ROLLOUT_INDEX_KEY_NAME: index} for index, row in enumerate(rows, start=first_index)]
+            [
+                row if index is None else {**row, ROLLOUT_INDEX_KEY_NAME: index}
+                for index, row in zip(indices, rows, strict=True)
+            ]
             for rows in unindexed
         ]
 

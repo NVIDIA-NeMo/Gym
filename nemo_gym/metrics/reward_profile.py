@@ -619,7 +619,7 @@ def compute_pass_majority_metrics(
           over the first k values of ``per_sample_aggregate[name]``, or over all of them for the largest k
 
         ``per_sample_aggregate[name]`` lists the pass@1 of each repeat in ``_ng_rollout_index`` order. It leaves out
-        a repeat with no score for ``name``. A task's rollouts without the index are numbered from 0 in list order.
+        a repeat with no score for ``name``. A rollout without the index takes the lowest one its task does not use.
 
         All accuracy values are percentages (0-100).
     """
@@ -714,11 +714,12 @@ def compute_pass_majority_metrics(
     # A missing or masked rollout leaves a gap in its task's list, so match repeats by rollout index, not position.
     scores_by_repeat: dict[int, list[dict[str, float]]] = defaultdict(list)
     for rollouts, task_scores in zip(tasks, all_score_dicts, strict=True):
-        unindexed = itertools.count()
+        used_indices = {rollout.get(ROLLOUT_INDEX_KEY_NAME) for rollout in rollouts}
+        free_indices = (index for index in itertools.count() if index not in used_indices)
         for rollout, scores in zip(rollouts, task_scores, strict=True):
             repeat = rollout.get(ROLLOUT_INDEX_KEY_NAME)
             if repeat is None:
-                repeat = next(unindexed)
+                repeat = next(free_indices)
             scores_by_repeat[repeat].append(scores)
 
     per_sample_agg: dict[str, list[float]] = {name: [] for name in score_names}
