@@ -46,6 +46,19 @@ class MCPUnavailable(Exception):
     """A required task MCP server did not connect."""
 
 
+def context_overflow(exit_status: str | None, error: str) -> bool:
+    """Whether a failed model call reported the model's context window as exceeded (mini-SWE 3.1.0, LiteLLM)."""
+    if exit_status == "ContextWindowExceededError":
+        return True
+    lowered = error.lower()
+    return exit_status == "BadRequestError" and (
+        "context_length_exceeded" in error
+        or "context length" in lowered
+        or "maximum model length" in lowered
+        or ("max_tokens" in error and "too large" in lowered)
+    )
+
+
 def write_atomic(path: Path, payload: dict[str, Any]) -> None:
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     temporary.write_text(json.dumps(payload))
@@ -176,6 +189,7 @@ def run(payload: dict[str, Any], session_dir: Path, output_path: Path) -> int:
 
 def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
     """mini-SWE's ``DefaultAgent`` with ``mini.yaml``, the episode's overlay, and a local environment that times commands."""
+    from litellm.exceptions import BadRequestError
     from minisweagent.agents.default import DefaultAgent
     from minisweagent.config import get_config_from_spec
     from minisweagent.context._utils import N_PRESERVED_MESSAGES
@@ -242,7 +256,8 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
     class RetryingContext(CompactContext):
         """mini-SWE's compaction, which asks again when the first request returned no complete summary.
 
-        mini-SWE checks the limit after a step, so a long step can leave too little of the window for the summary. The
+        mini-SWE checks the limit after a step, so a long step can leave too little of the window for the summary, or
+        push the request itself over the window, which the Model Server refuses or answers with an empty reply. The
         second request ends where the model last answered a prompt below the limit. The later steps stay in the
         history, before the summary.
         """
@@ -292,10 +307,16 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
     query_text = model.query_text
 
     def record_incomplete_summary(messages: list[dict]) -> dict:
-        # CompactContext accepts any text and discards an empty reply. Pass a cut summary on as empty, and keep the
-        # call on the latest message so it can be joined to capture without adding a message to the next request.
-        reply = query_text(messages)
-        if (reply.get("content") or "").strip() and reply["extra"]["response"].get("status") != "incomplete":
+        # CompactContext accepts any text and discards an empty reply. Pass a cut summary or a refused request on as
+        # empty, and keep the call on the latest message so it can be joined to capture without adding a message to the
+        # next request.
+        try:
+            reply = query_text(messages)
+        except BadRequestError as error:
+            if not context_overflow(type(error).__name__, str(error)):
+                raise
+            reply = None
+        if reply and (reply.get("content") or "").strip() and reply["extra"]["response"].get("status") != "incomplete":
             return reply
         latest = (agent.context.kept or agent.messages)[-1]
         latest.setdefault("extra", {}).setdefault("incomplete_compactions", []).append(
@@ -303,9 +324,10 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
                 "summarized_messages": [agent.context.start, len(agent.messages)],
                 "request": messages[-1],
                 "response": reply,
+                "timestamp": time.time(),
             }
         )
-        return {**reply, "content": ""}
+        return {**(reply or {}), "content": ""}
 
     model.query_text = record_incomplete_summary
     return agent

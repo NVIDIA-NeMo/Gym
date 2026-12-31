@@ -153,17 +153,20 @@ summary when it estimates the next input has reached 90% of the window. The esti
 `usage.total_tokens` plus an estimate for later messages. Without reported usage, the check skips that step.
 The next request keeps the system prompt, task and summary.
 
-mini-SWE checks the limit after a step, so a long reply or tool output can leave too little room for the summary.
-When a summary is empty or was cut at the token limit, the adapter discards it and asks once more with a shorter
-history, which ends where the model last answered a prompt below the 90% mark. The later steps, usually one, stay in
-the history next to the summary. If there is no such prompt or the second summary is not complete either, the history
-stays unchanged and the run continues until it finishes or reaches the context limit. Summary calls count toward the
-step limit. The limit is checked at the start of a step, so a final step with a summary can exceed it by two calls.
+mini-SWE checks the limit after a step, so a long reply or tool output can leave too little room for the summary, or
+make the summary request itself longer than the window. When a summary is empty or was cut at the token limit, or the
+Model Server refused the request for its length, the adapter discards it and asks once more with a shorter history,
+which ends where the model last answered a prompt below the 90% mark. The later steps, usually one, stay in the
+history next to the summary. If there is no such prompt or the second request gives no complete summary either, the
+history stays unchanged and the run continues until it finishes or reaches the context limit. Summary calls count
+toward the step limit. The limit is checked at the start of a step, so a final step with a summary can exceed it by
+two calls.
 
 The close bundle retains the full conversation and tool records. A discarded summary has its own `context_compaction`
-observation with outcome `failed`, so a repeated request shows as a second observation right after it. Each observation
-links the summary call to the policy calls on either side when available. Summary calls contribute to usage and
-model-call capture and stay out of the policy turns and verifier output.
+observation with outcome `failed`, so a repeated request shows as a second observation right after it. A refused
+request has no model call in its observation and is left out of the usage total. Each observation links the summary
+call to the policy calls on either side when available. Summary calls contribute to usage and model-call capture and
+stay out of the policy turns and verifier output.
 
 ### Model calls
 

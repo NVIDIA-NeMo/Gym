@@ -235,7 +235,7 @@ def test_main_removes_the_staged_input_before_the_run(tmp_path, monkeypatch) -> 
 class ScriptedModel(ThreadingHTTPServer):
     """A Responses API endpoint that answers with scripted bash calls and records each request.
 
-    ``overrides`` replaces fields of the response at an index.
+    ``overrides`` replaces fields of the response at an index; an ``error`` is sent as an HTTP 400 instead.
     """
 
     def __init__(
@@ -308,9 +308,10 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
                     "content": [{"type": "output_text", "text": command, "annotations": []}],
                 }
             ]
-        response.update(server.overrides.get(index, {}))
-        data = json.dumps(response).encode()
-        self.send_response(200)
+        overrides = server.overrides.get(index, {})
+        refused = overrides.get("error") is not None
+        data = json.dumps(overrides if refused else response | overrides).encode()
+        self.send_response(400 if refused else 200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(data)))
         self.end_headers()
@@ -529,9 +530,11 @@ def run_near_the_window(tmp_path, scripted_model, calls: list[tuple[str, dict]])
 
     projection = project(trajectory, [])
     requests = [request["body"]["input"] for request in model.requests]
-    # The record holds every call, the discarded summaries included, with the input it was sent.
-    assert [entry["input"] for entry in projection.history] == requests
-    assert [response.id for response in projection.responses] == [f"resp_{i}" for i in range(len(requests))]
+    # The record holds every answered call, the discarded summaries included, with the input it was sent.
+    answered = [i for i in range(len(requests)) if "error" not in model.overrides.get(i, {})]
+    assert [entry["input"] for entry in projection.history] == [requests[i] for i in answered]
+    assert [response.id for response in projection.responses] == [f"resp_{i}" for i in answered]
+    # A refused request used no tokens, so the total stays known.
     assert projection.usage is not None
     records, _ = observation_records(
         projection,
@@ -550,6 +553,18 @@ def run_near_the_window(tmp_path, scripted_model, calls: list[tuple[str, dict]])
 
 FIRST = ("echo first", reported(230000, 1000))
 CUT = ("The task is", reported(260500, 1644, cut=True))
+# The Model Server's answer to a prompt over the window when it propagates vLLM's refusal.
+REFUSED = (
+    "",
+    {
+        "error": {
+            "message": "This model's maximum context length is 262144 tokens. However, you requested 262500 tokens.",
+            "type": "invalid_request_error",
+            "param": "input",
+            "code": "context_length_exceeded",
+        }
+    },
+)
 
 
 @needs_runtime
@@ -560,6 +575,7 @@ CUT = ("The task is", reported(260500, 1644, cut=True))
         pytest.param(
             [FIRST, ("printf '%09000d' 1", reported(235000, 500))], ("", reported(0, 0)), 1, id="long-tool-output"
         ),
+        pytest.param([FIRST, ("printf '%09000d' 1", reported(235000, 500))], REFUSED, 1, id="refused-request"),
         # The output took more tokens than mini-SWE estimated, so the third prompt was already over the limit.
         pytest.param(
             [FIRST, ("printf '%09000d' 1", reported(231500, 500)), ("echo third", reported(240000, 20000))],
@@ -586,21 +602,76 @@ def test_an_incomplete_summary_is_requested_again_for_a_shorter_history(
     assert "progress so far" in resumed[-1]["content"]
     assert compactions == 1
     assert events == [
-        ("failed", None, [f"resp_{len(steps)}"]),
+        # A refused request has no response to join.
+        ("failed", None, [] if first_summary is REFUSED else [f"resp_{len(steps)}"]),
         ("completed", "progress so far", [f"resp_{len(steps) + 1}"]),
     ]
 
 
 @needs_runtime
-def test_two_incomplete_summaries_leave_the_history_unchanged(tmp_path, scripted_model) -> None:
-    again = ("Again", reported(235500, 26644, cut=True))
+@pytest.mark.parametrize(
+    ("first_summary", "second_summary", "calls"),
+    [
+        (CUT, ("Again", reported(235500, 26644, cut=True)), [["resp_2"], ["resp_3"]]),
+        (REFUSED, REFUSED, [[], []]),
+    ],
+    ids=["cut", "refused"],
+)
+def test_two_incomplete_summaries_leave_the_history_unchanged(
+    tmp_path, scripted_model, first_summary: tuple[str, dict], second_summary: tuple[str, dict], calls: list
+) -> None:
     requests, compactions, events = run_near_the_window(
-        tmp_path, scripted_model, [FIRST, ("echo second", reported(235000, 25000)), CUT, again]
+        tmp_path, scripted_model, [FIRST, ("echo second", reported(235000, 25000)), first_summary, second_summary]
     )
 
     assert requests[-1] == requests[2][:-1]
     assert compactions == 0
-    assert events == [("failed", None, ["resp_2"]), ("failed", None, ["resp_3"])]
+    assert events == [("failed", None, joined) for joined in calls]
+
+
+@needs_runtime
+def test_each_refused_summary_request_of_a_run_is_repeated(tmp_path, scripted_model) -> None:
+    requests, compactions, events = run_near_the_window(
+        tmp_path,
+        scripted_model,
+        [
+            FIRST,
+            ("echo second", reported(235000, 25000)),
+            REFUSED,
+            ("progress so far", reported(235500, 6000)),
+            ("echo third", reported(34000, 500)),
+            ("echo fourth", reported(235000, 25000)),
+            REFUSED,
+            ("all of it", reported(235500, 6000)),
+        ],
+    )
+
+    # The second repeat starts from the first summary and leaves out only the latest step.
+    assert requests[7] == [*requests[5], requests[6][-1]]
+    assert "all of it" in requests[-1][-1]["content"] and "progress so far" not in str(requests[-1])
+    assert compactions == 2
+    assert events == [
+        ("failed", None, []),
+        ("completed", "progress so far", ["resp_3"]),
+        ("failed", None, []),
+        ("completed", "all of it", ["resp_7"]),
+    ]
+
+
+@needs_runtime
+def test_a_summary_request_refused_for_another_reason_ends_the_run(tmp_path, scripted_model) -> None:
+    invalid = {"error": {"message": "Unknown parameter", "type": "invalid_request_error", "code": None}}
+    model = scripted_model(
+        ["echo first", "", "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"],
+        overrides={0: reported(240000, 500), 1: invalid},
+    )
+    session_dir, workdir, home = stage_run(tmp_path, model, context_window=262144)
+    process = launch(session_dir, workdir, home)
+    process.communicate(timeout=120)
+
+    assert process.returncode == 1
+    assert len(model.requests) == 2
+    assert json.loads((session_dir / "trajectory.json").read_text())["info"]["exit_status"] == "BadRequestError"
 
 
 @needs_runtime

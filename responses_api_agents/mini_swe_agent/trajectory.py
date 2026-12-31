@@ -82,6 +82,9 @@ class Projection:
     responses: list[NeMoGymResponse] = field(default_factory=list)
     # Summary text keyed by the 1-based position of its model call in responses.
     compactions: dict[int, str | None] = field(default_factory=dict)
+    # Summary requests the Model Server refused as longer than the context window: how many responses came before each,
+    # and when it was refused.
+    refused_compactions: list[tuple[int, float]] = field(default_factory=list)
     tools: list[NativeToolCall] = field(default_factory=list)
     mcp_calls: list[dict] = field(default_factory=list)
     # The 1-based positions in ``responses`` of responses mini-SWE rejected for their format; their calls never ran.
@@ -96,10 +99,11 @@ class Projection:
         """Total usage, only when every model call reported its own; a subtotal would undercount.
 
         A call that a stop or a failure interrupted is counted by mini-SWE but saved no response, so it has no usage.
+        A summary request refused for its length generated nothing and is left out.
         """
         if not self.responses or any(response.usage is None for response in self.responses):
             return None
-        if self.model_calls is not None and self.model_calls > len(self.responses):
+        if self.model_calls is not None and self.model_calls > len(self.responses) + len(self.refused_compactions):
             return None
         return NeMoGymResponseUsage.sum_from_list([response.usage for response in self.responses])
 
@@ -179,6 +183,9 @@ def project(trajectory: dict | None, mcp_calls: list[dict]) -> Projection:
     message_starts: list[int] = []
     last_request_end = 0
     for message, incomplete in _messages((trajectory or {}).get("messages", [])):
+        if incomplete is not None and incomplete["response"] is None:
+            projection.refused_compactions.append((len(projection.responses), incomplete["timestamp"]))
+            continue
         extra = message.get("extra") or {}
         compaction = incomplete or extra.get("compaction")
         if incomplete is None:
@@ -292,18 +299,22 @@ def observation_records(
                     detail=f"turn:{index}",
                 )
             )
+    # A refused request has no response to join; it sorts before a repeat that followed the same response.
+    compactions = [(before, None, None, refused_at) for before, refused_at in projection.refused_compactions]
+    for index, summary in projection.compactions.items():
+        compactions.append((index - 1, index, summary, projection.history[index - 1]["timestamp"]))
     records: list[ContextCompactionObservation | ToolCallObservation] = [
         ContextCompactionObservation(
             invocation_id=invocation.invocation_id,
             trigger="automatic",
             outcome="completed" if summary else "failed",
             summary=summary,
-            observed_at=projection.history[index - 1]["timestamp"],
-            before_model_call=refs.get(index - 1),
+            observed_at=observed_at,
+            before_model_call=refs.get(before),
             model_calls=[refs[index]] if index in refs else [],
-            after_model_call=refs.get(index + 1),
+            after_model_call=refs.get((index or before) + 1),
         )
-        for index, summary in projection.compactions.items()
+        for before, index, summary, observed_at in sorted(compactions, key=lambda compaction: compaction[0])
     ]
     for tool in projection.tools:
         status, error_type = tool.status, tool.error_type
