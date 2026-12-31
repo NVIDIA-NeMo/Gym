@@ -2191,6 +2191,15 @@ def test_a_command_is_told_where_to_write_and_how_to_reach_the_policy(tmp_path):
     assert "NEMO_GYM_POLICY_API_KEY=dummy" in script
 
 
+def test_hosted_command_reads_the_key_only_inside_the_driver(tmp_path, monkeypatch):
+    endpoint = {"base_url": "https://example.com/v1", "model": "hosted", "api_key_env": "HOSTED_API_KEY"}
+    monkeypatch.setenv("HOSTED_API_KEY", "submitter-value")
+    script = _render_command(tmp_path, "harness", policy_model=None, remote_endpoint=endpoint)
+    assert "submitter-value" not in script
+    assert "oc.env:HOSTED_API_KEY" not in script
+    assert 'export NEMO_GYM_POLICY_API_KEY="${HOSTED_API_KEY:?}"' in script
+
+
 def test_a_command_keeps_the_driver_env_the_config_declared(tmp_path):
     script = _render_command(tmp_path, "harness", env={"AWS_ACCESS_KEY_ID": "lit:AKIAFAKE"})
 

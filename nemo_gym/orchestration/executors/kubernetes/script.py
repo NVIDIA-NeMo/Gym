@@ -255,6 +255,7 @@ def _driver_command(
         ref=gi.ref if gi else None,
         prepare_cmd=prepare_cmd,
         command=benchmark.command,
+        policy_api_key_env=config.driver.remote_endpoint.api_key_env if config.driver.remote_endpoint else None,
         extras=("sandbox",),
     )
 

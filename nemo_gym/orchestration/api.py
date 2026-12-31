@@ -231,6 +231,10 @@ class VllmServiceConfig(BaseModelServiceConfig):
                 self.health_check.port = self.port
             if "timeout_seconds" not in self.health_check.model_fields_set:
                 self.health_check.timeout_seconds = 1800
+        return self
+
+    @model_validator(mode="after")
+    def _validate_serving_args(self) -> "VllmServiceConfig":
         if self.serving_args() or self.enable_auto_tool_choice is not None:
             flags = {arg.partition("=")[0].replace("_", "-") for arg in shlex.split(self.extra_args)}
             for name in (
@@ -241,6 +245,9 @@ class VllmServiceConfig(BaseModelServiceConfig):
                 "chat_template",
             ):
                 flag = "--" + name.replace("_", "-")
+                if name == "enable_auto_tool_choice" and self.enable_auto_tool_choice is not None:
+                    if "--no-enable-auto-tool-choice" in flags:
+                        raise ValueError("Remove --no-enable-auto-tool-choice from extra_args.")
                 if getattr(self, name) is not None and flag in flags:
                     raise ValueError(f"Set {name} only once. Remove {flag} from extra_args.")
             if self.enable_auto_tool_choice and not self.tool_call_parser and "--tool-call-parser" not in flags:
@@ -988,7 +995,7 @@ class SubmitConfig(_StrictModel):
                 nested = bench.run
                 for part in key.split("."):
                     nested = nested.get(part) if isinstance(nested, dict) else None
-                if any(setting is False or setting == "false" for setting in (nested, value)):
+                if any(str(setting).lower() in {"false", "0", "no", "off"} for setting in (nested, value)):
                     raise ValueError(
                         f"Benchmark {name!r} disables uses_reasoning_parser but the service sets reasoning_parser"
                     )
@@ -1043,7 +1050,10 @@ class SubmitConfig(_StrictModel):
                         f"Benchmark '{bench_name}' run config already sets {conflicts} "
                         f"but {owner} is also set ({differing}). Remove one."
                     )
+                # Custom commands have no Hydra resolver. The driver shell reads the key in its container.
                 benchmark.run.update(copy.deepcopy(policy_run))
+                if endpoint is not None and benchmark.command is not None:
+                    benchmark.run.pop("policy_api_key")
 
         return self
 
