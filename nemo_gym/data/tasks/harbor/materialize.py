@@ -3,6 +3,7 @@
 
 """Turn loaded tasks into episode rows and the run config that serves them."""
 
+import hashlib
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -241,9 +242,16 @@ def taskset_mapping(tasks: list[HarborTask], folder: Path) -> dict[str, Any]:
     return mapping
 
 
+def images_digest(image_pins: Mapping[str, Mapping[str, str]]) -> str:
+    """The digest of the image each task starts in each role, which no task digest covers."""
+    return hashlib.sha256(json.dumps(image_pins, sort_keys=True).encode()).hexdigest()
+
+
 def dataset_entry(taskset: str, rows_path: Path, dataset: GymDatasetConfig | None = None) -> dict[str, Any]:
     """The ``datasets:`` entry that declares a taskset's rows, from the dataset's ``[gym]`` table.
 
+    ``name`` uses the explicit dataset identity when declared, otherwise the taskset name.
+    When the two differ, ``taskset`` preserves schema lookup and agent admission for the original taskset.
     ``type`` is the split the rows enter (``GymDatasetConfig.effective_type``: the declared one, else
     ``validation`` with a license, else ``benchmark``) and ``license`` the declared one, so a hub dataset
     without a license is a benchmark that evaluates and never trains, and a ``train`` or ``validation``
@@ -257,7 +265,9 @@ def dataset_entry(taskset: str, rows_path: Path, dataset: GymDatasetConfig | Non
     written by the preparation that generates this entry.
     """
     dataset = dataset or GymDatasetConfig()
-    entry: dict[str, Any] = {"name": taskset, "type": dataset.effective_type}
+    entry: dict[str, Any] = {"name": dataset.name or taskset, "type": dataset.effective_type}
+    if entry["name"] != taskset:
+        entry["taskset"] = taskset
     if dataset.license is not None:
         entry["license"] = dataset.license
     if dataset.domain is not None:
@@ -282,6 +292,7 @@ def run_config(
     dataset_digest: str | None = None,
     dataset_toml_digest: str | None = None,
     dataset: GymDatasetConfig | None = None,
+    image_pins: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """The run-config blocks that bind one taskset to the ``harbor`` environment server.
 
@@ -291,11 +302,15 @@ def run_config(
     ``dataset.toml``: split, license, repeats and catalog metadata), which is where rollout collection
     looks for datasets. Rows route to the environment server by taskset. The taskset mapping records the
     dataset digest and the ``dataset.toml`` digest, so the run config says which dataset ran and
-    whether the Gym layer or upstream moved between two runs.
+    whether the Gym layer or upstream moved between two runs. ``images_digest`` pins the image each task starts in
+    each role (``image_pins``, as prepare records them), so a resume can tell that a moved folder serves the same
+    sandboxes.
     """
     agent_name = agent_instance(taskset)
     environment_name = environment_server_instance(taskset)
     mapping = taskset_mapping(tasks, folder)
+    if image_pins is not None:
+        mapping["images_digest"] = images_digest(image_pins)
     if dataset_digest is not None:
         mapping["dataset_digest"] = dataset_digest
     if dataset_toml_digest is not None:

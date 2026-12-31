@@ -5,10 +5,32 @@ kind: benchmark
 integration_profile: custom-gym-agent-loop
 domain: games
 description: Deterministic gym_v adapter qualification tasks, not a published leaderboard suite.
-modality: multimodal
+modality:
+- text
+- image
 licensing: Apache-2.0
 authors:
   - Aroshan Ghias
+maintainers:
+- aroshanghias-nvd
+capabilities:
+- reasoning
+- reasoning/spatial_temporal_reasoning
+- reasoning/deductive_reasoning
+- planning_and_autonomy
+- planning_and_autonomy/strategy_and_search
+- multimodal_input_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- tool_and_computer_use
+- tool_and_computer_use/env_feedback_interpretation
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+domains:
+- sports_recreation
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: no-network
 reward:
   range: [0.0, 1.0]
   higher_is_better: true

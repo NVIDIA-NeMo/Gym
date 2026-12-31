@@ -7,6 +7,7 @@
 import argparse
 import asyncio
 import re
+import ssl
 import sys
 import urllib.parse
 from collections.abc import Mapping
@@ -31,7 +32,7 @@ async def cleanup_sandboxes(
     run_id: str,
     user: str,
     reap: bool,
-    tls_verify: bool = False,
+    tls_verify: bool | ssl.SSLContext = False,
 ) -> int:
     """List exact run-owned sandboxes and optionally delete them."""
     base_url = domain.strip().rstrip("/")
@@ -47,10 +48,8 @@ async def cleanup_sandboxes(
         scope[key] = normalized[:63].strip("._-") or "metadata"
 
     connector_kwargs: dict[str, Any] = {"limit": REAP_CONCURRENCY, "limit_per_host": REAP_CONCURRENCY}
-    # Same default as the provider's connection.tls_verify: no certificate verification
-    # unless asked for, so cells behind a self-signed load balancer work out of the box.
-    if not tls_verify:
-        connector_kwargs["ssl"] = False
+    if tls_verify is not True:
+        connector_kwargs["ssl"] = tls_verify
     connector = aiohttp.TCPConnector(**connector_kwargs)
     timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
     async with aiohttp.ClientSession(
@@ -150,7 +149,7 @@ def _run(
     protocol: str,
     args: argparse.Namespace,
     *,
-    tls_verify: bool = False,
+    tls_verify: bool | ssl.SSLContext = False,
 ) -> int:
     """Run the cleanup and turn its failures into a message and a status."""
     try:
@@ -231,7 +230,14 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(protocol, str) or protocol.strip() not in {"http", "https"}:
             raise ValueError("connection config 'sandbox.opensandbox.connection.protocol' must be http or https")
 
-        tls_verify = bool(connection.get("tls_verify", False)) or args.tls_verify
+        bundle = connection.get("ca_bundle_path")
+        if bundle is not None and (not isinstance(bundle, str) or not bundle.strip()):
+            raise ValueError("connection.ca_bundle_path must be a non-empty PEM file path")
+        tls_verify = (
+            ssl.create_default_context(cafile=bundle)
+            if bundle is not None
+            else bool(connection.get("tls_verify", False)) or args.tls_verify
+        )
 
         return _run(parser, domain.strip(), access_key.strip(), protocol.strip(), args, tls_verify=tls_verify)
     except yaml.YAMLError:

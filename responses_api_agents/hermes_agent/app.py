@@ -54,7 +54,9 @@ from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_confi
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     MediaFile,
@@ -71,6 +73,7 @@ from nemo_gym.core import (
     NeMoGymResponseUsage,
     NeMoGymSummary,
     UnsupportedContentError,
+    current_model_call_reasoning_effort,
 )
 from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.sandbox import (
@@ -91,8 +94,8 @@ from nemo_gym.trajectory import (
     ToolCallObservation,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from responses_api_agents.hermes_agent.observability import normalize_hermes_messages
-from responses_api_agents.hermes_agent.runtime import builtin_toolsets, host_python
+from responses_api_agents.hermes_agent.observability import hermes_tool_observations, normalize_hermes_messages
+from responses_api_agents.hermes_agent.runtime import HERMES_SOURCE, builtin_toolsets, bundled_host_source, host_python
 from responses_api_agents.hermes_agent.sandbox import (
     HarnessProcessInfo,
     HermesPlatformUnsupportedError,
@@ -364,6 +367,8 @@ def _split_input_to_user_and_history(input_items) -> tuple[str | list[dict[str, 
 
 class HermesAgentConfig(BaseResponsesAPIAgentConfig):
     gzip_requests_enabled: bool = False
+    hermes_version: str | None = None
+    hermes_repo: str | None = None
     resources_server: ResourcesServerRef | None = None
     model_server: ModelServerRef
     model: Optional[str] = None
@@ -402,6 +407,10 @@ class HermesAgentConfig(BaseResponsesAPIAgentConfig):
     # windows under 64,000 tokens.
     context_length: Optional[int] = Field(default=None, ge=64_000)
     chat_template_kwargs_enabled: bool = True
+    retain_inline_tokens_on_tool_id_change: bool = Field(
+        default=False,
+        description="Keep inline token arrays across tool ID changes when the template omits call and result IDs.",
+    )
     api_key: Optional[str] = None
     delegation_max_iterations: int = 50
     checkpoints_enabled: bool = False
@@ -427,7 +436,18 @@ class HermesAgent(SimpleResponsesAPIAgent):
         error = str(native_result.get("error") or "")
         if _is_context_overflow(native_result):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
+        # The time limit comes before the output-token limit, as in the other adapters: a run stopped at its
+        # deadline names the deadline, whatever its last reply looked like.
+        if native_result.get("stop_reason") == "wall_time":
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if (
+            native_result.get("failure_reason") == _OUTPUT_TRUNCATED_REASON
+            or error == _TRUNCATION_ERROR
+            or (bool(native_result.get("partial")) and error in _OUTPUT_LIMIT_ERRORS)
+        ):
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
         if _is_limit_result(native_result):
+            # The step limit, or a request the endpoint refused as too large.
             return AgentOutcome(failure_kind=AGENT_LIMIT)
         if native_result.get("failed"):
             match = _HTTP_STATUS.search(error)
@@ -443,6 +463,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
     config: HermesAgentConfig
     # The harness runs inside the task sandbox and calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
+    supports_row_reasoning_effort: ClassVar[bool] = True
     sem: Semaphore = None
     # Set of agents currently running run_conversation, plus a flag tracking whether the single
     # shared SIGTERM dispatcher has been installed on the event loop. See _ensure_sigterm_handler.
@@ -490,6 +511,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 result if isinstance(result, dict) else {"failed": True},
                 output.get("observations"),
                 runtime_info=state.runtime_info,
+                agent_instance=self.session_agent_instance("hermes", state.request.agent_session_id),
             )
         observations = state.observations or AgentObservationBundle(
             source="hermes", gaps=[ObservationGap(code="observation_capture_failed")]
@@ -672,6 +694,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         raw_observations: Any,
         *,
         runtime_info: HarnessProcessInfo | None,
+        agent_instance: str | None = None,
     ) -> AgentObservationBundle:
         context_limited = self.classify_outcome(result).failure_kind == MODEL_CONTEXT_LIMIT
         gaps = [] if runtime_info is not None else [ObservationGap(code="runtime_info_unavailable")]
@@ -685,6 +708,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                     records.append(
                         AgentInvocation(
                             invocation_id=invocation_id,
+                            agent_instance=agent_instance,
                             parent_invocation_id=raw_invocation.get("parent_invocation_id"),
                             spawned_by_tool_call_id=raw_invocation.get("spawned_by_tool_call_id"),
                             status="incomplete" if root_context_limit else raw_invocation.get("status", "unknown"),
@@ -702,7 +726,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                         )
                     )
                 records.extend(
-                    ToolCallObservation.model_validate(tool) for tool in raw_observations.get("tools") or []
+                    hermes_tool_observations(raw_observations, self.config.model_server, agent_instance, gaps)
                 )
                 records.extend(
                     ContextCompactionObservation.model_validate(
@@ -717,6 +741,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                     for compaction in raw_observations.get("compactions") or []
                 )
                 return AgentObservationBundle(
+                    schema_version="2.0",
                     source="hermes",
                     records=records,
                     gaps=[*gaps, *(ObservationGap.model_validate(gap) for gap in raw_observations.get("gaps") or [])],
@@ -743,6 +768,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         records: list[AgentInvocation | ToolCallObservation] = [
             AgentInvocation(
                 invocation_id="root",
+                agent_instance=agent_instance,
                 status="incomplete" if context_limited else invocation_status,
                 stop_reason="context_limit" if context_limited else result.get("stop_reason"),
                 conversation=normalize_hermes_messages(messages),
@@ -758,13 +784,14 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 records.append(
                     ToolCallObservation(
                         invocation_id="root",
+                        agent_instance=agent_instance,
                         tool_call_id=str(tool_call.get("id") or ""),
                         tool_name=str(function.get("name") or ""),
-                        timing_source="harness",
-                        status="completed",
+                        # A request in conversation history does not establish execution or completion.
+                        status="unknown",
                     )
                 )
-        return AgentObservationBundle(source="hermes", records=records, gaps=gaps)
+        return AgentObservationBundle(schema_version="2.0", source="hermes", records=records, gaps=gaps)
 
     def _worker_payload(
         self,
@@ -775,6 +802,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         mcp_accesses: list[MCPToolAccess],
     ) -> dict[str, Any]:
         params = self._conversation_params(body)
+        agent_instance = self.session_agent_instance("hermes", agent_session_id)
         enabled_toolsets = self.config.enabled_toolsets
         if enabled_toolsets is not None:
             # A restricted tool list would otherwise hide the tools this episode was granted.
@@ -783,6 +811,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
             "gzip_requests_enabled": self.config.gzip_requests_enabled,
             "agent_session_id": agent_session_id,
             "chat_template_kwargs_enabled": self.config.chat_template_kwargs_enabled,
+            "retain_inline_tokens_on_tool_id_change": self.config.retain_inline_tokens_on_tool_id_change,
             "config_yaml": self._build_config(mcp_accesses),
             "disabled_toolsets": self.config.disabled_toolsets,
             "enabled_toolsets": enabled_toolsets,
@@ -792,11 +821,13 @@ class HermesAgent(SimpleResponsesAPIAgent):
             "max_turns": self.config.max_turns,
             "model": self._model_name(),
             # The sandbox reaches the Model Server directly; the rollout prefix keeps its calls correlated.
-            "model_base_url": self.resolve_model_base_url(self.config.model_server.name, rollout_id),
-            # Compression is a side call that token capture does not deliver, so no training framework trains it: it
-            # keeps its own sampling.
+            "model_base_url": self.resolve_model_base_url(
+                self.config.model_server.name, rollout_id, agent_instance=agent_instance
+            ),
+            # Compression keeps its own sampling; the configured capture/selection policy determines whether its
+            # generated summary is trained.
             "compression_model_base_url": self.resolve_model_base_url(
-                self.config.model_server.name, rollout_id, trained=False
+                self.config.model_server.name, rollout_id, trained=False, agent_instance=agent_instance
             ),
             "terminal_timeout": self.config.terminal_timeout,
         }
@@ -866,7 +897,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
             retain_provider_failure=True,
         )
         response = self.report_outcome(response, result)
-        if self.classify_outcome(result).failure_kind == MODEL_CONTEXT_LIMIT:
+        # A run that its context window or its time limit ended is incomplete, not failed, also when Hermes
+        # recorded an error while it was stopping: the work it kept is graded. ``hermes_error`` keeps the text.
+        if self.classify_outcome(result).failure_kind in (MODEL_CONTEXT_LIMIT, AGENT_TIMEOUT):
             response = response.model_copy(update={"status": "incomplete", "error": None})
         # Verifiers see Gym's MCP naming; the model's own names stay in the captured model calls.
         server_names = [access.name for access in mcp_accesses]
@@ -888,7 +921,12 @@ class HermesAgent(SimpleResponsesAPIAgent):
             )
         return AgentEpisode(
             response=response,
-            observations=self._sandbox_observations(result, output.get("observations"), runtime_info=runtime),
+            observations=self._sandbox_observations(
+                result,
+                output.get("observations"),
+                runtime_info=runtime,
+                agent_instance=self.session_agent_instance("hermes", agent_session_id),
+            ),
         )
 
     def _validate_request(
@@ -965,6 +1003,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 part for part in (self.config.system_prompt, body.instructions, input_system) if part
             )
             or None,
+            "reasoning_effort": current_model_call_reasoning_effort(),
             "temperature": body.temperature if body.temperature is not None else self.config.temperature,
             "max_tokens": self.config.max_tokens,
         }
@@ -975,6 +1014,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         body: NeMoGymResponseCreateParamsNonStreaming,
         result: dict[str, Any],
         model_name: str,
+        hermes_source: str = HERMES_SOURCE,
         interrupted_by_dispatch: bool = False,
         n_input: int = 0,
         retain_provider_failure: bool = False,
@@ -1033,6 +1073,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
             "failed": "true" if result.get("failed") else "false",
             "partial": "true" if result.get("partial") else "false",
         }
+        revision = hermes_source.rsplit("@", 1)[-1]
+        if re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+            metadata["hermes_commit"] = revision.lower()
         if isinstance(result.get("api_calls"), int):
             metadata["turns"] = str(result["api_calls"])
         if result.get("stop_reason"):
@@ -1051,8 +1094,11 @@ class HermesAgent(SimpleResponsesAPIAgent):
 
             response_error = ResponseError(code="server_error", message=str(harness_error)[:2000])
 
+        terminal_response_id = result.get("terminal_response_id")
+        if not isinstance(terminal_response_id, str) or not terminal_response_id.strip():
+            terminal_response_id = None
         return NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            id=terminal_response_id or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=model_name,
             object="response",
@@ -1090,6 +1136,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                     result,
                     worker.get("observations"),
                     runtime_info=parse_runtime_info(worker.get("runtime")),
+                    agent_instance=self.session_agent_instance("hermes", payload["agent_session_id"]),
                 )
             except Exception:
                 LOG.exception("Unable to project Hermes worker observations")
@@ -1104,6 +1151,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
             body=body,
             result=result,
             model_name=self._model_name(),
+            hermes_source=bundled_host_source() or HERMES_SOURCE,
             interrupted_by_dispatch=interrupted,
             n_input=len(payload["history"]) + 1,
             retain_provider_failure=True,

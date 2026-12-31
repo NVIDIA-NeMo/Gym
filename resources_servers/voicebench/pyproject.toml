@@ -44,6 +44,7 @@ override-dependencies = [
     "scikit-learn>=1.5,<1.8",
 ]
 exclude-dependencies = [
+    "orjson",
     "fasttext-wheel",
     "alembic",
     "blinker",

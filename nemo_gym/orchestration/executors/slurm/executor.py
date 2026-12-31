@@ -21,16 +21,19 @@ Its recovery of a run's chain (``chain``) and its judge-only jobs (``judge_job``
 import getpass
 import re
 import shlex
+import sys
 import tempfile
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from nemo_gym import __version__
+from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME, JOB_SCRIPT_FILENAME
 from nemo_gym.eval.recovery.evidence import (
     CollectedEvidence,
 )
@@ -63,18 +66,21 @@ from nemo_gym.orchestration.executors.slurm.chain import (
 from nemo_gym.orchestration.executors.slurm.judge_job import (
     JudgeJobs,
 )
+from nemo_gym.orchestration.executors.slurm.resume_script import SUBMITTING_NAME
 from nemo_gym.orchestration.executors.slurm.scheduler import (
     _RESUBMIT_LOCK,
+    _UNCONFIRMED,
     _VALID_BENCHMARK_NAME,
     _chain_live_check,
     _parse_sbatch_results,
-    _sbatch_command,
     _submission_env_exports,
     _submission_exports,
+    _submit_commands,
 )
 from nemo_gym.orchestration.executors.slurm.script import (
     _resolve_env,
     build_sbatch_script,
+    planned_directories,
     planned_log_sources,
 )
 from nemo_gym.orchestration.executors.slurm_control import parse_terminate_output, render_terminate_script
@@ -86,8 +92,8 @@ from nemo_gym.orchestration.executors.slurm_status import (
     render_status_script,
 )
 from nemo_gym.orchestration.jobs import (
-    ARTIFACTS_DIRNAME,
     LOGS_DIRNAME,
+    MANIFEST_NAME,
     RESOLVED_CONFIG_NAME,
     BenchmarkJob,
     JobKey,
@@ -147,6 +153,21 @@ def _validate_mounts(config: SubmitConfig, conn: Connection) -> None:
         raise ValueError(f"Mount src paths do not exist:\n{details}")
 
 
+def _write_run_record(conn: Connection, remote: Path, content: str, **kwargs: bool) -> None:
+    """Write a run record, keeping the manifest readable by others whatever the submitter's umask is."""
+    conn.write_text(remote, content, readable=remote.name == MANIFEST_NAME, **kwargs)
+
+
+def _validate_env_file(compute: SlurmComputeConfig, conn: Connection) -> None:
+    # Each job reads the file when it starts and keeps its submitted values when it cannot, so a wrong path fails here.
+    if compute.env_file is None:
+        return
+    path = shlex.quote(compute.env_file)
+    check = f"test -f {path} && test -r {path} || echo __GYM_UNREADABLE_ENV_FILE"
+    if "__GYM_UNREADABLE_ENV_FILE" in conn.run([check]):
+        raise ValueError(f"compute env_file is not a readable file on the cluster: {compute.env_file!r}")
+
+
 class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Terminable, LogReadable, Inspectable):
     """Slurm executor for Pyxis-enabled clusters (https://github.com/NVIDIA/pyxis).
 
@@ -183,44 +204,63 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
             self._dry_run(config, compute, remote_run_dir)
             return None
 
+        record = self._pending_record(
+            cluster,
+            compute,
+            gym_job_id,
+            now,
+            remote_run_dir,
+            benchmark_names,
+            planned_log_sources(config, compute),
+            config,
+        )
+        record.environment = self.submission_environment(
+            config,
+            required_env=compute.forward_env,
+            forwarded_env=[*compute.forward_env, *([config.otel.token_env] if token is not None else [])],
+        )
         with tempfile.TemporaryDirectory(prefix="gym-submit-") as staging_str:
             staging = self._stage(config, compute, remote_run_dir, Path(staging_str))
             with get_connection(compute.hostname) as conn:
                 _validate_mounts(config, conn)
+                _validate_env_file(compute, conn)
                 ref_check.result()
                 conn.copy(staging, remote_run_dir)
                 token_export = [f"export {config.otel.token_env}={shlex.quote(token)}"] if token is not None else []
-                output = conn.run(
-                    submission_env
-                    + token_export
-                    + [_sbatch_command(name, remote_run_dir / name / "job.sh") for name in benchmark_names]
+                # Both copies of the record exist before the first sbatch: from here on, a job may be queued whatever
+                # happens to this process or its connection.
+                write_record = partial(_write_run_record, conn)
+                self.persist_pending(record, config, write_record)
+                submits = _submit_commands(
+                    {name: remote_run_dir / name / JOB_SCRIPT_FILENAME for name in benchmark_names}
                 )
-                record = self._build_record(
-                    cluster,
-                    compute,
-                    gym_job_id,
-                    now,
-                    remote_run_dir,
-                    benchmark_names,
-                    output,
-                    planned_log_sources(config, compute),
-                )
-                record.environment = self.submission_environment(
-                    config,
-                    required_env=compute.forward_env,
-                    forwarded_env=[*compute.forward_env, *([config.otel.token_env] if token is not None else [])],
-                )
-                # Inside the connection, because that is the transport persist()
+                # Said now, because a command killed while Slurm is asked cannot say it later.
+                print(f"Submitting {gym_job_id}; its record is in {remote_run_dir}", file=sys.stderr)
+                try:
+                    output = conn.run([*submission_env, *token_export, *submits])
+                except Exception as error:
+                    raise RuntimeError(
+                        f"Slurm's reply to submission {gym_job_id} was lost, so its jobs may be queued or running. "
+                        f"Before submitting again, check `gym job status {gym_job_id}` and cancel what you do not "
+                        f"need. Its record is in {remote_run_dir}. Cause: {error}"
+                    ) from error
+                record = self._with_sbatch_results(record, output)
+                # Inside the connection, because that is the transport the write
                 # needs and reopening one would cost a second connection per
                 # submit. Ordering and failure handling live in the base class.
-                self.persist(record, config, conn.write_text)
+                self.persist_submitted(record, write_record)
 
         return record
 
     def export_tracking(
-        self, record: SubmissionRecord, benchmark: str, evidence: CollectedEvidence | None
+        self,
+        record: SubmissionRecord,
+        benchmark: str,
+        evidence: CollectedEvidence | None,
+        *,
+        post_run: str | None = None,
     ) -> dict[str, Any]:
-        """Run `gym eval export mlflow` on the run's saved artifacts from the login host, and report its result.
+        """Run a configured export or finalize live MLflow tracking on the login host.
 
         The export runs where the remote Store reader runs, with the run's saved pinned Gym install (and its MLflow
         extra) in a temporary checkout: it only reads the saved artifacts and talks to the tracking server, so it needs
@@ -229,31 +269,48 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         the run lock, prepares the health metrics and writes the receipt bound to the artifact digests, and skips a run
         that already has one. The resubmit lock is held and no job of the chain may be live meanwhile.
         """
-        from nemo_gym.orchestration.executors.utils import flatten_run_args
+        from nemo_gym.orchestration.executors.utils import flatten_export_args, flatten_run_args
+        from nemo_gym.orchestration.exports import effective_exports, export_install_extras, export_run_settings
+
+        name = post_run or "mlflow"
 
         def failed(error: str) -> dict[str, Any]:
-            return {"exporter": "mlflow", "host": "login", "state": "failed", "error": error}
+            return {"exporter": name, "host": "login", "state": "failed", "error": error}
 
         job_dir = Path(record.benchmark_job(benchmark).job_dir)
         try:
             with get_connection(record.hostname) as conn:
-                config = self._saved_config(conn, Path(record.run_dir))
+                config = self._saved_config(conn, self._config_dir(conn, record, benchmark))
                 install = config.driver.gym_install
                 if install is None or re.fullmatch(r"[0-9a-fA-F]{40}", install.ref) is None:
                     return failed("the post-run export requires the run's saved immutable Gym ref")
-                run = config.driver.benchmarks[benchmark].run
-                settings = {k: v for k, v in run.items() if k.startswith("mlflow_") or k == "upload_rollouts"}
-                rollouts = job_dir / "artifacts" / "rollouts.jsonl"
-                command = " ".join(
-                    ["gym eval export mlflow", shlex.quote(f"+rollouts_jsonl_fpath={rollouts}")]
-                    + flatten_run_args(settings)
-                )
+                if post_run is not None:
+                    exports = effective_exports(config, benchmark)
+                    if name not in exports:
+                        return failed(f"{name} is no longer configured for {benchmark}")
+                    settings = export_run_settings(
+                        name, exports[name], benchmark_name=benchmark, gym_job_id=record.gym_job_id, bench_dir=job_dir
+                    )
+                    command = " ".join(
+                        ["python3 -m nemo_gym.orchestration.export_step", shlex.quote(name)]
+                        + flatten_export_args(settings)
+                    )
+                    extras = export_install_extras([name])
+                else:
+                    run = config.driver.benchmarks[benchmark].run
+                    settings = {k: v for k, v in run.items() if k.startswith("mlflow_") or k == "upload_rollouts"}
+                    rollouts = job_dir / "artifacts" / "rollouts.jsonl"
+                    command = " ".join(
+                        ["gym eval export mlflow", shlex.quote(f"+rollouts_jsonl_fpath={rollouts}")]
+                        + flatten_run_args(settings)
+                    )
+                    extras = ("mlflow",)
                 entrypoint = render_driver_entrypoint(
                     repo=install.repo,
                     ref=install.ref,
                     prepare_cmd=None,
                     command=command,
-                    extras=("mlflow",),
+                    extras=extras,
                     cleanup=True,
                 )
                 chain = evidence.job_chain if evidence is not None else []
@@ -272,10 +329,10 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                 output = conn.run(commands)
         except (RuntimeError, OSError, ValueError) as error:
             return failed(str(error))
-        state = re.findall(r"^Export mlflow: (\w+)$", output, re.MULTILINE)
+        state = re.findall(rf"^Export {re.escape(name)}: (\w+)$", output, re.MULTILINE)
         run_id = re.findall(r"^  run_id: (\S+)$", output, re.MULTILINE)
         rc = re.findall(r"^__GYM_EXPORT_RC:(\d+)$", output, re.MULTILINE)
-        result = {"exporter": "mlflow", "host": "login", "state": state[-1] if state else "failed"}
+        result = {"exporter": name, "host": "login", "state": state[-1] if state else "failed"}
         if run_id:
             result["run_id"] = run_id[-1]
         if result["state"] not in ("succeeded", "skipped") or rc != ["0"]:
@@ -287,11 +344,11 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         """The Gym commit this launcher runs; the same value the judge-only job and a repin are checked against."""
         return installed_gym_commit()
 
-    def gym_pin(self, record: SubmissionRecord) -> str | None:
+    def gym_pin(self, record: SubmissionRecord, *, benchmark: str | None = None) -> str | None:
         """The full Gym commit the run's saved config pins its driver to; None when there is none or it is unreadable."""
         try:
             with get_connection(record.hostname) as conn:
-                install = self._saved_config(conn, Path(record.run_dir)).driver.gym_install
+                install = self._saved_config(conn, self._config_dir(conn, record, benchmark)).driver.gym_install
         except (OSError, RuntimeError, ValueError):
             return None
         ref = install.ref if install is not None else None
@@ -317,9 +374,15 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         """Cancel everything of `job` that is queued or running, the pending jobs first, in one script."""
         with get_connection(record.hostname) as conn:
             output = conn.run(render_terminate_script(job))
-        _, errors = parse_terminate_output(output)
+        stopped, errors = parse_terminate_output(output)
         if errors:
             raise RuntimeError(f"Could not stop {job.benchmark}: {'; '.join(errors)}")
+        ref = JobRef(record, job)
+        if not stopped and job.job_id is None and not self.query_states([ref])[ref.key].job_ids:
+            raise RuntimeError(
+                f"Slurm has no queued or running job of {job.benchmark}, so nothing was stopped. If its submission was "
+                "interrupted, Slurm may still queue it: check its status again."
+            )
 
     def stream_logs(
         self, record: SubmissionRecord, job: BenchmarkJob, *, source: LogSource, tail: int | None, follow: bool
@@ -335,13 +398,23 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         return iter(parse_log_output(output, path))
 
     @staticmethod
+    def _config_dir(conn: Connection, record: SubmissionRecord, benchmark: str | None) -> Path:
+        """Use the benchmark's own config after its first independent recovery."""
+        if benchmark is not None and len(record.benchmarks) > 1:
+            job_dir = Path(record.benchmark_job(benchmark).job_dir)
+            path = shlex.quote(str(job_dir / RESOLVED_CONFIG_NAME))
+            if conn.run([f"if test -e {path}; then echo present; fi"]).strip() == "present":
+                return job_dir
+        return Path(record.run_dir)
+
+    @staticmethod
     def _saved_config(conn: Connection, run_dir: Path) -> SubmitConfig:
-        """The resolved config `persist()` saved for this run, so a resubmit repeats what submit did."""
+        """The resolved config saved for this run when it was submitted, so a resubmit repeats what submit did."""
         resolved = run_dir / RESOLVED_CONFIG_NAME
         text = conn.run([f"cat {shlex.quote(str(resolved))}"])
         return SubmitConfig.model_validate(yaml.safe_load(text), context={SAVED_CONFIG: True})
 
-    def _build_record(
+    def _pending_record(
         self,
         cluster: str,
         compute: SlurmComputeConfig,
@@ -349,25 +422,19 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         now: datetime,
         remote_run_dir: Path,
         benchmark_names: list[str],
-        output: str,
         log_sources: list[LogSource],
+        config: SubmitConfig,
     ) -> SubmissionRecord:
-        results = _parse_sbatch_results(output)
-        benchmarks = []
-        for name in benchmark_names:
-            # A benchmark absent from the output produced no marker line at all —
-            # the shell died before reaching it, or the transport truncated. That
-            # is a failure, not a success with a missing id.
-            job_id, error = results.get(name, (None, "sbatch produced no result for this benchmark"))
-            benchmarks.append(
-                BenchmarkJob(
-                    benchmark=name,
-                    job_dir=str(remote_run_dir / name),
-                    job_id=job_id,
-                    error=error,
-                    log_sources=log_sources,
-                )
+        """The submission before Slurm is asked: its jobs have neither an id nor an error yet."""
+        benchmarks = [
+            BenchmarkJob(
+                benchmark=name,
+                job_dir=str(remote_run_dir / name),
+                log_sources=log_sources,
+                **planned_directories(config, name, remote_run_dir / name),
             )
+            for name in benchmark_names
+        ]
         return SubmissionRecord(
             gym_job_id=gym_job_id,
             gym_version=__version__,
@@ -380,6 +447,16 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
             submitted_by=getpass.getuser(),
             benchmarks=benchmarks,
         )
+
+    @staticmethod
+    def _with_sbatch_results(record: SubmissionRecord, output: str) -> SubmissionRecord:
+        results = _parse_sbatch_results(output)
+        benchmarks = []
+        for job in record.benchmarks:
+            # The connection may have dropped after Slurm accepted the job but before its marker arrived.
+            job_id, error = results.get(job.benchmark, (None, _UNCONFIRMED + "no result for this benchmark"))
+            benchmarks.append(job.model_copy(update={"job_id": job_id, "error": error}))
+        return record.model_copy(update={"benchmarks": benchmarks})
 
     def _dry_run(self, config: SubmitConfig, compute: SlurmComputeConfig, remote_run_dir: Path) -> None:
         print(f"[dry-run] remote run dir: {remote_run_dir}")
@@ -402,14 +479,20 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         for name, benchmark in config.driver.benchmarks.items():
             bench_dir = staging / name
             bench_dir.mkdir()
+            # A resubmit can see the pending record before the remote submit shell even starts.
+            (bench_dir / SUBMITTING_NAME).touch()
             (bench_dir / LOGS_DIRNAME).mkdir()
             (bench_dir / ARTIFACTS_DIRNAME).mkdir()
+            # The caller's umask may be 077; these folders must stay readable like the run dir.
+            for directory in (bench_dir, bench_dir / LOGS_DIRNAME, bench_dir / ARTIFACTS_DIRNAME):
+                directory.chmod(0o755)
             script = build_sbatch_script(config, name, benchmark, compute, remote_run_dir / name)
-            job_script = bench_dir / "job.sh"
+            job_script = bench_dir / JOB_SCRIPT_FILENAME
             job_script.write_text(script)
             job_script.chmod(0o600)
             if otel_active(config):
                 (bench_dir / COLLECTOR_DIR).mkdir()
+                (bench_dir / COLLECTOR_DIR).chmod(0o755)
                 (bench_dir / COLLECTOR_DIR / COLLECTOR_CONFIG_NAME).write_text(
                     render_collector_config(config, name, remote_run_dir / name)
                 )

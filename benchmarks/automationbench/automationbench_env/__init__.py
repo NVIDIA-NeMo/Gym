@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """AutomationBench scored with the guardrail-gated headline metric.
 
 Upstream `partial_credit` counts a broken guardrail as a single failed

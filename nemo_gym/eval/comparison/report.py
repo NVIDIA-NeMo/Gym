@@ -29,6 +29,7 @@ from nemo_gym.eval.comparison.diff import _comparison_value
 from nemo_gym.eval.comparison.schema import (
     MAX_FLIPS_SHOWN,
     AgentComparison,
+    CheckpointConfirmation,
     ComparisonResult,
     FlipSummary,
     MetricRow,
@@ -45,6 +46,23 @@ MARKDOWN_REPORT_NAME = "compare_report.md"
 JSON_REPORT_NAME = "compare_report.json"
 
 MISSING = "—"
+_SELECTION_BIAS_HEADER = "Worst-case expected bias"
+_CONFIRMATION_COLUMNS = (
+    "Selection metric",
+    "Screening delta",
+    "Confirmation delta",
+    "Drop (screening − confirmation)",
+    _SELECTION_BIAS_HEADER,
+)
+_CONFIRMATION_NOTE = (
+    "The drop comes from one confirmation run. It can differ in size and sign from the expected screening bias."
+)
+_SELECTION_BIAS_EXPLANATION = (
+    "Expected bias is the selected checkpoint’s measured score minus its true score, averaged across repeated screens. "
+    "“Worst-case” means the size of that average error is greatest when all checkpoints have the same true score "
+    "and noise alone determines which one wins. The estimate assumes independent normal errors and holds each "
+    "checkpoint’s estimated standard error fixed."
+)
 
 
 def _confidence_percent(confidence_level: float) -> str:
@@ -83,6 +101,19 @@ def _fmt_signed(value: Optional[float]) -> str:
     return f"{value:+.4f}" if abs(value) < 10 else f"{value:+.2f}"
 
 
+def _fmt_selection_bias(value: float | None) -> str:
+    return MISSING if value is None else f"{value:+.4g}"
+
+
+def _confirmation_values(confirmation: CheckpointConfirmation) -> tuple[str, str, str, str]:
+    return (
+        _fmt_signed(confirmation.screening_delta),
+        _fmt_signed(confirmation.confirmation_delta),
+        _fmt_signed(confirmation.drop),
+        _fmt_selection_bias(confirmation.expected_selection_bias),
+    )
+
+
 def _fmt_ci(value: Optional[MetricValue]) -> str:
     if value is None or value.ci_low is None or value.ci_high is None:
         return MISSING
@@ -117,29 +148,148 @@ def _table(header: Sequence[str], alignments: Sequence[str], rows: Sequence[Sequ
     ]
 
 
-def _candidate_labels(result: ComparisonResult) -> List[str]:
-    if len(result.candidates) == 1:
+def _candidate_labels(candidates: Sequence[RunFile]) -> list[str]:
+    if len(candidates) == 1:
         return ["Candidate"]
-    return [f"Candidate {index + 1}" for index in range(len(result.candidates))]
+    return [f"Candidate {index + 1}" for index in range(len(candidates))]
 
 
-def _run_summary_table(result: ComparisonResult, comparison: AgentComparison) -> List[str]:
-    labels = _candidate_labels(result)
+def _pair_title(result: ComparisonResult, candidate_index: int | None) -> str:
+    selection = result.selection
+    # Compact reports contain just one run, even when it won from a later input position.
+    index = candidate_index or 0
+    run = result.candidates[index]
+    if candidate_index is None and selection is not None:
+        index = selection.winner_index
+    title = f"Candidate {index + 1} ({run.label}) vs baseline"
+    if selection is not None:
+        if index == selection.winner_index:
+            return f"{title} (selected)"
+        if selection.candidates[index].score is None:
+            return f"{title} (excluded from selection)"
+    return title
 
+
+def _no_shared_metrics_note(comparison: AgentComparison) -> str | None:
+    if comparison.candidate_index is not None and not any(
+        row.baseline is not None and any(row.candidates) for row in comparison.metrics
+    ):
+        return "This candidate and the baseline have no metrics in common, so no metric delta is available."
+    return None
+
+
+def _selection_lines(result: ComparisonResult, *, markdown: bool = False) -> list[str]:
+    """Describe the ranking and the signed estimate on the metric that chose the winner."""
+    selection = result.selection
+    if selection is None:
+        return [result.selection_unavailable_reason] if result.selection_unavailable_reason else []
+
+    def checkpoint(index: int) -> str:
+        paths = ", ".join(map(str, selection.candidates[index].run_paths))
+        label = "candidate" if len(result.candidates) > 1 else "checkpoint"
+        return f"{label} {index + 1} ({paths})"
+
+    comparison = next(c for c in result.comparisons if c.candidate_index in (None, selection.winner_index))
+    value = next(row for row in comparison.metrics if row.metric == selection.metric).candidates[0]
+    direction = "highest" if selection.direction == "maximize" else "lowest"
+    winner = "Winner among supplied checkpoints" if selection.candidates_without_runs else "Winner"
+    winner_checkpoint = checkpoint(selection.winner_index)
+    (candidate_agent,) = comparison.candidate_agents
+    if candidate_agent != comparison.baseline_agent:
+        winner_checkpoint += f" (candidate agent {candidate_agent!r}, baseline agent {comparison.baseline_agent!r})"
+    lines = [
+        f"{winner} for {direction} {selection.metric}: {winner_checkpoint}.",
+        f"Checkpoints with scores: {selection.competed} of {len(selection.candidates)}.",
+    ]
+    scores = ", ".join(
+        f"#{index}: {candidate.score:.4g}"
+        for index, candidate in enumerate(selection.candidates, start=1)
+        if candidate.score is not None
+    )
+    lines.append(f"Scores in checkpoint input order: {scores}. Ranking uses unrounded scores.")
+    delta = _fmt_signed(value.delta)
+    bias = _fmt_selection_bias(value.expected_selection_bias)
+    if markdown:
+        table = _table(
+            ["Selection metric", "Screening delta (candidate − baseline)", _SELECTION_BIAS_HEADER],
+            ["---", "---:", "---:"],
+            [[f"`{selection.metric}`", delta, bias]],
+        )
+        lines.append("\n".join(table))
+    else:
+        lines.append(
+            f"{selection.metric} · Screening delta (candidate − baseline): {delta}. {_SELECTION_BIAS_HEADER}: {bias}."
+        )
+    total = selection.competed + selection.candidates_without_runs
+    if total == 1:
+        lines.append("Only one checkpoint competed, so selection bias is zero.")
+    if selection.candidates_without_runs:
+        lines.append(
+            f"Screen size for the bias estimate: {selection.competed} with scores + "
+            f"{selection.candidates_without_runs} without runs = {total} checkpoints."
+        )
+        if selection.imputed_standard_error is not None:
+            lines.append(
+                f"Each checkpoint without runs uses an imputed standard error of "
+                f"{selection.imputed_standard_error:.4g} (the median among the supplied competitors)."
+            )
+    if value.delta is None:
+        lines.append(f"The baseline has no score for {selection.metric}. The screening delta is unavailable.")
+    if selection.tied_indices:
+        tied = ", ".join(checkpoint(index) for index in selection.tied_indices)
+        lines.append(f"Tied for best: {tied}. The first in input order wins.")
+    if selection.excluded_indices:
+        for index in selection.excluded_indices:
+            reason = selection.candidates[index].exclusion_reason or f"No finite {selection.metric} score."
+            lines.append(f"Excluded {checkpoint(index)}: {reason}")
+    if value.expected_selection_bias is None:
+        if selection.missing_standard_error_indices:
+            missing = ", ".join(checkpoint(index) for index in selection.missing_standard_error_indices)
+            lines.append(f"Bias unavailable. Missing standard error for {selection.metric}: {missing}.")
+        else:
+            lines.append("Bias unavailable. The estimate exceeds the floating-point range in this metric's units.")
+    if total > 1 and value.expected_selection_bias is not None:
+        lines.append("#### Worst-case expected bias" if markdown else "Worst-case expected bias")
+        lines.append(
+            f"{bias} is the estimated average error in the selected score when all checkpoints have the same true "
+            "score. Imagine repeating the screen many times. Each time, subtract the selected checkpoint’s true "
+            "score from its measured score."
+        )
+        if value.expected_selection_bias == 0:
+            lines.append("With these estimated standard errors, the model predicts no average selection error.")
+        else:
+            lines.append(
+                "When the true scores are equal, chance alone decides which checkpoint looks best. With independent "
+                "normal errors and the estimated standard errors held fixed, this gives the largest average bias "
+                "in magnitude. True score differences can reduce it."
+            )
+            lines.append(
+                "The screening delta records the measured difference from the baseline. Subtracting the estimated "
+                "bias would use the average error across those screens in place of the unknown error in this one."
+            )
+    if total > 1:
+        lines.append(
+            "Any Welch interval treats the winner as fixed. Use fresh repeats of the winner to estimate its gain. "
+            "Reuse the shared baseline if you planned to confirm regardless of the screening gain. "
+            "If that gain determined whether to confirm, collect fresh baseline repeats too."
+        )
+    return lines
+
+
+def _run_summary_table(baseline: RunFile, runs: Sequence[RunFile], comparison: AgentComparison) -> list[str]:
     def row(name: str, baseline_cell: str, candidate_cells: Sequence[str]) -> List[str]:
         return [name, baseline_cell, *candidate_cells]
 
-    runs: Sequence[RunFile] = result.candidates
     rows = [
-        row("Run", f"`{result.baseline.label}`", [f"`{run.label}`" for run in runs]),
+        row("Run", f"`{baseline.label}`", [f"`{run.label}`" for run in runs]),
         row(
             "Rollouts",
-            "See pooled sources" if result.baseline.sources else f"`{result.baseline.rollouts_jsonl_fpath}`",
+            "See pooled sources" if baseline.sources else f"`{baseline.rollouts_jsonl_fpath}`",
             ["See pooled sources" if run.sources else f"`{run.rollouts_jsonl_fpath}`" for run in runs],
         ),
         row(
             "Aggregate metrics",
-            "See pooled sources" if result.baseline.sources else f"`{result.baseline.aggregate_metrics_fpath}`",
+            "See pooled sources" if baseline.sources else f"`{baseline.aggregate_metrics_fpath}`",
             ["See pooled sources" if run.sources else f"`{run.aggregate_metrics_fpath}`" for run in runs],
         ),
         row(
@@ -154,14 +304,14 @@ def _run_summary_table(result: ComparisonResult, comparison: AgentComparison) ->
             [str(count if count is not None else "unknown") for count in comparison.candidate_repeat_counts],
         ),
     ]
-    header = ["", "Baseline", *labels]
+    header = ["", "Baseline", *_candidate_labels(runs)]
     alignments = ["---"] * len(header)
     return _table(header, alignments, rows)
 
 
 def _pooled_source_tables(result: ComparisonResult) -> List[str]:
     lines: List[str] = []
-    for label, run in (("Baseline", result.baseline), *zip(_candidate_labels(result), result.candidates)):
+    for label, run in (("Baseline", result.baseline), *zip(_candidate_labels(result.candidates), result.candidates)):
         if not run.sources:
             continue
         lines += ["", f"### {label} pooled sources", ""]
@@ -287,34 +437,63 @@ def _select_shown_flips(summary: FlipSummary) -> List:
 
 
 def render_markdown(result: ComparisonResult) -> str:
-    candidate_labels = _candidate_labels(result)
     lines: List[str] = ["# gym eval compare", ""]
+    provenance = [
+        f"Generated {result.generated_at} by nemo-gym {result.nemo_gym_version}.",
+        "",
+        f"Command: `{result.command}`",
+        "",
+    ]
+    if any(comparison.candidate_index is not None for comparison in result.comparisons):
+        lines += provenance
+    if selection_lines := _selection_lines(result, markdown=True):
+        lines += ["### Checkpoint selection", "", "\n\n".join(selection_lines), ""]
+    if confirmation := result.confirmation:
+        row = [f"`{confirmation.metric}`", *_confirmation_values(confirmation)]
+        lines += [
+            "## Checkpoint confirmation",
+            "",
+            *_table(_CONFIRMATION_COLUMNS, ["---", "---:", "---:", "---:", "---:"], [row]),
+            "",
+            f"**{_CONFIRMATION_NOTE}**",
+            "",
+            _SELECTION_BIAS_EXPLANATION,
+            "",
+        ]
     lines += _pooled_source_tables(result)
     if result.baseline.sources or any(run.sources for run in result.candidates):
         lines.append("")
+    if len(result.candidates) == 1:
+        lines += [f"## {_pair_title(result, None)}", ""]
 
     for comparison in result.comparisons:
-        if len(result.comparisons) > 1:
+        candidates = result.candidates
+        presence_labels = {}
+        if comparison.candidate_index is not None:
+            index = comparison.candidate_index
+            candidates = [result.candidates[index]]
+            presence_labels = {"baseline": "Baseline", f"candidate[{index}]": f"Candidate {index + 1}"}
+            lines += [f"## {_pair_title(result, index)}", ""]
+        elif len(result.comparisons) > 1:
             lines += [f"## Agent: `{comparison.baseline_agent}`", ""]
-        lines += _run_summary_table(result, comparison)
-        lines += [
-            "",
-            f"Generated {result.generated_at} by nemo-gym {result.nemo_gym_version}.",
-            "",
-            f"Command: `{result.command}`",
-            "",
-        ]
+        candidate_labels = _candidate_labels(candidates)
+        lines += _run_summary_table(result.baseline, candidates, comparison)
+        lines.append("")
+        if comparison.candidate_index is None:
+            lines += provenance
 
         key_rows = [row for row in comparison.metrics if row.is_key_metric]
         other_rows = [row for row in comparison.metrics if not row.is_key_metric]
 
         lines += ["### Key metrics", ""]
+        if note := _no_shared_metrics_note(comparison):
+            lines += [note, ""]
         if key_rows:
             lines += _metric_table(key_rows, candidate_labels, confidence_level=result.confidence_level)
         else:
             lines += [
                 "No key metrics could be pooled for this agent; see Notes."
-                if result.baseline.sources or any(run.sources for run in result.candidates)
+                if result.baseline.sources or any(run.sources for run in candidates)
                 else "No key metrics were recorded for this agent."
             ]
         lines += ["", _ci_footnote(result.confidence_level), ""]
@@ -334,7 +513,7 @@ def render_markdown(result: ComparisonResult) -> str:
             label = f" — {candidate_labels[index]}" if len(comparison.flips) > 1 else ""
             lines += _flip_section(summary, label)
 
-        one_sided = [row for row in comparison.metrics if len(row.present_in) < 1 + len(result.candidates)]
+        one_sided = [row for row in comparison.metrics if len(row.present_in) < 1 + len(candidates)]
         if one_sided:
             lines += [
                 "### Metrics present in only one run",
@@ -342,12 +521,11 @@ def render_markdown(result: ComparisonResult) -> str:
                 "A metric may be unavailable in one run; different `--num-repeats` can also change "
                 "pass@k metric names.",
                 "",
-                *(
-                    f"- `{row.metric}` — {', '.join(row.present_in) or 'no numeric value on either side'}"
-                    for row in one_sided
-                ),
-                "",
             ]
+            for row in one_sided:
+                sources = ", ".join(presence_labels.get(side, side) for side in row.present_in)
+                lines.append(f"- `{row.metric}` — {sources or 'no numeric value on either side'}")
+            lines.append("")
 
         if comparison.notes:
             lines += ["### Notes", "", *(f"- {note}" for note in comparison.notes), ""]
@@ -373,12 +551,7 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
     except OSError as e:
         raise ConfigError(f"Cannot write to --output-dir '{output_dir}': {e}") from e
 
-    inputs = {
-        path.resolve()
-        for run in (result.baseline, *result.candidates)
-        for source in (run.sources or [run])
-        for path in (source.rollouts_jsonl_fpath, source.aggregate_metrics_fpath)
-    }
+    inputs = result.input_paths()
     destinations = []
     if report_format in ("md", "both"):
         destinations.append(output_dir / MARKDOWN_REPORT_NAME)
@@ -405,14 +578,30 @@ def write_reports(result: ComparisonResult, output_dir: Path, report_format: str
     return written
 
 
-def render_key_metrics_tables(result: ComparisonResult) -> List["Table"]:
-    """One Rich table of key metrics per compared agent, for the terminal recap."""
+def render_key_metrics_tables(result: ComparisonResult) -> list["Table"]:
+    """Render the confirmation summary, when supplied, and each comparison's key metrics."""
     from rich.markup import escape
     from rich.table import Table
 
-    tables: List["Table"] = []
+    tables: list["Table"] = []
+    if confirmation := result.confirmation:
+        table = Table(
+            _CONFIRMATION_COLUMNS[0],
+            title="Checkpoint confirmation",
+            caption=f"[bold]{_CONFIRMATION_NOTE}[/bold]\n\n{_SELECTION_BIAS_EXPLANATION}",
+            caption_style="none",
+            caption_justify="left",
+        )
+        for column in _CONFIRMATION_COLUMNS[1:]:
+            table.add_column(column, justify="right")
+        table.add_row(escape(confirmation.metric), *_confirmation_values(confirmation))
+        tables.append(table)
     for comparison in result.comparisons:
-        table = Table(title=f"Key metrics — {comparison.baseline_agent}")
+        title = f"Key metrics — {comparison.baseline_agent}"
+        if result.selection is not None or comparison.candidate_index is not None:
+            title = f"{escape(_pair_title(result, comparison.candidate_index))} — Key metrics"
+        table = Table(title=title)
+        table.caption = _no_shared_metrics_note(comparison)
         table.add_column("Metric")
         table.add_column(DELTA_HEADER, justify="right")
         table.add_column(_delta_ci_header(result.confidence_level))
@@ -440,16 +629,24 @@ def render_key_metrics_tables(result: ComparisonResult) -> List["Table"]:
 
 def summary_lines(result: ComparisonResult, written: Sequence[Path]) -> Tuple[str, ...]:
     """The short stdout recap printed after the files are written."""
+    agent_label = "Agents compared"
+    if (result.selection is not None or result.selection_unavailable_reason) and any(
+        c.candidate_agents != [c.baseline_agent] for c in result.comparisons
+    ):
+        agent_label = "Baseline agent"
     lines = [
         *(f"Baseline:  {source.aggregate_metrics_fpath}" for source in (result.baseline.sources or [result.baseline])),
         *(
-            f"Candidate: {source.aggregate_metrics_fpath}"
-            for run in result.candidates
+            f"{label}: {source.aggregate_metrics_fpath}"
+            for label, run in zip(_candidate_labels(result.candidates), result.candidates)
             for source in (run.sources or [run])
         ),
-        f"Agents compared: {', '.join(sorted({c.baseline_agent for c in result.comparisons}))}",
+        f"{agent_label}: {', '.join(sorted({c.baseline_agent for c in result.comparisons}))}",
+        *_selection_lines(result),
     ]
     for comparison in result.comparisons:
+        if comparison.candidate_index is not None and comparison.flips:
+            lines.append(_pair_title(result, comparison.candidate_index))
         for summary in comparison.flips:
             if summary.mode == "binary":
                 lines.append(

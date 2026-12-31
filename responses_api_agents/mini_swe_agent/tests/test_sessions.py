@@ -8,23 +8,30 @@ import json
 import sys
 import typing
 from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
+from omegaconf import OmegaConf
+from pydantic import ValidationError
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
     ROLLOUT_STOP_METADATA_KEY,
+    AgentCloseSessionRequest,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
     AgentSessionSetupError,
+    ModelSidecarConfig,
     SandboxSession,
     check_agent_seed_rejected,
 )
+from nemo_gym.agents.utils.model_sidecar import ModelSidecar, ModelSidecarError
 from nemo_gym.client import ServerClient
+from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.core import EpisodeId, NeMoGymResponseCreateParamsNonStreaming, TaskId
 from nemo_gym.data.tasks.harbor import HarborMCPServer
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
@@ -194,6 +201,19 @@ def body(**overrides) -> NeMoGymResponseCreateParamsNonStreaming:
             {"tool_accesses": [DirectHTTPToolAccess(name="tools", required=True, base_url="http://r:1")]},
             "supports only MCP tool grants",
         ),
+        # SandboxAccess.env entries that no bash command can be given. The refusal names them without their values.
+        (
+            {"sandbox_access": SANDBOX_ACCESS | {"env": {"NEMO_GYM_SUPERVISOR": "supervisor-value"}}},
+            "entries: names with a reserved prefix (NEMO_GYM_*): ['NEMO_GYM_SUPERVISOR']",
+        ),
+        (
+            {"sandbox_access": SANDBOX_ACCESS | {"env": {"CIRCLE_NODE_TOTAL": "3", "BAD-NAME": "task-value"}}},
+            "entries: names that are not shell variable names: ['BAD-NAME']",
+        ),
+        (
+            {"sandbox_access": SANDBOX_ACCESS | {"env": {"TASK_TOKEN": "secret\0token"}}},
+            "entries: names whose value holds a NUL character: ['TASK_TOKEN']",
+        ),
     ],
 )
 def test_unsupported_seeds_are_final_refusals(agent, sandbox, overrides, reason) -> None:
@@ -232,6 +252,15 @@ async def test_a_borrowed_seed_connects_installs_and_reads_the_task_tools(agent,
     assert state.mcp_servers[0]["headers"] == {"Authorization": "Bearer t"}
     assert state.required_mcp_servers == ["browser"]
     assert state.task_context["skills_dir"] == "/skills"
+
+
+async def test_a_task_that_starts_in_the_root_directory_runs_there(agent, sandbox) -> None:
+    # A task image without WORKDIR lends "/", which also holds the session directory.
+    state = await agent._seed_agent_session_state(seed(sandbox_access=SANDBOX_ACCESS | {"workdir": "/"}))
+    payload = agent._activation_payload(state, body(), timeout=60)
+
+    assert payload["config"]["environment"]["cwd"] == "/"
+    assert state.session.session_dir.startswith("/tmp/nemo-gym-mini-swe-sessions/")
 
 
 async def test_an_owned_seed_starts_a_sandbox_with_a_ttl_and_never_reads_task_context(agent, sandbox) -> None:
@@ -547,6 +576,65 @@ def test_requests_the_harness_cannot_honor_are_rejected(agent, overrides, messag
     assert error.value.status_code == 422
 
 
+@pytest.mark.parametrize(("benchmark", "steps"), [("terminal_bench_science", 0), ("terminal_bench_4", 500)])
+def test_harbor_presets_apply_the_served_window_only_to_the_harness(agent, benchmark, steps) -> None:
+    root = Path(__file__).resolve().parents[3]
+    _, configs = GlobalConfigDictParser().load_extra_config_paths(
+        [str(root / "benchmarks" / benchmark / "miniswe.yaml")]
+    )
+    resolved = OmegaConf.merge(*configs, {"policy_model_name": "local-model", "miniswe_context_window": 65536})
+    settings = OmegaConf.to_container(resolved.mini_swe_agent.responses_api_agents.mini_swe_agent, resolve=True)
+    agent.config = MiniSWEAgentConfig(name="mini_swe_agent", host="localhost", port=8080, **settings)
+
+    overlay = agent._activation_payload(state_for(agent), body(), timeout=60)["config"]
+    assert overlay["agent"] == {"step_limit": steps, "cost_limit": 0, "context": {"context_class": "compact"}}
+    assert overlay["environment"]["timeout"] == 30
+    assert overlay["model"]["context_window"] == 65536
+    assert "context_window" not in overlay["model"]["model_kwargs"]
+
+
+def test_terminal_bench_science_lent_preset_runs_mini_swe_on_the_resources_servers_tasks(agent) -> None:
+    benchmark = Path(__file__).resolve().parents[3] / "benchmarks" / "terminal_bench_science"
+    policy = GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT
+    settings = {"config_paths": [str(benchmark / "miniswe_lent.yaml")], "miniswe_context_window": 65536}
+    composed = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=OmegaConf.merge(policy, settings, {"tbsci_max_steps": 1000}),
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+        )
+    )
+    # Only the pairing's own servers run, not the templates it inherits from.
+    assert not {"mini_swe_agent", "single_agent_turn_legacy", "terminal_bench_science"} & composed.keys()
+    pairing = composed.terminal_bench_science_miniswe_lent.environment_servers.single_agent_turn_legacy
+    resources = composed[pairing.resources_server.name].resources_servers.terminal_bench_4
+    harness = composed[pairing.agent_server.name].responses_api_agents.mini_swe_agent
+
+    assert harness.resources_server.name == pairing.resources_server.name
+    assert "opensandbox" in composed[resources.sandbox_provider_ref]
+    # The all_tasks rows: every task, with its instruction as the prompt.
+    [dataset] = resources.datasets
+    declared = OmegaConf.load(benchmark / "all_tasks" / "manifest.yaml").datasets[0]
+    assert {key: dataset[key] for key in declared} == declared
+    assert len(json.loads((benchmark / "manifest.json").read_text())["tasks"]) == 70
+
+    agent.config = MiniSWEAgentConfig(name=pairing.agent_server.name, **OmegaConf.to_container(harness, resolve=True))
+    overlay = agent._activation_payload(state_for(agent), body(), timeout=60)["config"]
+    assert overlay["agent"] == {"step_limit": 1000, "cost_limit": 0, "context": {"context_class": "compact"}}
+    assert overlay["environment"]["timeout"] == 30
+    assert overlay["model"]["context_window"] == 65536
+
+
+def test_full_history_needs_no_window_and_invalid_windows_are_rejected(agent) -> None:
+    agent.config = config(context_class="full")
+    overlay = agent._activation_payload(state_for(agent), body(), timeout=60)["config"]
+    assert overlay["agent"]["context"] == {"context_class": "full"}
+    assert overlay["model"]["context_window"] is None
+    with pytest.raises(ValidationError, match="context_window"):
+        config(context_window=0)
+
+
 @pytest.mark.parametrize("token_cap", [None, 1, 8, 32])
 def test_the_payload_routes_every_model_call_through_the_rollout_and_forwards_sampling(agent, token_cap) -> None:
     request = seed(sandbox_access=SANDBOX_ACCESS | {"env": {"CIRCLE_NODE_TOTAL": "3"}})
@@ -571,11 +659,12 @@ def test_the_payload_routes_every_model_call_through_the_rollout_and_forwards_sa
     assert payload["task"] == "You are helpful.\n\nWhat's the weather?"
     assert payload["skills_dir"] == "/skills"
     assert payload["mcp"] == {"servers": ["task_tools"], "required": ["task_tools"]}
-    assert payload["config"]["agent"] == {"step_limit": 500, "cost_limit": 0}
+    assert payload["config"]["agent"] == {"step_limit": 500, "cost_limit": 0, "context": {"context_class": "compact"}}
     # The command timeout never outlasts the run.
     assert payload["config"]["environment"] == {"cwd": "/app", "timeout": 30, "env": {"CIRCLE_NODE_TOTAL": "3"}}
     model = payload["config"]["model"]
     assert model["model_name"] == "openai/served-model"
+    assert model["context_window"] is None
     kwargs = model["model_kwargs"]
     assert kwargs["api_base"] == "http://10.0.0.5:8000/ng-rollout/rollout/v1"
     assert kwargs["extra_headers"] == {"x-session-id": "rollout"}
@@ -629,8 +718,15 @@ async def test_a_submitted_run_is_completed_with_usage_and_observations(agent) -
     assert (sandbox_record.outcome, sandbox_record.exit_code, sandbox_record.error_type) == ("completed", 0, None)
 
 
-@pytest.mark.parametrize("exit_status", ["LimitsExceeded", "ContextWindowExceededError"])
-async def test_a_limit_stop_is_incomplete_and_verifiable(agent, exit_status) -> None:
+@pytest.mark.parametrize(
+    ("exit_status", "failure_kind"),
+    [
+        ("LimitsExceeded", "agent_limit"),
+        ("TimeExceeded", "agent_timeout"),
+        ("ContextWindowExceededError", "model_context_limit"),
+    ],
+)
+async def test_a_limit_stop_is_incomplete_and_verifiable(agent, exit_status, failure_kind) -> None:
     trajectory = native_trajectory()
     trajectory["info"]["exit_status"] = exit_status
     state = state_for(agent)
@@ -640,6 +736,7 @@ async def test_a_limit_stop_is_incomplete_and_verifiable(agent, exit_status) -> 
 
     assert response.status == "incomplete"
     assert response.metadata["mini_swe_termination"] == exit_status
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": failure_kind}
 
 
 async def test_a_deadline_stop_is_incomplete_with_partial_work(agent) -> None:
@@ -653,11 +750,35 @@ async def test_a_deadline_stop_is_incomplete_with_partial_work(agent) -> None:
 
     assert response.status == "incomplete"
     assert response.metadata["stop_reason"] == "wall_time"
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "agent_timeout"}
     assert [item.type for item in response.output][-1] == "function_call"
     invocation = state.observations.records[0]
     assert invocation.stop_reason == "wall_time"
     assert "native_trajectory_partial" in [gap.code for gap in state.observations.gaps]
     assert state.observations.records[-1].outcome == "timeout"
+
+
+@pytest.mark.parametrize("exit_status", ["TimeExceeded", "LimitsExceeded", "ContextWindowExceededError"])
+async def test_a_rollout_stop_after_a_saved_limit_states_no_failure_kind(agent, exit_status) -> None:
+    trajectory = native_trajectory()
+    trajectory["info"]["exit_status"] = exit_status
+    state = state_for(agent)
+    execute = finish_run(state, trajectory=trajectory, return_code=143, timed_out=True)
+    inner = execute.side_effect
+
+    async def expired(**kwargs):
+        artifacts = await inner(**kwargs)
+        # What SandboxSession.expire leaves behind when POST /rollouts/<key>/stop ended the run.
+        state.session._expire_requested, state.session.expire_reason = True, "operator"
+        return artifacts
+
+    execute.side_effect = expired
+
+    response = await asyncio.wait_for(agent._activate(state, body()), timeout=5)
+
+    assert response.status == "incomplete"
+    assert json.loads(response.metadata[ROLLOUT_STOP_METADATA_KEY]) == {"reason": "operator"}
+    assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
 
 
 @pytest.mark.parametrize(
@@ -826,6 +947,18 @@ async def test_failures_that_are_not_the_agents_raise_for_a_retry(
 
     with pytest.raises(RuntimeError, match=match):
         await agent._activate(state, body())
+
+
+async def test_an_unknown_model_window_reports_the_configuration_fix_without_retrying(agent) -> None:
+    state = state_for(agent)
+    trajectory = {
+        "info": {"exit_status": "ValueError"},
+        "messages": [{"role": "exit", "extra": {"exception_str": "Please set `model.context_window`."}}],
+    }
+    finish_run(state, trajectory=trajectory, return_code=1)
+    with pytest.raises(HTTPException, match="miniswe_context_window") as error:
+        await agent._activate(state, body())
+    assert error.value.status_code == 422
 
 
 async def test_unconfirmed_cleanup_is_never_a_gradable_response(agent) -> None:
@@ -1145,7 +1278,7 @@ async def test_the_vllm_context_window_reply_ends_the_run_incomplete(agent) -> N
 
     assert response.status == "incomplete"
     assert response.metadata["mini_swe_termination"] == "ContextWindowExceededError"
-    assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {"failure_kind": "model_context_limit"}
 
 
 @pytest.mark.parametrize("tool_choice", [{"type": "function", "name": "get_weather"}, "none"])
@@ -1228,3 +1361,122 @@ async def test_a_network_policy_the_provider_cannot_enforce_closes_the_provider(
         await agent._seed_agent_session_state(seed(sandbox_access=None))
     sandbox.provider.aclose.assert_awaited_once()
     sandbox.box.start.assert_not_awaited()
+
+
+async def test_sidecar_seed_routes_model_calls_and_stops_before_disconnect(agent, sandbox, monkeypatch):
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    events = []
+    sandbox.box.disconnect = AsyncMock(side_effect=lambda **kwargs: events.append("disconnect"))
+    sidecar = SimpleNamespace(
+        base_url="http://gym-model:19001/ng-rollout/rollout/v1",
+        local_url=lambda url: sidecar.base_url,
+        shutdown=AsyncMock(side_effect=lambda: events.append("shutdown")),
+        shutdown_budget_s=0,
+    )
+    bootstrap = AsyncMock(return_value=sidecar)
+    monkeypatch.setattr(app_module, "start_model_sidecar", bootstrap)
+    host_url = MagicMock(return_value="http://host.invalid/ng-rollout/episode/v1")
+    monkeypatch.setattr(MiniSWEAgent, "resolve_model_base_url", host_url)
+
+    state = await agent._seed_agent_session_state(seed())
+    bootstrap.assert_awaited_once()
+    assert bootstrap.await_args.args[0] is sandbox.box
+    assert bootstrap.await_args.kwargs["rollout_id"] == state.request.episode_id.capture_key
+    kwargs = agent._activation_payload(state, body(), timeout=60)["config"]["model"]["model_kwargs"]
+    assert kwargs["api_base"] == sidecar.base_url
+    assert kwargs["extra_headers"]["x-session-id"] == state.request.episode_id.capture_key
+    await asyncio.gather(state.close(10), state.close(10))
+    assert events == ["shutdown", "disconnect"]
+
+
+@pytest.mark.parametrize("skip_capture", [False, True])
+async def test_sidecar_rejects_training_token_capture_before_seed(agent, sandbox, skip_capture):
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    from nemo_gym.core import skip_token_capture_context
+
+    agent.server_client.global_config_dict = {"token_id_capture": {"enabled": True, "all_agents": True}}
+    with skip_token_capture_context(skip_capture):
+        with pytest.raises(AgentSeedRejectedError, match="cannot export training-token capture"):
+            await agent._seed_agent_session_state(seed())
+
+
+async def test_failed_sidecar_shutdown_is_reported_with_its_type_and_keeps_the_outcome(agent, sandbox, monkeypatch):
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    sandbox.box.disconnect = AsyncMock()
+    sidecar = ModelSidecar(
+        "http://gym-model:19001",
+        19000,
+        "rollout",
+        AsyncMock(side_effect=ModelSidecarError("Model sidecar shutdown failed (1)")),
+    )
+    monkeypatch.setattr(app_module, "start_model_sidecar", AsyncMock(return_value=sidecar))
+    state = await agent._seed_agent_session_state(seed())
+
+    response = await agent._close_agent_session_state(state)
+
+    # The harness ended cleanly, so the lost stop is an observation gap and cleanup stays confirmed.
+    assert response.cleanup_confirmed is True
+    gap = state.session.model_sidecar_gap()
+    assert gap.detail == "ModelSidecarError: Model sidecar shutdown failed (1)"
+    assert [g.code for g in response.agent_observations.gaps].count("model_sidecar_shutdown_failed") == 1
+    assert sidecar._stop.await_count == 1
+    sandbox.box.disconnect.assert_awaited_once()
+
+
+class UnreadyModelSidecar:
+    """A model sidecar whose server never reports ready, and whose stop request arrives or is lost."""
+
+    def __init__(self, *, delivered: bool) -> None:
+        self.delivered = delivered
+        self.stop_requests = 0
+        self.stopped = asyncio.Event()
+
+    def url(self, port: int) -> str:
+        return f"http://gym-model:{port}"
+
+    async def upload(self, local_path, remote_path) -> None:
+        pass
+
+    async def exec(self, *argv: str, timeout_s: float, on_stdout=None) -> SimpleNamespace:
+        if on_stdout is not None:
+            # The model server, silent until a stop reaches it.
+            await self.stopped.wait()
+        elif "stop" in argv[2]:
+            self.stop_requests += 1
+            if not self.delivered:
+                return SimpleNamespace(stdout=None, stderr="stop request lost", return_code=-1, error_type="sandbox")
+            self.stopped.set()
+        return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+
+
+@pytest.mark.parametrize("delivered", [False, True], ids=["stop-lost", "stop-delivered"])
+async def test_a_sidecar_that_never_gets_ready_is_stopped_once_by_the_failed_seed(
+    agent, sandbox, monkeypatch, delivered
+):
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1", start_timeout_s=0.5
+    )
+    resolved = {"policy_model": {"responses_api_models": {"vllm_model": {"model": "served-model"}}}}
+    monkeypatch.setattr(app_module, "get_global_config_dict", lambda: resolved)
+    sidecar = UnreadyModelSidecar(delivered=delivered)
+    sandbox.box.sidecar = lambda name: sidecar
+    sandbox.box.disconnect = AsyncMock()
+    request, body = Request({"type": "http", "session": {}}), seed()
+
+    with pytest.raises(TimeoutError):
+        await agent.seed_agent_session(request, body)
+    closed = await agent.close_agent_session(
+        request, AgentCloseSessionRequest(agent_session_id=body.agent_session_id, episode_id=body.episode_id)
+    )
+
+    # The failed start's stop is the sidecar's one shutdown, and the close releases the sandbox once.
+    assert sidecar.stop_requests == 1
+    sandbox.box.disconnect.assert_awaited_once()
+    # Delivered or lost, the stop leaves nothing to report beyond the seed's own error.
+    assert closed.cleanup_confirmed is None and closed.agent_observations is None

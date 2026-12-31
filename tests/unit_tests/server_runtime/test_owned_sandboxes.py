@@ -1460,7 +1460,7 @@ class _TypedServer(_Server):
 
 @pytest.mark.parametrize("enforced", [False, True])
 def test_opensandbox_startup_and_owner_require_the_same_deployment_declaration(enforced: bool) -> None:
-    options = {"networking": {"enforces_network_policy": True}} if enforced else {}
+    options = {"networking": {"enforces_network_policy": enforced}}
     server_client = MagicMock(spec=ServerClient)
     server_client.global_config_dict = {"runner": {"opensandbox": options}}
     block = SandboxConfig(network="no_network")

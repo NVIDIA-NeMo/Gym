@@ -22,8 +22,11 @@ from nemo_gym.rollouts.rollout_store import RolloutStore
 from tests.unit_tests.rollouts.test_rollout_collection import FakeResponse, failing_row, install_fake_server_client
 
 
-async def persist_producer_result(job, monkeypatch, result):
-    """Feed an actual producer result through collection, close/reload, stdlib projection and installed reader."""
+async def persist_producer_result(job, monkeypatch, result, *, environment_type=None):
+    """Feed an actual producer result through collection, close/reload, stdlib projection and installed reader.
+
+    ``environment_type`` names the type of the environment server that produced it (``legacy_agent`` by default), as
+    collection stamps it on the row."""
     artifacts = job / "artifacts"
     artifacts.mkdir(parents=True)
     source = job / "input.jsonl"
@@ -31,6 +34,9 @@ async def persist_producer_result(job, monkeypatch, result):
     output = artifacts / "rollouts.jsonl"
     post = AsyncMock(side_effect=lambda **kwargs: FakeResponse(200, deepcopy(result)))
     client = install_fake_server_client(monkeypatch, post)
+    if environment_type is not None:
+        servers = client.global_config_dict.my_environment_server.environment_servers
+        servers[environment_type] = servers.pop("legacy_agent")
     monkeypatch.setattr(
         "nemo_gym.rollouts.rollout_collection.get_global_config_dict", lambda: client.global_config_dict
     )
@@ -97,11 +103,12 @@ def test_retained_generation_is_structural_not_placeholder_presence(slot):
         assert not has_saved_generation({slot: placeholder})
 
 
+@pytest.mark.parametrize("kind", ["judge_failed", "judge_unparseable", "provider_credentials_rejected"])
 @pytest.mark.parametrize("saved,expected", [(True, "reverify"), (False, "stop")])
-async def test_judge_saved_generation_is_not_regenerated(tmp_path, monkeypatch, saved, expected):
+async def test_judge_saved_generation_is_not_regenerated(tmp_path, monkeypatch, saved, expected, kind):
     result = {
         "_ng_failure_class": "judge_failed",
-        "failure_kind": "judge_failed",
+        "failure_kind": kind,
         "response": response() if saved else {},
     }
     decision, store, projected = await persist_producer_result(tmp_path, monkeypatch, result)
@@ -223,6 +230,46 @@ async def test_confirmed_preanswer_provider_failure_keeps_its_budget(tmp_path, m
     assert "diagnostic only" not in json.dumps(projected.model_dump())
 
 
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ({}, "resubmit"),
+        ({"evaluation_completed": True}, "stop"),
+        ({"evaluation_completed": None}, "stop"),
+        ({"stage": "verification"}, "stop"),
+        ({"sandbox_lost_mid_run": None}, "stop"),
+        ({"_ng_failure_partial_response": response()}, "stop"),
+    ],
+    ids=["lost_ungraded", "graded", "grade_unknown", "verification", "agent_had_ended", "partial_response"],
+)
+async def test_transcript_of_a_lost_sandbox_is_not_an_answer_unless_graded(tmp_path, monkeypatch, change, expected):
+    """The rollout runs again only when the agent was still working and nothing graded what it left."""
+    message = {"id": "m", "type": "message", "role": "assistant", "status": "completed", "content": []}
+    change = dict(change)
+    events = {
+        "run": {"boundary": "harness", "failure_kind": "agent_route_failed", "operation": "harness.run"},
+        "status": {
+            "boundary": "sandbox",
+            "failure_kind": "provider_status_unavailable",
+            "operation": "command status",
+        },
+    }
+    events = {key: value | {"event_id": key, "failure_reason": "controlled"} for key, value in events.items()}
+    events["run"] |= {"cause_id": "status", "stage": change.pop("stage", "agent")}
+    result = {
+        "_ng_failure_class": "agent_route_failed",
+        "failure_kind": "agent_route_failed",
+        "_ng_failure_id": "run",
+        "_ng_failure_events": events,
+        "_ng_failure_response": response([message]) | {"status": None},
+        "evaluation_completed": False,
+        "sandbox_lost_mid_run": True,
+    } | change
+    decision, store, _ = await persist_producer_result(tmp_path, monkeypatch, result)
+    assert decision.action.value == expected
+    assert len(store.pending()) == (expected == "resubmit")
+
+
 async def test_current_unrouted_diagnostic_blocks_projected_older_retryable_outcome(tmp_path, monkeypatch):
     from nemo_gym.rollouts.omitted_rollouts import omitted_rollout_record
     from tests.unit_tests.rollouts.test_rollout_recovery import known_pre_answer_provider_failure
@@ -277,9 +324,14 @@ async def test_reverification_requires_the_original_verifier_input_slot(tmp_path
         assert _rollout_response(failure) == response()
 
 
+@pytest.mark.parametrize(
+    "failure_kind,as_event",
+    [("judge_failed", False), ("judge_unparseable", False), ("judge_unparseable", True)],
+    ids=["judge_failed", "judge_unparseable", "judge_unparseable_event"],
+)
 @pytest.mark.parametrize("empty_output", [False, True])
 async def test_actual_judge_route_saved_input_survives_collection_and_reverification(
-    tmp_path, monkeypatch, empty_output
+    tmp_path, monkeypatch, empty_output, failure_kind, as_event
 ):
     from unittest.mock import MagicMock
 
@@ -288,6 +340,8 @@ async def test_actual_judge_route_saved_input_survives_collection_and_reverifica
 
     import nemo_gym.eval.rollout_reverification as reverify
     from nemo_gym.client.server_client import ServerClient
+    from nemo_gym.core.failure_records import FailureBoundary
+    from nemo_gym.core.typed_exceptions import NgFailureEvent
     from nemo_gym.server_runtime.base_resources_server import (
         BaseResourcesServerConfig,
         BaseVerifyRequest,
@@ -301,8 +355,14 @@ async def test_actual_judge_route_saved_input_survives_collection_and_reverifica
     class Resources(SimpleResourcesServer):
         async def verify(self, body: BaseVerifyRequest) -> BaseVerifyResponse:
             state["inputs"].append(body.response.model_dump(mode="json"))
+            if state["fail"] and as_event:
+                raise NgFailureEvent(
+                    boundary=FailureBoundary.RESOURCES_SERVER,
+                    failure_kind=failure_kind,
+                    failure_reason="synthetic judge unavailable",
+                )
             if state["fail"]:
-                raise JudgeError("synthetic judge unavailable")
+                raise JudgeError("synthetic judge unavailable", failure_kind=failure_kind)
             return BaseVerifyResponse(**body.model_dump(), reward=0.0 if empty_output else 1.0)
 
     original = response(

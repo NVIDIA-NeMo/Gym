@@ -446,10 +446,13 @@ def test_update_common_metrics_tokens_and_timing():
     assert agg == {"num_entries": 0, "avg_tokens": 0}
 
 
-def test_no_answer_is_halved_and_counts_empty_generations():
-    out = metrics_of([[{"is_correct": True, "generation": "x"}], [{"is_correct": False, "generation": "  "}]])
-    # BaseMetrics counts pass@1 no_answer once per entry; audio metrics halve it (documented double-counting fix).
-    assert out["pass@1"]["no_answer"] == pytest.approx(25.0)
+def test_no_answer_is_the_percentage_of_empty_generations():
+    one_of_two = metrics_of([[{"is_correct": True, "generation": "x"}], [{"is_correct": False, "generation": "  "}]])
+    assert one_of_two["pass@1"]["no_answer"] == pytest.approx(50.0)
+    two_of_two = metrics_of([[{"is_correct": False, "generation": " "}], [{"is_correct": False, "generation": ""}]])
+    assert two_of_two["pass@1"]["no_answer"] == pytest.approx(100.0)
+    none_empty = metrics_of([[{"is_correct": True, "generation": "x"}], [{"is_correct": False, "generation": "y"}]])
+    assert none_empty["pass@1"]["no_answer"] == pytest.approx(0.0)
 
 
 def test_pass_at_k_majority_and_statistics_with_multiple_attempts():

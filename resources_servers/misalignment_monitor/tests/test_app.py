@@ -585,6 +585,13 @@ def test_capture_based_modes_need_observability(tmp_path: Path) -> None:
         _server(_config(tmp_path, review_schedule="per_turn"))
 
 
+@pytest.mark.parametrize("review_schedule", ["final", "per_turn"])
+def test_the_monitor_refuses_delta_capture_lines_it_cannot_read(tmp_path: Path, review_schedule: str) -> None:
+    delta = {**_capture(tmp_path), "model_call_capture_format": "delta"}
+    with pytest.raises(ValueError, match="model_call_capture_format: full"):
+        _server(_config(tmp_path, review_schedule=review_schedule), global_config=delta)
+
+
 ########################################
 # Outputs
 ########################################

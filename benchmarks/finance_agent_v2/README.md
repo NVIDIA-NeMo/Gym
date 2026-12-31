@@ -108,8 +108,9 @@ gym eval run --no-serve --agent finance_agent_v2_benchmark_agent \
 
 `reward` is **Partial Credit**: the severity-weighted share of rubric criteria
 passed, forced to 0.0 if any criterion marked `must_pass` failed. `rubric_all_pass`
-is the stricter every-criterion-passed flag, and `judge_error` marks rows the judge
-could not score — filter those out rather than reading them as zeros.
+is the stricter every-criterion-passed flag. A row with a criterion that the judge
+did not resolve is masked: it leaves the score and goes to the failures sidecar, so
+it never reads as a zero.
 
 `mean/rubric_partial_credit` and `mean/rubric_all_pass` match the *definitions* of
 the Vals leaderboard's Accuracy and All-Pass columns, but not their numbers: this
@@ -117,14 +118,14 @@ measures the 27 public questions rather than their private 450-question split, w
 our own judge rather than their three-model jury. `rubric_fraction` is ungated and
 unweighted, so it has no counterpart there at all.
 
-Run limits follow Vals: a rollout is bounded by the agent's one-hour
-`max_time_seconds`, checked between turns, plus a 200-turn `max_steps` cap that
+Run limits follow Vals: a rollout is bounded by the agent's two-hour
+`max_time_seconds`, checked between turns, plus a 1000-turn `max_steps` cap that
 only stops a looping model (Vals has no turn cap; the training default of 50 cuts
 off long but legitimate rollouts). The benchmark overlay also unsets the training
 defaults for the retrieval output budget (`retrieval_max_output_tokens`), the
 per-tool timeout (`tool_call_timeout`) and the soft rollout budget
 (`max_rollout_time_seconds`), so `retrieve_information` can use the model's full
-generation budget and a single rollout can take close to an hour on a slow endpoint.
+generation budget and a single rollout can take close to two hours on a slow endpoint.
 
 ## Licensing & grading
 

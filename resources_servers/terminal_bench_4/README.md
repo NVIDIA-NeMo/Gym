@@ -58,10 +58,26 @@ termination and diagnostics are preserved, but the result carries no
 infrastructure-failure marker: the harness's failure events (such as a process
 cleanup the dead sandbox could not confirm) stay on the row as observations,
 with none selected as its failure. Recognition requires an explicit provider
-death report. OpenSandbox's report of an unavailable sandbox names no container,
-so it counts only when it carries the pod's own ephemeral-storage-limit eviction.
-Setup failures, node-pressure evictions, unrelated sandbox losses, and a
+death report. For memory limits, the provider must confirm the current sandbox
+container's OOM death, including its sandbox and pod identity. Historical,
+init-container, sidecar, and mismatched-identity reports stay ungraded. A generic
+unavailable-sandbox report counts only when it carries the pod's own
+ephemeral-storage-limit eviction.
+Setup failures, node-pressure evictions, sandbox losses outside the agent's run, and a
 verifier that fails to start retain their existing infrastructure-error handling.
+
+A sandbox that gives no command status until the provider's recovery deadline
+(`provider_status_unavailable`) while mini-SWE runs, with no such report, is often the
+agent's own doing, so the official grade of what the agent left stands. The row keeps
+the failure events as observations and sets `sandbox_lost_mid_run: true`. A trial stays
+an infrastructure failure after any other failed request (refused credentials, an
+invalid response, a single timeout), when the agent had already ended, when no saved
+trajectory shows that it ever started, or when the verifier could not grade it.
+
+`retry_lost_sandbox: true` on this server runs such a trial again instead, up to the
+run's attempt limit; use it only when the cause is known to be infrastructure. Every
+failed attempt is a row in the run's `*_failures.jsonl`, and `_ng_attempt_index` on a
+trial's row counts the attempts before it, from 0.
 
 An agent whose process was killed before it finished (`termination.reason:
 killed`) also records a completed `reward: 0.0` without starting a verifier, with
@@ -72,9 +88,12 @@ either ends the attempt.
 A verifier that runs past its own deadline, or that leaves no reward file, an
 empty one or one that cannot be parsed, scores `reward: 0.0` and counts in the
 pass-rate denominator. This is how Terminal-Bench scores it: Harbor never retries
-these outcomes and counts a trial without a reward as 0. The response keeps
-`evaluation_completed: false`, names the exception in `failure_reason`, and sets
-`failure_kind: verifier_error`. Only the verifier's own deadline makes a timeout:
+these outcomes and counts a trial without a reward as 0. A native verifier timeout
+returns `evaluation_completed: true`, `mask_sample: false`, and no failure kind or
+reason; its timeout evidence stays in `verifier_diagnostics`. Missing, empty, or
+malformed reward files keep `evaluation_completed: false`, name the exception in
+`failure_reason`, and set `failure_kind: verifier_error`.
+Only the verifier's own deadline makes a timeout:
 a provider call that times out inside it, or a sandbox that reports no command
 outcome, stays ungraded. So does a trial whose agent ended on an infrastructure
 failure, whatever its verifier did next, because Harbor decides a retry from the

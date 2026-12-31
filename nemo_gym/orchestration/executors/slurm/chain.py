@@ -28,6 +28,7 @@ from typing import Any
 
 import yaml
 
+from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME
 from nemo_gym.config.global_config import (
     DEFAULT_SERVER_SPINUP_TIMEOUT_SECONDS,
     SERVER_SPINUP_TIMEOUT_SECONDS_KEY_NAME,
@@ -78,6 +79,7 @@ from nemo_gym.orchestration.executors.connection import (
 )
 from nemo_gym.orchestration.executors.git_ref import validate_gym_install_ref
 from nemo_gym.orchestration.executors.otel import (
+    COLLECTOR_PORTS_MARKER,
     collector_config_path,
     otel_active,
     render_collector_config,
@@ -105,14 +107,17 @@ from nemo_gym.orchestration.executors.slurm.resume_script import (
     RESUBMIT_ENV,
     RETRY_EXTENSION_MARKER,
     SCHEDULER_CAUSE_MARKER,
+    SUBMITTING_NAME,
     _walltime_to_seconds,
 )
 from nemo_gym.orchestration.executors.slurm.scheduler import (
     _JOB_ID_RE,
+    _READ_SBATCH_ANSWERS,
     _RESUBMIT_LOCK,
     _parse_sbatch_results,
     _partition_time_limit,
     _sbatch_command,
+    _sbatch_refusal_check,
     _slurm_duration,
     _submission_exports,
 )
@@ -121,7 +126,6 @@ from nemo_gym.orchestration.executors.slurm.script import (
     build_sbatch_script,
 )
 from nemo_gym.orchestration.jobs import (
-    ARTIFACTS_DIRNAME,
     RESOLVED_CONFIG_NAME,
     ROLLOUTS_FILENAME,
     BenchmarkJob,
@@ -381,7 +385,7 @@ class ChainRecovery:
         """
         job_dir = Path(record.benchmark_job(benchmark).job_dir)
         with get_connection(record.hostname) as conn:
-            config = self._saved_config(conn, Path(record.run_dir))
+            config = self._saved_config(conn, self._config_dir(conn, record, benchmark))
             resume = config.driver.benchmarks[benchmark].resume_config
             if resume is None:
                 stop = RecoveryDecision(
@@ -431,7 +435,7 @@ class ChainRecovery:
                 collected = CollectedEvidence.model_validate_json(without_placement(output)).model_copy(
                     update={"collector_host": host, "collector_fallback_reason": reason}
                 )
-            if self._saved_config(conn, Path(record.run_dir)).model_dump() != config.model_dump():
+            if self._saved_config(conn, self._config_dir(conn, record, benchmark)).model_dump() != config.model_dump():
                 raise RuntimeError(
                     "saved submission config changed while collecting recovery evidence; collect it again"
                 )
@@ -442,7 +446,10 @@ class ChainRecovery:
                     reader_config = _repinned_config(config, benchmark, reader_ref) if reader_ref else config
                     collected = _remote_managed_evidence(conn, collected, job_dir, reader_config)
                     try:
-                        if self._saved_config(conn, Path(record.run_dir)).model_dump() != config.model_dump():
+                        if (
+                            self._saved_config(conn, self._config_dir(conn, record, benchmark)).model_dump()
+                            != config.model_dump()
+                        ):
                             raise ValueError("saved submission config changed during remote selection")
                     except (RuntimeError, OSError, ValueError):
                         collected = collected.model_copy(
@@ -525,6 +532,11 @@ class ChainRecovery:
                         )
                     except (RuntimeError, OSError):
                         stopped = None
+            from nemo_gym.orchestration.exports import effective_exports, pending_exports
+
+            exports = effective_exports(config, benchmark)
+            if exports:
+                collected.pending_exports = pending_exports(conn, job_dir, list(exports))
         collected = collected.model_copy(update={"infra_retries_configured": resume.max_retries})
         if collected.accounting_snapshot is not None:
             collected.accounting_snapshot = {
@@ -610,7 +622,7 @@ class ChainRecovery:
         """Check a ``--max-walltime`` raise against the partition's MaxTime, read with sinfo on the cluster, before
         any evidence is read (see ``_plan_walltime``). A failed query keeps the whole raise per segment and says so."""
         with get_connection(record.hostname) as conn:
-            config = self._saved_config(conn, Path(record.run_dir))
+            config = self._saved_config(conn, self._config_dir(conn, record, benchmark))
             limit = _partition_time_limit(conn, config.compute[record.cluster])
         return _plan_walltime(config, record.cluster, benchmark, max_walltime, limit)
 
@@ -695,7 +707,7 @@ class ChainRecovery:
             else []
         )
         with get_connection(record.hostname) as conn:
-            config = self._saved_config(conn, Path(record.run_dir))
+            config = self._saved_config(conn, self._config_dir(conn, record, benchmark))
             repin_commands, journals = (
                 self._rerender_commands(
                     record,
@@ -725,13 +737,18 @@ class ChainRecovery:
             if otel_active(config):
                 collector_path = shlex.quote(str(collector_config_path(job_dir)))
 
-                def write_collector_config(node_local: bool) -> str:
-                    collector_yaml = render_collector_config(config, benchmark, job_dir, node_local=node_local)
+                def write_collector_config(node_local: bool, job_ports: bool = False) -> str:
+                    collector_yaml = render_collector_config(
+                        config, benchmark, job_dir, node_local=node_local, job_ports=job_ports
+                    )
                     return f"printf %s {shlex.quote(collector_yaml)} > {collector_path} || fail 'cannot update collector config'"
 
-                # An older job.sh never copies node-local jsonl into the job dir, so its collector writes there.
+                # An older job.sh never copies node-local jsonl into the job dir, so its collector writes there; one
+                # that does but predates the per-job ports sends to the fixed ones.
                 collector_update = [
-                    f"if grep -qF -- {shlex.quote(COLLECTOR_LOCAL_DIR_MARKER)} job.sh; "
+                    f"if grep -qF -- {shlex.quote(COLLECTOR_PORTS_MARKER)} job.sh; "
+                    f"then {write_collector_config(True, job_ports=True)}; "
+                    f"elif grep -qF -- {shlex.quote(COLLECTOR_LOCAL_DIR_MARKER)} job.sh; "
                     f"then {write_collector_config(True)}; else {write_collector_config(False)}; fi"
                 ]
             snapshot_check = []
@@ -815,6 +832,8 @@ class ChainRecovery:
                         "trap '_gym_restore_operator; _gym_restore_extension; _gym_restore_attempts; "
                         "_gym_restore_rerun_masked; _gym_restore_repin; "
                         "_gym_release_resubmit_lock' EXIT",
+                        f'[ ! -e {SUBMITTING_NAME} ] || fail "the submission still waits for sbatch to answer, so a '
+                        f'job may yet be queued; remove $PWD/{SUBMITTING_NAME} if no submit is running"',
                         # --all: without it squeue does not list jobs, ours included, in a hidden partition.
                         "workdirs=$(squeue --me --all --noheader --format=%Z) || fail 'squeue failed'",
                         'for d in $workdirs; do [ "$d" != "$PWD" ] || '
@@ -910,8 +929,12 @@ class ChainRecovery:
                         ),
                         *restart_note,
                         f"export {RESUBMIT_ENV}=1",
+                        *_READ_SBATCH_ANSWERS,
+                        "_gym_read_answers .",
                         "_gym_submit_started=1",
-                        _sbatch_command(benchmark, job_dir / "job.sh"),
+                        _sbatch_command(benchmark, job_dir / "job.sh", keep_answer=True),
+                        'echo "__GYM_PREDECESSOR:$previous"',
+                        'echo "__GYM_PREDECESSOR:${submitted##*,}"',
                         # Same accepted job-ID grammar as _parse_sbatch_results, evaluated while the lock is held.
                         "if [[ $rc == 0 ]] && python3 -c "
                         + shlex.quote(
@@ -921,8 +944,7 @@ class ChainRecovery:
                         + ' "$out"; then _gym_submit_confirmed=1; fi',
                         # The scheduler's own refusal, not a lost reply, and the queue confirms nothing of this run is
                         # in it: no job was queued, so the chain's accounting stays known.
-                        'if [[ $rc != 0 ]] && [[ $out == *"Batch job submission failed"* ]] '
-                        "&& ! grep -qiE 'timed out|unable to contact|socket|zero bytes|connection' <<< \"$out\" "
+                        f"if {_sbatch_refusal_check()} "
                         "&& _gym_after=$(squeue --me --all --noheader --format=%Z); then _gym_submit_refused=1; "
                         'for d in $_gym_after; do [ "$d" != "$PWD" ] || _gym_submit_refused=0; done; fi',
                         'echo "__GYM_SUBMIT_REFUSED:$_gym_submit_refused"',
@@ -972,8 +994,14 @@ class ChainRecovery:
                         "chain_marker": marker or None,
                     },
                 )
+            # Several resubmits may never start or save an answer. Keep the earlier ids as well as
+            # the last start and last accepted submission, whose reply may never have reached us.
+            predecessors = list(job.resubmitted_after)
+            if job.job_id:
+                predecessors.append(job.job_id)
+            predecessors.extend(re.findall(r"^__GYM_PREDECESSOR:([0-9]+)$", output, re.MULTILINE))
             job = job.model_copy(
-                update={"job_id": job_id, "error": None}
+                update={"job_id": job_id, "resubmitted_after": list(dict.fromkeys(predecessors)), "error": None}
                 | ({"gym_commit": repin} if repin is not None else {})
                 | ({"walltime": segment_walltime or max_walltime} if max_walltime is not None else {})
             )
@@ -1140,8 +1168,6 @@ class ChainRecovery:
         raise or both, and the journal entries to append once its job is queued. A fresh restart raises the walltime
         above the recorded one without ``keep_budget``."""
         install = config.driver.gym_install
-        if len(record.benchmarks) != 1:
-            raise RuntimeError("repin or walltime raise of a submission with several benchmarks is unsupported")
         target, journals = config, {}
         stamp = utc_timestamp(utc_now()).replace(":", "")
         if repin is not None:
@@ -1240,12 +1266,21 @@ class ChainRecovery:
         pinned = target.driver.gym_install.ref if target.driver.gym_install is not None else None
         if pinned is not None and installed_gym_commit() != pinned:
             raise IncompatibleRerenderError(pinned, installed_gym_commit())
-        run_dir = Path(record.run_dir)
+        # A driver pin and compute walltime are submission-wide settings. Fork
+        # the config under the benchmark lock before changing either one.
+        independent = len(record.benchmarks) > 1
+        config_dir = job_dir if independent else Path(record.run_dir)
         script = build_sbatch_script(
             target, benchmark, target.driver.benchmarks[benchmark], target.compute[record.cluster], job_dir
         )
         resolved = yaml.safe_dump(target.model_dump(mode="json", context={HOST_ENV_REFS: True}), sort_keys=False)
-        old_config = shlex.quote(str(run_dir / RESOLVED_CONFIG_NAME))
+        old_config = shlex.quote(str(config_dir / RESOLVED_CONFIG_NAME))
+        source = old_config
+        prepare = []
+        if independent:
+            shared = shlex.quote(str(Path(record.run_dir) / RESOLVED_CONFIG_NAME))
+            prepare = [f"_gym_source={old_config}; if [ ! -e {old_config} ]; then _gym_source={shared}; fi"]
+            source = '"$_gym_source"'
         kinds = [
             kind
             for kind, wanted in (
@@ -1257,10 +1292,15 @@ class ChainRecovery:
             if wanted
         ]
         kept = [
-            (f"job.sh.pre-{kind}-{stamp}", shlex.quote(str(run_dir / f"{RESOLVED_CONFIG_NAME}.pre-{kind}-{stamp}")))
+            (f"job.sh.pre-{kind}-{stamp}", shlex.quote(str(config_dir / f"{RESOLVED_CONFIG_NAME}.pre-{kind}-{stamp}")))
             for kind in kinds
         ]
         restore = f"mv -f {kept[0][0]} job.sh 2>/dev/null; mv -f {kept[0][1]} {old_config} 2>/dev/null"
+        if independent:
+            restore = (
+                f"mv -f {kept[0][0]} job.sh 2>/dev/null; "
+                f"if [ {source} = {old_config} ]; then mv -f {kept[0][1]} {old_config}; else rm -f {old_config}; fi"
+            )
         # The collector config's exporter paths must match the job.sh they run under, so it is restored with it.
         # A job dir without one (staged with OTel off) gets none back.
         collector_backup = []
@@ -1275,12 +1315,13 @@ class ChainRecovery:
                 f"; if [ -e {kept_collector} ]; then mv -f {kept_collector} {collector}; else rm -f {collector}; fi"
             )
         commands = [
+            *prepare,
             *(
                 command
                 for kept_script, kept_config in kept
                 for command in (
                     f"cp -p job.sh {kept_script} || fail 'cannot keep the job script before it is rendered again'",
-                    f"cp -p {old_config} {kept_config} || fail 'cannot keep the resolved config before it is rendered again'",
+                    f"cp -p {source} {kept_config} || fail 'cannot keep the resolved config before it is rendered again'",
                 )
             ),
             *collector_backup,

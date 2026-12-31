@@ -33,6 +33,8 @@ LOG = logging.getLogger(__name__)
 
 # Claude Code reports a model stop_reason "refusal" as an is_error result with subtype "success" and this text.
 USAGE_POLICY_REFUSAL = "appears to violate our Usage Policy"
+# The ``api_error`` of a result whose turn ended because the model's replies stopped at the per-call output cap.
+OUTPUT_LIMIT_API_ERROR = "max_output_tokens"
 
 
 def _extract_text(content: list[Any]) -> str:
@@ -202,6 +204,14 @@ def parse_stream_json(
                 result_metadata["is_error"] = event["is_error"]
             if event.get("is_error") is True and isinstance(event.get("result"), str) and event["result"]:
                 result_metadata["error_message"] = event["result"][:2000]
+            # Why the turn ended, and the HTTP status of the model request that ended it.
+            if isinstance(event.get("terminal_reason"), str):
+                result_metadata["terminal_reason"] = event["terminal_reason"]
+            if type(event.get("api_error_status")) is int:
+                result_metadata["api_error_status"] = event["api_error_status"]
+            # Claude Code's name for the API error, where the result states one.
+            if isinstance(event.get("api_error"), str):
+                result_metadata["api_error"] = event["api_error"]
             duration_ms = event.get("duration_ms")
             if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool) and duration_ms >= 0:
                 result_metadata["duration_ms"] = float(duration_ms)
@@ -355,6 +365,9 @@ def _invocation_outcome(metadata: dict[str, Any], returncode: int | None) -> tup
         return "incomplete", subtype
     if isinstance(subtype, str) and subtype.startswith("error_"):
         return "failed", subtype
+    if metadata.get("api_error") == OUTPUT_LIMIT_API_ERROR:
+        # The per-call output cap ended the turn: a limit, not a failure.
+        return "incomplete", OUTPUT_LIMIT_API_ERROR
     if metadata.get("is_error") is True:
         return "failed", "refusal" if USAGE_POLICY_REFUSAL in metadata.get("error_message", "") else "agent_error"
     if returncode not in (0, None):

@@ -31,6 +31,7 @@ from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig,
     Body,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
 )
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
@@ -424,6 +425,7 @@ class SimpleStrandsAgent(SimpleResponsesAPIAgent):
                 raise AgentSeedRejectedError("Simple Strands Agent requires direct SandboxAccess")
             if access.user is not None:
                 raise AgentSeedRejectedError("Simple Strands Agent does not support a SandboxAccess user override")
+            check_sandbox_access_env(access, harness="Simple Strands Agent")
             provider_ref = access.connection.provider_config_ref
             workdir = access.workdir
         path = PurePosixPath(workdir) if isinstance(workdir, str) else None

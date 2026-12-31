@@ -102,6 +102,8 @@ def test_operational_drift_resumes_lists_the_keys_and_records_them(tmp_path: Pat
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
+        validate_resume(path, current, materialized, read_only=True)
+        assert not resume_drift_path_for(path).exists() and not caught
         resumed = validate_resume(path, current, materialized)
 
     assert resumed is not None and not resumed.identity_overridden
@@ -188,8 +190,11 @@ def test_a_digest_only_manifest_keeps_the_digest_rule_and_says_why(tmp_path: Pat
 
     with pytest.raises(ConfigError, match="saved only a digest of its configuration"):
         validate_resume(path, current, materialized)
-    # The same configuration still resumes, and its identity is saved for the next resume.
-    assert validate_resume(path, current_manifest(tmp_path, BASE), materialized) is not None
+    # Backfill the matching identity once the collector resumes, never during a read-only check.
+    matching = current_manifest(tmp_path, BASE)
+    validate_resume(path, matching, materialized, read_only=True)
+    assert not config_identity_path_for(path).exists()
+    assert validate_resume(path, matching, materialized) is not None
     assert config_identity_path_for(path).exists()
 
 
@@ -214,6 +219,9 @@ def test_an_identity_that_is_not_the_digested_one_is_not_trusted(tmp_path: Path)
         ("servers.j.resources_servers.g.reward_threshold", True),
         ("collection.limit", True),
         ("collection.task_parameters.request_timeout_s", True),
+        ("collection.environment_protocol_violation_stop_after", False),
+        ("collection.task_parameters.environment_protocol_violation_stop_after", True),
+        ("servers.e.environment_servers.x.environment_protocol_violation_stop_after", True),
         ("servers.j.resources_servers.g.rubric_model.name", True),
         ("servers.j.resources_servers.g.grader.mode", True),
         ("servers.j.resources_servers.g.eval_mode", True),
@@ -386,3 +394,85 @@ def test_a_null_that_is_the_setting_default_is_still_the_same_as_absent(tmp_path
 
     assert current.config_digest == json.loads(path.read_text())["config_digest"]
     assert validate_resume(path, current, materialized) is not None
+
+
+def harbor_taskset(folder: str, tasks: dict, images: str | None = "sha-images", name: str = "demo") -> dict:
+    mapping = {"folder": folder, "tasks": tasks}
+    if images is not None:
+        mapping["images_digest"] = images
+    # Built directly: merged() splits dotted keys, and a taskset name may hold dots.
+    return {**BASE, f"harbor_{name}_environment": {"environment_servers": {"harbor": {"tasksets": {name: mapping}}}}}
+
+
+def task_folder_key(name: str) -> str:
+    return f"servers.harbor_{name}_environment.environment_servers.harbor.tasksets.{name}.folder"
+
+
+@pytest.mark.parametrize("name", ["demo", "terminal-bench-2.1"])
+def test_a_taskset_read_from_a_new_checkout_with_the_same_task_digests_resumes(tmp_path: Path, name: str) -> None:
+    # Each job clones Gym into a new temporary folder and reads the same task folders from there.
+    tasks = {"task-a": "sha-a", "task-b": "sha-b"}
+    path, materialized = saved_run(
+        tmp_path, harbor_taskset("/tmp/gym-install-aaa/environments/demo", tasks, name=name)
+    )
+    current = current_manifest(tmp_path, harbor_taskset("/tmp/gym-install-bbb/environments/demo", tasks, name=name))
+
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        assert validate_resume(path, current, materialized) is not None
+
+    (entry,) = [json.loads(line) for line in resume_drift_path_for(path).read_text().splitlines()]
+    assert entry["operational_keys"] == [task_folder_key(name)]
+
+
+@pytest.mark.parametrize(
+    ("saved_tasks", "current_tasks", "saved_images", "current_images"),
+    [
+        ({"task-a": "sha-a"}, {"task-a": "sha-changed"}, "sha-images", "sha-images"),  # a task changed with the folder
+        ({}, {}, "sha-images", "sha-images"),  # no digests pin what the folder held
+        ({"task-a": None}, {"task-a": None}, "sha-images", "sha-images"),
+        ({"task-a": "sha-a"}, {"task-a": "sha-a"}, "sha-images", "sha-other-images"),  # the sandbox images changed
+        ({"task-a": "sha-a"}, {"task-a": "sha-a"}, None, "sha-images"),  # the saved run did not pin its images
+    ],
+)
+def test_a_moved_taskset_folder_without_matching_digests_refuses(
+    tmp_path: Path, saved_tasks: dict, current_tasks: dict, saved_images: str | None, current_images: str | None
+) -> None:
+    saved = harbor_taskset("/tmp/gym-install-aaa/environments/demo", saved_tasks, saved_images)
+    path, materialized = saved_run(tmp_path, saved)
+    current = current_manifest(
+        tmp_path, harbor_taskset("/tmp/gym-install-bbb/environments/demo", current_tasks, current_images)
+    )
+
+    with pytest.raises(ConfigError, match=r"semantic settings differ: .*tasksets\.demo\.folder"):
+        validate_resume(path, current, materialized)
+
+
+def test_changed_images_of_an_unmoved_folder_still_resume_as_before(tmp_path: Path) -> None:
+    tasks = {"task-a": "sha-a"}
+    path, materialized = saved_run(tmp_path, harbor_taskset("/data/demo", tasks, "sha-images"))
+    current = current_manifest(tmp_path, harbor_taskset("/data/demo", tasks, "sha-more-images"))
+
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        assert validate_resume(path, current, materialized) is not None
+
+
+def test_a_run_saved_before_tasksets_pinned_images_resumes_its_unmoved_folder(tmp_path: Path) -> None:
+    tasks = {"task-a": "sha-a"}
+    path, materialized = saved_run(tmp_path, harbor_taskset("/data/demo", tasks, None))
+    config_identity_path_for(path).unlink()  # as a manifest that saved only its configuration digest
+
+    current = current_manifest(tmp_path, harbor_taskset("/data/demo", tasks))
+
+    assert validate_resume(path, current, materialized) is not None
+
+
+def test_a_run_saved_before_tasksets_pinned_images_refuses_a_moved_folder(tmp_path: Path) -> None:
+    tasks = {"task-a": "sha-a"}
+    path, materialized = saved_run(tmp_path, harbor_taskset("/tmp/gym-install-aaa/environments/demo", tasks, None))
+    config_identity_path_for(path).unlink()
+    current = current_manifest(tmp_path, harbor_taskset("/tmp/gym-install-bbb/environments/demo", tasks))
+
+    with pytest.raises(ConfigError, match="saved only a digest of its configuration"):
+        validate_resume(path, current, materialized)

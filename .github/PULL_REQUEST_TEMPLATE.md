@@ -18,7 +18,7 @@
 
 ## Checklist
 
-<!-- CI note: if your commits are unverified or you are an external contributor, a NVIDIA-NeMo member must comment `/ok to test <full 40-char commit SHA>` before CI runs. -->
+<!-- Non-docs CI requires someone with repository write access to comment `/ci <full 40-character head SHA>` for each head. If Autobot cannot vet a fork head, obtain `/ok to test <full 40-character head SHA>` from a qualified NVIDIA-NeMo vetter, then retry `/ci`. -->
 
 - [ ] I have read the [contributing guidelines](https://github.com/NVIDIA-NeMo/Gym/blob/main/CONTRIBUTING.md).
 - [ ] The change is focused; unrelated "drive-by" edits are tracked as separate issues/PRs.

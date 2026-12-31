@@ -3,8 +3,12 @@
 
 """Stock OpenCode plus the same observability patch, locally and in sandboxes."""
 
+import re
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from nemo_gym.utils.release_metadata import get_release_metadata
 
 
 if TYPE_CHECKING:
@@ -14,11 +18,7 @@ if TYPE_CHECKING:
 OPENCODE_VERSION = "1.19.6"
 # OpenCode 2 (npm @opencode/cli, GitHub releases of anomalyco/opencode), selected with opencode_version.
 OPENCODE_V2_VERSION = "2.3.2"
-# SHA-256 of each Linux release asset the sandbox installer downloads: the `digest` GitHub publishes for each asset of
-# the release (`gh api repos/anomalyco/opencode/releases/tags/v<version>`), which OpenCode 2's SHA256SUMS repeats.
-# A download of a version listed here is checked against it and needs sha256sum in the sandbox. A 1.x version without an
-# entry downloads unchecked; a 2.x version without one cannot be downloaded into a sandbox, so pin a binary with
-# sandbox_executable_path instead.
+# Built-in Linux release checksums. A user-selected release can use the checksums published with its assets.
 OPENCODE_RELEASE_SHA256 = {
     "1.17.11": {
         "x64-baseline": "36064327d5a3fba662264f5726f517eafa26d1aefb0d59bc95e66bddccf3497b",  # pragma: allowlist secret
@@ -45,6 +45,31 @@ OPENCODE_RELEASE_SHA256 = {
         "arm64-musl": "2148ba748f5410177868ed67d59ef70626cb6bd4fb2abc5177c807adfdc24fc3",  # pragma: allowlist secret
     },
 }
+
+
+class OpenCodeReleaseUnavailable(ValueError):
+    """The requested release cannot supply a verified Linux download."""
+
+
+@cache
+def published_release_digests(version: str) -> dict[str, str]:
+    """Read the checksums published for an explicitly selected OpenCode 2 release."""
+    if not re.fullmatch(r"2\.\d+\.\d+", version):
+        raise OpenCodeReleaseUnavailable(f"Expected an exact OpenCode 2 release, got {version!r}")
+    response = get_release_metadata(f"https://api.github.com/repos/anomalyco/opencode/releases/tags/v{version}")
+    if response.status_code == 404:
+        raise OpenCodeReleaseUnavailable(f"OpenCode release v{version} was not found")
+    response.raise_for_status()
+    release = response.json()
+    digests = {}
+    for asset in release["assets"]:
+        name = re.fullmatch(r"opencode-linux-(x64-baseline|arm64)(-musl)?\.tar\.gz", asset["name"])
+        digest = re.fullmatch(r"sha256:([0-9a-f]{64})", asset.get("digest") or "")
+        if name and digest:
+            digests[name[1] + (name[2] or "")] = digest[1]
+    if release["tag_name"] != f"v{version}" or not digests:
+        raise OpenCodeReleaseUnavailable(f"OpenCode {version} has no published Linux release checksums")
+    return digests
 
 
 def opencode_major(version: str) -> int:

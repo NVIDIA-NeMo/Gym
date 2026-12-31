@@ -41,8 +41,12 @@ def test_fresh_component_uses_locked_installer(tmp_path, component):
 def test_benchmark_has_one_dispatch_relay(monkeypatch):
     from omegaconf import OmegaConf
 
-    from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
-    from nemo_gym.rollouts.rollout_collection import _environment_server_for_agent, _environment_servers_by_agent
+    from nemo_gym.config import (
+        GlobalConfigDictParser,
+        GlobalConfigDictParserConfig,
+        environment_server_for_agent,
+        environment_servers_by_agent,
+    )
 
     monkeypatch.chdir(ROOT)
     config = GlobalConfigDictParser().parse(
@@ -64,6 +68,6 @@ def test_benchmark_has_one_dispatch_relay(monkeypatch):
             skip_exporters=True,
         )
     )
-    routes = _environment_servers_by_agent(config)
-    assert _environment_server_for_agent("gym_v_smoke_agent", routes) == "gym_v_environment_server"
+    routes = environment_servers_by_agent(config)
+    assert environment_server_for_agent("gym_v_smoke_agent", routes) == "gym_v_environment_server"
     assert routes["gym_v_smoke_agent"] == ["gym_v_environment_server"]

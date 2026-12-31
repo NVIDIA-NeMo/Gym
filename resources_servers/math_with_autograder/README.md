@@ -36,6 +36,7 @@ existing math_with_judge consumers.
 
 ```bash
 gym env start \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --model-type vllm_model \
     --resources-server math_with_autograder \
     --resources-server math_with_autograder/judge_gptoss20b

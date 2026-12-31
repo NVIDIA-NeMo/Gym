@@ -1,16 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import asyncio
 import base64
 import importlib
@@ -169,6 +158,8 @@ def main() -> None:
     module = importlib.import_module(os.environ["NGSWE_AGENT_MODULE"])
     agent_class = getattr(module, os.environ["NGSWE_AGENT_CLASS"])
     config_class = getattr(module, os.environ["NGSWE_AGENT_CONFIG_CLASS"])
+    if agent_kwargs.get("hermes_version") is not None and "hermes_version" not in config_class.model_fields:
+        raise ValueError("The Gym adapter installed in this sandbox does not support hermes_version")
 
     server_name = "policy_model"
     global_config = (

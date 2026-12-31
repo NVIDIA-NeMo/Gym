@@ -7,10 +7,28 @@ kind: benchmark
 integration_profile: custom-gym-verifier
 domain: agent
 description: 680 visual tool-use questions scored with public rules and judge fallback.
-modality: image
+modality:
+- text
+- image
 licensing: unknown
 authors:
 - NVIDIA NeMo Gym contributors
+maintainers:
+- katerynaCh
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/structured_visual_artifact_understanding
+- tool_and_computer_use
+- tool_and_computer_use/tool_calling
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/env_feedback_interpretation
+domains:
+- general
+primary_metric: accuracy
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range:
   - 0.0
@@ -29,3 +47,7 @@ datasets:
 model_server: policy_model
 canonical_split: test
 prompt_source: prepared
+adopted_from:
+  source: https://github.com/zhuzil/VTC-Bench
+  ref: 5e0a5533f597b0c56dae7d9705771498202ab19b  # pragma: allowlist secret
+  reconciled: '2026-11-13'

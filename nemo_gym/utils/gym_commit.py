@@ -42,14 +42,24 @@ def installed_gym_commit() -> str | None:
 
 
 def _git_install_commit() -> str | None:
-    """The commit recorded in the distribution's PEP 610 ``direct_url.json``, or None."""
+    """The commit recorded in the PEP 610 ``direct_url.json`` of the install that is running, or None.
+
+    The ``nemo-gym`` distribution Python finds can belong to another install than the
+    package that is running, for example when a source tree comes first on ``sys.path``.
+    Its metadata then says nothing about the running code and is not read.
+    """
     try:
-        raw = distribution("nemo-gym").read_text("direct_url.json")
+        installed = distribution("nemo-gym")
     except PackageNotFoundError:
         return None
+    if Path(str(installed.locate_file("nemo_gym"))).resolve() != _PACKAGE_DIR:
+        return None
+    raw = installed.read_text("direct_url.json")
     if raw is None:
         return None
-    commit = (json.loads(raw).get("vcs_info") or {}).get("commit_id")
+    direct_url = json.loads(raw)
+    vcs_info = direct_url.get("vcs_info") if isinstance(direct_url, dict) else None
+    commit = vcs_info.get("commit_id") if isinstance(vcs_info, dict) else None
     return str(commit) if commit else None
 
 

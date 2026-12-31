@@ -1,0 +1,62 @@
+config_paths:
+- resources_servers/aci_bench/configs/aci_bench.yaml
+
+# The jury's three judges (Jury B: 1 proprietary + 2 open), served by one OpenAI-compatible gateway (set
+# JUDGE_BASE_URL and JUDGE_API_KEY). Seat-neutral overrides (`judge_1_model_name`, `judge_2_model_name`,
+# `judge_3_model_name`), family aliases (`judge_gpt_model_name`, `judge_deepseek_model_name`,
+# `judge_glm_model_name`), and legacy MedHELM-proxy aliases (`judge_llama_model_name`, `judge_claude_model_name`)
+# are all supported. The README lists the OpenRouter and MedHELM-parity overrides.
+aci_bench_judge_1:
+  responses_api_models:
+    openai_model:
+      entrypoint: app.py
+      openai_base_url: ${oc.select:judge_base_url,${oc.env:JUDGE_BASE_URL,https://inference-api.nvidia.com/v1}}
+      openai_api_key: ${oc.select:judge_api_key,${oc.env:JUDGE_API_KEY,dummy}}
+      openai_model: ${oc.select:judge_1_model_name,${oc.select:judge_gpt_model_name,openai/openai/gpt-6.2-sol}}
+      openai_default_headers: {}
+
+aci_bench_judge_2:
+  responses_api_models:
+    openai_model:
+      entrypoint: app.py
+      openai_base_url: ${oc.select:judge_base_url,${oc.env:JUDGE_BASE_URL,https://inference-api.nvidia.com/v1}}
+      openai_api_key: ${oc.select:judge_api_key,${oc.env:JUDGE_API_KEY,dummy}}
+      openai_model: ${oc.select:judge_2_model_name,${oc.select:judge_deepseek_model_name,${oc.select:judge_llama_model_name,nvidia/deepseek-ai/deepseek-v4.1-flash-1017}}}
+      openai_default_headers: {}
+
+aci_bench_judge_3:
+  responses_api_models:
+    openai_model:
+      entrypoint: app.py
+      openai_base_url: ${oc.select:judge_base_url,${oc.env:JUDGE_BASE_URL,https://inference-api.nvidia.com/v1}}
+      openai_api_key: ${oc.select:judge_api_key,${oc.env:JUDGE_API_KEY,dummy}}
+      openai_model: ${oc.select:judge_3_model_name,${oc.select:judge_glm_model_name,${oc.select:judge_claude_model_name,nvidia/zai-org/glm-5.3}}}
+      openai_default_headers: {}
+
+aci_bench_resources_server:
+  resources_servers:
+    aci_bench:
+      datasets:
+      - name: aci_bench
+        type: benchmark
+        taskset: aci_bench
+        jsonl_fpath: benchmarks/aci_bench/data/aci_bench_benchmark.jsonl
+        prepare_script: benchmarks/aci_bench/prepare.py
+        prompt_config: benchmarks/aci_bench/prompt.yaml
+        num_repeats: 1
+        license: CC-BY-4.0
+
+aci_bench_environment_server:
+  environment_servers:
+    legacy_agent:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: aci_bench_agent
+
+# MedHELM's base sampling settings for ACI-Bench. They are literal values so that the saved config shows them; for a
+# model that reasons before it answers, pass --max-output-tokens 16384 so reasoning models do not truncate before
+# emitting the clinical note.
+responses_create_params:
+  temperature: 0.0
+  max_output_tokens: 768

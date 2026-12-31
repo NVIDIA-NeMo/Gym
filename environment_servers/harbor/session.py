@@ -146,6 +146,11 @@ class HarborSession:
 _ENV_TEMPLATE = re.compile(r"\$\{([^}:]+)(?::-(.*))?\}")
 
 
+def has_env_templates(env: Mapping[str, str]) -> bool:
+    """Whether ``env`` takes any value from the host or the operator's secrets: a whole-value ``${NAME}`` template."""
+    return any(_ENV_TEMPLATE.fullmatch(value) for value in env.values())
+
+
 def resolve_env_templates(env: dict[str, str], secrets: Mapping[str, str] | None = None) -> dict[str, str]:
     """Resolve Harbor's whole-value host templates without changing the stored task.
 

@@ -22,6 +22,8 @@ class AtifExporter(Exporter):
 
     name = "atif"
     config_model = ExportAtifConfig
+    # Trajectories only, so a failed run can still be inspected.
+    publishes_aggregate = False
 
     config: ExportAtifConfig
 
@@ -35,4 +37,5 @@ class AtifExporter(Exporter):
             output_dirpath=str(result.output_dirpath),
             trajectory_count=result.trajectory_count,
             manifest_fpath=str(result.manifest_fpath),
+            image_count=result.image_count,
         )

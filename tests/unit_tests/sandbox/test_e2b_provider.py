@@ -63,6 +63,7 @@ from nemo_gym.sandbox.providers.e2b.provider import (
     E2BSnapshotError,
 )
 from nemo_gym.sandbox.providers.registry import get_provider_class
+from nemo_gym.utils import network_policy
 
 
 pytestmark = pytest.mark.sandbox
@@ -1129,12 +1130,64 @@ class TestCreateAndLifecycle:
         with pytest.raises(E2BCreateError, match="gateway exploded"):
             await provider.create(_spec())
 
-    async def test_network_is_passed_to_sdk_create_only_when_set(self) -> None:
-        default = await E2BProvider(create={"template": "base"}).create(_spec())
-        assert "network" not in default.raw.create_kwargs
+    async def test_the_default_rule_denies_all_egress_but_its_hosts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(network_policy, "model_server_hosts", lambda: ["10.0.0.7"])
 
+        async def created(create: dict[str, object], **spec: object) -> tuple[object, object]:
+            handle = await E2BProvider(create={"template": "base", **create}).create(_spec(**spec))
+            return handle.raw.create_kwargs["allow_internet_access"], handle.raw.create_kwargs.get("network")
+
+        deny = ["0.0.0.0/0"]
+        assert await created({}) == (False, {"deny_out": deny, "allow_out": ["10.0.0.7"]})
+        assert await created({"allowed_hosts": ["pypi.org"]}) == (
+            False,
+            {"deny_out": deny, "allow_out": ["10.0.0.7", "pypi.org"]},
+        )
+        hosts_only = {"network_rule": "hosts_only", "allowed_hosts": ["pypi.org"]}
+        assert await created(hosts_only) == (False, {"deny_out": deny, "allow_out": ["pypi.org"]})
+        assert await created({"network_rule": "no_network"}) == (False, {"deny_out": deny, "allow_out": []})
+        assert await created({"network_rule": "inherit"}) == (True, None)
+
+        # A sandbox's own policy is used as given.
+        own = {"defaultAction": "deny", "egress": []}
+        assert await created({}, provider_options={"network_policy": own}) == (
+            False,
+            {"deny_out": deny, "allow_out": []},
+        )
+
+    async def test_the_default_rule_allows_no_host_without_a_model_server(self) -> None:
+        handle = await E2BProvider(create={"template": "base"}).create(_spec())
+        assert handle.raw.create_kwargs["allow_internet_access"] is False
+        assert handle.raw.create_kwargs["network"] == {"deny_out": ["0.0.0.0/0"], "allow_out": []}
+
+    @pytest.mark.parametrize("rule", [None, "model_only", "no_network", "inherit"])
+    async def test_an_explicit_allow_internet_access_takes_priority_over_the_rule(
+        self, monkeypatch: pytest.MonkeyPatch, rule: str | None
+    ) -> None:
+        monkeypatch.setattr(network_policy, "model_server_hosts", lambda: ["10.0.0.7"])
+        rule_setting = {} if rule is None else {"network_rule": rule}
+
+        opened = {"template": "base", "allow_internet_access": True, **rule_setting}
+        handle = await E2BProvider(create=opened).create(_spec())
+        assert handle.raw.create_kwargs["allow_internet_access"] is True
+        assert "network" not in handle.raw.create_kwargs
+
+        # false denies all egress: the rule's hosts, the model servers included, are not added.
+        closed = {"template": "base", "allow_internet_access": False, **rule_setting}
+        handle = await E2BProvider(create=closed).create(_spec())
+        assert handle.raw.create_kwargs["allow_internet_access"] is False
+        assert "network" not in handle.raw.create_kwargs
+
+    async def test_an_operators_own_network_is_used_as_written_in_place_of_the_rule(self) -> None:
         handle = await E2BProvider(create={"template": "base", "network": _NETWORK}).create(_spec())
+        assert handle.raw.create_kwargs["allow_internet_access"] is True
         assert handle.raw.create_kwargs["network"] == _NETWORK
+
+    def test_an_invalid_default_network_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="create.network_rule must be one of"):
+            E2BProvider(create={"template": "base", "network_rule": "model_and_tools"})
+        with pytest.raises(ValueError, match="create.allowed_hosts must be a list"):
+            E2BProvider(create={"template": "base", "allowed_hosts": "pypi.org"})
 
     async def test_extension_params_create_through_rest_api_then_connect(self) -> None:
         provider = E2BProvider(
@@ -1680,6 +1733,7 @@ def test_invalid_network_config_is_rejected(create: dict[str, object], message: 
         ("connection", {"request_timeout_s": float("nan")}, "connection.request_timeout_s must be >= 0"),
         ("create", {"timeout_s": 0}, "create.timeout_s must be > 0"),
         ("create", {"timeout_s": float("inf")}, "create.timeout_s must be > 0"),
+        ("create", {"allow_internet_access": "false"}, "create.allow_internet_access must be a boolean or None"),
         ("exec", {"default_timeout_s": -1}, "exec.default_timeout_s must be >= 0"),
         ("exec", {"request_timeout_s": -1}, "exec.request_timeout_s must be >= 0"),
         ("exec", {"reconnect_attempts": -1}, "exec.reconnect_attempts must be >= 0"),
@@ -2355,6 +2409,300 @@ class TestSnapshots:
 # --------------------------------------------------------------------------
 
 
+class TestSnapshotRestoreRetry:
+    failed_id = "01234567-89ab-4cde-8fab-0123456789ab"
+    wait_ready_failure = f"sandbox {failed_id} operation WaitReady failed: Connection reset by peer (os error 104)"
+
+    @pytest.fixture
+    def restore(self, monkeypatch: pytest.MonkeyPatch) -> tuple[E2BProvider, AsyncMock, AsyncMock, AsyncMock]:
+        post = AsyncMock(return_value=FakeHttpResponse(500, self.wait_ready_failure))
+        delete = AsyncMock(return_value=FakeHttpResponse(204, ""))
+        sleep = AsyncMock()
+        monkeypatch.setattr(FakeApiClient, "post", post)
+        monkeypatch.setattr(FakeApiClient, "delete", delete, raising=False)
+        monkeypatch.setattr(e2b_provider.asyncio, "sleep", sleep)
+        provider = E2BProvider(
+            create={"template": "base", "custom_extension_params": {"sandbank": "all"}},
+            snapshots={"keep_guest_clock": True},
+            attribution={"enabled": False},
+        )
+        return provider, post, delete, sleep
+
+    @pytest.mark.parametrize("failures", [1, 2, 3])
+    async def test_restore_retries_the_same_snapshot_and_payload(self, restore, failures: int, caplog) -> None:
+        provider, post, delete, sleep = restore
+        post.side_effect = [FakeHttpResponse(500, self.wait_ready_failure)] * failures + [
+            FakeHttpResponse(201, {"sandboxID": "restored"})
+        ]
+        spec = _spec(ttl_s=300, ready_timeout_s=90, env={"NPM_CONFIG_AUDIT": "false"}, metadata={"run": "1"})
+
+        handle = await provider.create_from_snapshot("saved:default", spec)
+
+        assert handle.sandbox_id == "restored"
+        assert post.await_count == failures + 1
+        first = post.await_args_list[0]
+        assert all(call == first for call in post.await_args_list)
+        body = first.kwargs["json"]
+        assert body["templateID"] == "saved:default"
+        assert body["envVars"] == spec.env and body["metadata"] == spec.metadata
+        assert body["timeout"] == 300
+        assert body["customExtensionParams"] == {"sandbank": "all", "keepGuestClock": True}
+        assert [call.args[0] for call in sleep.await_args_list] == [5.0, 15.0, 30.0][:failures]
+        assert [call.args[0] for call in delete.await_args_list] == [f"/sandboxes/{self.failed_id}"] * failures
+        assert FakeApiClient.get_calls == []
+        retries = [r.getMessage() for r in caplog.records if "Retrying E2B snapshot restore" in r.getMessage()]
+        assert len(retries) == failures
+        assert all(f"failed_sandbox={self.failed_id}" in r and "delete_status=204 " in r for r in retries)
+
+    async def test_each_attempt_deletes_its_own_failed_sandbox(self, restore) -> None:
+        provider, post, delete, _sleep = restore
+        other_id = "fedcba98-7654-4321-8fed-cba987654321"
+        post.side_effect = [
+            FakeHttpResponse(500, self.wait_ready_failure),
+            FakeHttpResponse(500, self.wait_ready_failure.replace(self.failed_id, other_id)),
+            FakeHttpResponse(201, {"sandboxID": "restored"}),
+        ]
+
+        assert (await provider.create_from_snapshot("saved", _spec())).sandbox_id == "restored"
+        assert [call.args[0] for call in delete.await_args_list] == [
+            f"/sandboxes/{self.failed_id}",
+            f"/sandboxes/{other_id}",
+        ]
+
+    async def test_cleanup_uses_the_configured_connection(self, restore, monkeypatch) -> None:
+        _provider, post, _delete, _sleep = restore
+        configurations = []
+        get_client = FakeApiClient.get_async_httpx_client
+
+        def record_client(client):
+            configurations.append(client.config.kwargs)
+            return get_client(client)
+
+        monkeypatch.setattr(FakeApiClient, "get_async_httpx_client", record_client)
+        provider = E2BProvider(
+            connection={"api_key": "test-key", "api_url": "https://agentenv.example.test", "request_timeout_s": 90},
+            create={"template": "base", "custom_extension_params": {"sandbank": "all"}},
+            snapshots={"keep_guest_clock": True},
+            attribution={"enabled": False},
+        )
+        post.side_effect = [
+            FakeHttpResponse(500, self.wait_ready_failure),
+            FakeHttpResponse(201, {"sandboxID": "restored"}),
+        ]
+
+        await provider.create_from_snapshot("saved", _spec())
+
+        assert len(configurations) == 3  # create, cleanup, create
+        cleanup = configurations[1]
+        assert cleanup["api_key"] == "test-key"
+        assert cleanup["api_url"] == "https://agentenv.example.test"
+        assert cleanup["request_timeout"] == e2b_provider._FAILED_RESTORE_CLEANUP_TIMEOUT_S
+
+    async def test_a_restore_gives_up_after_four_attempts(self, restore, caplog) -> None:
+        provider, post, delete, sleep = restore
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create_from_snapshot("saved", _spec())
+        assert post.await_count == 4
+        assert delete.await_count == 4
+        assert "attempt=4/4: attempts exhausted" in caplog.text
+        assert f"failed_sandbox={self.failed_id} cleanup_confirmed=true delete_status=204" in caplog.text
+        assert FakeApiClient.get_calls == []
+        assert [call.args[0] for call in sleep.await_args_list] == [5.0, 15.0, 30.0]
+
+    @pytest.mark.parametrize("status", [200, 201, 202, 401, 403, 429, 500])
+    async def test_no_retry_unless_the_failed_sandbox_deletion_is_acknowledged(
+        self, restore, status: int, caplog
+    ) -> None:
+        provider, post, delete, sleep = restore
+        delete.return_value = FakeHttpResponse(status, "")
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create_from_snapshot("saved", _spec())
+        assert post.await_count == 1
+        sleep.assert_not_awaited()
+        assert "attempt=1/4: failed sandbox not confirmed gone" in caplog.text
+        assert f"failed_sandbox={self.failed_id} cleanup_confirmed=false delete_status={status}" in caplog.text
+
+    @pytest.mark.parametrize("second", [404, 204])
+    async def test_a_404_is_confirmed_after_the_grace_period_before_a_retry(
+        self, restore, monkeypatch, second: int, caplog
+    ) -> None:
+        provider, post, delete, sleep = restore
+        clock = [1000.0]
+        monkeypatch.setattr(e2b_provider, "monotonic", lambda: clock[0])
+
+        async def answer(_path: str) -> FakeHttpResponse:
+            clock[0] += 4.0  # each delete takes 4 s
+            return responses.pop(0)
+
+        # A stale replica can answer 404 for a running sandbox; a second delete after the grace period either kills
+        # it (204) or confirms it is gone (404).
+        responses = [FakeHttpResponse(404, ""), FakeHttpResponse(second, "")]
+        delete.side_effect = answer
+        post.side_effect = [
+            FakeHttpResponse(500, self.wait_ready_failure),
+            FakeHttpResponse(201, {"sandboxID": "restored"}),
+        ]
+
+        assert (await provider.create_from_snapshot("saved", _spec())).sandbox_id == "restored"
+        assert [call.args[0] for call in delete.await_args_list] == [f"/sandboxes/{self.failed_id}"] * 2
+        # The second delete goes out 15 s (operations.new_sandbox_grace_s) after the failure, then the 5 s backoff.
+        assert [call.args[0] for call in sleep.await_args_list] == [11.0, 5.0]
+        assert post.await_count == 2
+        assert f"cleanup_confirmed=true delete_status=404,{second} " in caplog.text
+
+    async def test_a_404_rechecked_too_early_still_waits_out_the_kill_recheck_delay(self, restore) -> None:
+        _provider, post, delete, sleep = restore
+        provider = E2BProvider(
+            create={"template": "base", "custom_extension_params": {"sandbank": "all"}},
+            snapshots={"keep_guest_clock": True},
+            operations={"new_sandbox_grace_s": 0},
+            attribution={"enabled": False},
+        )
+        delete.return_value = FakeHttpResponse(404, "")
+        post.side_effect = [
+            FakeHttpResponse(500, self.wait_ready_failure),
+            FakeHttpResponse(201, {"sandboxID": "restored"}),
+        ]
+
+        assert (await provider.create_from_snapshot("saved", _spec())).sandbox_id == "restored"
+        assert [call.args[0] for call in sleep.await_args_list] == [e2b_provider.KILL_RECHECK_DELAY_S, 5.0]
+
+    @pytest.mark.parametrize(
+        ("second", "delete_status"),
+        [
+            (FakeHttpResponse(202, ""), "404,202"),
+            (FakeHttpResponse(500, ""), "404,500"),
+            (ConnectionError("lost"), "404,none"),
+        ],
+    )
+    async def test_a_404_that_cannot_be_confirmed_prevents_a_retry(
+        self, restore, second: FakeHttpResponse | Exception, delete_status: str, caplog
+    ) -> None:
+        provider, post, delete, sleep = restore
+        delete.side_effect = [FakeHttpResponse(404, ""), second]
+
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create_from_snapshot("saved", _spec())
+
+        assert post.await_count == 1
+        assert delete.await_count == 2
+        assert len(sleep.await_args_list) == 1  # only the recheck wait, no backoff
+        assert f"failed_sandbox={self.failed_id} cleanup_confirmed=false delete_status={delete_status}" in caplog.text
+
+    @pytest.mark.parametrize("error", [ConnectionError("delete failed"), TimeoutError("delete timed out")])
+    async def test_failed_cleanup_preserves_the_restore_error(self, restore, error: Exception, caplog) -> None:
+        provider, post, delete, sleep = restore
+        delete.side_effect = error
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create_from_snapshot("saved", _spec())
+        assert post.await_count == 1
+        sleep.assert_not_awaited()
+        assert self.failed_id in caplog.text
+        assert type(error).__name__ in caplog.text
+        assert f"failed_sandbox={self.failed_id} cleanup_confirmed=false delete_status=none" in caplog.text
+
+    async def test_the_failed_sandbox_cleanup_has_a_time_budget(self, restore, monkeypatch) -> None:
+        provider, post, delete, sleep = restore
+
+        async def hang(_path: str) -> None:
+            await asyncio.Event().wait()
+
+        delete.side_effect = hang
+        monkeypatch.setattr(e2b_provider, "_FAILED_RESTORE_CLEANUP_TIMEOUT_S", 0.001)
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create_from_snapshot("saved", _spec())
+        assert post.await_count == 1
+        delete.assert_awaited_once_with(f"/sandboxes/{self.failed_id}")
+        sleep.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("status", "message"),
+        [
+            (400, wait_ready_failure),
+            (503, wait_ready_failure),
+            (500, "WaitReady failed: Connection reset by peer"),
+            (500, f"sandbox {failed_id} operation WaitReady failed: out of memory"),
+            (500, "Connection reset by peer"),
+            (500, "sandbox ../templates/saved operation WaitReady failed: Connection reset by peer"),
+            (500, f"sandbox {failed_id} operation Resume failed: Connection reset by peer"),
+        ],
+    )
+    async def test_other_failures_are_not_retried(self, restore, status: int, message: str) -> None:
+        provider, post, delete, sleep = restore
+        post.return_value = FakeHttpResponse(status, message)
+        with pytest.raises(E2BCreateError):
+            await provider.create_from_snapshot("saved", _spec())
+        assert post.await_count == 1 and FakeApiClient.get_calls == []
+        delete.assert_not_awaited()
+        sleep.assert_not_awaited()
+
+    @pytest.mark.parametrize("error", [ConnectionError("lost reply"), TimeoutError("request timed out")])
+    async def test_ambiguous_transport_failures_are_not_replayed(self, restore, error: Exception) -> None:
+        provider, post, delete, sleep = restore
+        post.side_effect = error
+        with pytest.raises(E2BCreateError) as raised:
+            await provider.create_from_snapshot("saved", _spec())
+        assert raised.value.__cause__ is error
+        assert post.await_count == 1 and FakeApiClient.get_calls == []
+        delete.assert_not_awaited()
+        sleep.assert_not_awaited()
+
+    async def test_a_missing_snapshot_is_not_retried(self, restore) -> None:
+        provider, post, delete, sleep = restore
+        post.return_value = FakeHttpResponse(404, "template saved not found")
+        with pytest.raises(SandboxSnapshotNotFoundError) as raised:
+            await provider.create_from_snapshot("saved", _spec())
+        assert raised.value.snapshot_id == "saved"
+        assert post.await_count == 1 and FakeApiClient.get_calls == []
+        delete.assert_not_awaited()
+        sleep.assert_not_awaited()
+
+    async def test_an_ordinary_create_does_not_retry_even_a_wait_ready_failure(self, restore) -> None:
+        provider, post, delete, sleep = restore
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create(_spec())
+        assert post.await_count == 1 and FakeApiClient.get_calls == []
+        delete.assert_not_awaited()
+        sleep.assert_not_awaited()
+
+    async def test_the_sdk_only_restore_path_is_not_replayed(self, restore, monkeypatch) -> None:
+        _provider, post, delete, sleep = restore
+        create = AsyncMock(side_effect=FakeSdkError(self.wait_ready_failure, status_code=500))
+        monkeypatch.setattr(FakeSandbox, "create", create)
+        provider = E2BProvider(create={"template": "base"})
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create_from_snapshot("saved", _spec())
+        create.assert_awaited_once()
+        post.assert_not_awaited()
+        delete.assert_not_awaited()
+        assert FakeApiClient.get_calls == []
+        sleep.assert_not_awaited()
+
+    @pytest.mark.parametrize("during", ["post", "cleanup", "backoff"])
+    async def test_cancellation_stops_the_restore_without_another_post(
+        self, restore, monkeypatch, during: str
+    ) -> None:
+        provider, post, delete, sleep = restore
+        if during == "post":
+            post.side_effect = asyncio.CancelledError()
+        elif during == "cleanup":
+            delete.side_effect = asyncio.CancelledError()
+        else:
+            sleep.side_effect = asyncio.CancelledError()
+        with pytest.raises(asyncio.CancelledError):
+            await provider.create_from_snapshot("saved", _spec())
+        assert post.await_count == 1
+
+    async def test_classification_reads_beyond_the_truncated_display_message(self, restore) -> None:
+        provider, post, _delete, _sleep = restore
+        post.side_effect = [
+            FakeHttpResponse(500, "x" * 600 + self.wait_ready_failure),
+            FakeHttpResponse(201, {"sandboxID": "restored"}),
+        ]
+        assert (await provider.create_from_snapshot("saved", _spec())).sandbox_id == "restored"
+        assert post.await_count == 2
+
+
 class TestLease:
     async def test_without_a_lease_the_sandbox_gets_its_full_lifetime_and_no_renewal(self) -> None:
         provider = E2BProvider(create={"template": "base"})
@@ -2642,20 +2990,24 @@ class TestProviderOptions:
             await provider.create(_spec())
         # The operator's deny_out is gone from the sandbox with the policy, and kept without one.
         assert handle.raw.create_kwargs["network"] == {}
+        assert handle.raw.create_kwargs["allow_internet_access"] is True
         assert FakeSandbox.instances[-1].create_kwargs["network"] == {"deny_out": ["10.0.0.0/8"]}
+        assert FakeSandbox.instances[-1].create_kwargs["allow_internet_access"] is True
         assert sum("replaces create.network" in record.getMessage() for record in caplog.records) == 1
 
     async def test_a_deny_by_default_network_policy_maps_to_deny_all_but_the_allowed(self) -> None:
-        provider = E2BProvider(create={"template": "base"})
+        provider = E2BProvider(create={"template": "base", "allow_internet_access": True})
         policy = {"defaultAction": "deny", "egress": [{"action": "allow", "target": "10.0.0.5"}]}
         handle = await provider.create(_spec(provider_options={"network_policy": policy}))
         assert handle.raw.create_kwargs["network"] == {"deny_out": ["0.0.0.0/0"], "allow_out": ["10.0.0.5"]}
+        assert handle.raw.create_kwargs["allow_internet_access"] is False
 
     async def test_an_allow_by_default_network_policy_denies_only_the_denied(self) -> None:
         provider = E2BProvider(create={"template": "base"})
         policy = {"defaultAction": "allow", "egress": [{"action": "deny", "target": "169.254.169.254"}]}
         handle = await provider.create(_spec(provider_options={"network_policy": policy}))
         assert handle.raw.create_kwargs["network"] == {"deny_out": ["169.254.169.254"]}
+        assert handle.raw.create_kwargs["allow_internet_access"] is True
 
     @pytest.mark.parametrize(
         "policy",
@@ -2683,6 +3035,7 @@ class TestProviderOptions:
         provider = E2BProvider(create={"template": "base"}, snapshots={"keep_guest_clock": True})
         policy = {"defaultAction": "deny", "egress": [{"action": "allow", "target": "10.0.0.0/8"}]}
         await provider.create_from_snapshot("tmpl7:default", _spec(provider_options={"network_policy": policy}))
+        assert FakeApiClient.calls[-1]["json"]["allow_internet_access"] is False
         assert FakeApiClient.calls[-1]["json"]["network"] == {"denyOut": ["0.0.0.0/0"], "allowOut": ["10.0.0.0/8"]}
 
 
@@ -2883,6 +3236,8 @@ def test_the_shipped_configs_build_a_provider(name: str, monkeypatch: pytest.Mon
     config = OmegaConf.to_container(loaded, resolve=True)
     # An unknown or misspelt key fails here, not when a job starts.
     provider = E2BProvider(**config["sandbox"]["e2b"])
+    assert (provider._create.network_rule, provider._create.allowed_hosts) == ("model_only", ())
+    assert provider._create.allow_internet_access is None
     if name == "agentenv.yaml":
         assert provider._create.renew_ttl_s == 1200.0 and provider._create.reachable_timeout_s == 120.0
         assert provider._create.timeout_s == 10800.0 and provider._create.auto_resume is False

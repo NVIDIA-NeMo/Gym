@@ -60,6 +60,10 @@ Chat Completions, Responses and Anthropic Messages are supported, including
 streaming. Scenarios supply default replies and reported token counts. Compaction
 has no default: declare its reply schedule or `unsupported_reason` in the harness
 scenario settings. The Claude Code preset supplies a session name to suppress title generation.
+OpenClaw runs `context_compaction` twice, once in `default` mode and once in
+`safeguard` mode with its quality guard enabled. Each run has an isolated episode
+and evidence directory. Both must pass for the scenario to count as passed;
+the table still counts nine scenarios and lists both mode results in the details.
 Probes support advertised shell/finish tools, Mini-SWE's submission sentinel and
 Terminus's terminal JSON protocol; unsupported protocols produce exercise failures.
 
@@ -166,7 +170,7 @@ and cannot reuse its older evidence.
 ## Published documentation
 
 Scheduled/manual runs render a `harness-conformance-docs-<run>-<attempt>` artifact.
-When such a main run completes, [the docs publisher](../../.github/workflows/publish-fern-docs.yml)
+As the last job of such a main run, [the docs publisher](../../.github/workflows/publish-fern-docs.yml)
 runs [publish.py](publish.py) to replace the generated **Results** block in the
 [Harness Conformance page](../../fern/versions/latest/pages/observability/harness-conformance.mdx#results).
 A red P0 result is publishable; a cancelled run or missing rendered artifact stops
@@ -182,7 +186,8 @@ python -m scripts.harness_conformance.publish \
 ```
 
 Omit `--run-id` to select the latest eligible run. With `--run-id`, add
-`--run-attempt` to select an exact attempt. To preview fresh local tests and probes instead:
+`--run-attempt` to select an attempt; its artifact comes from the renderer's
+latest execution up to that attempt, which must have succeeded. To preview fresh local tests and probes instead:
 
 ```bash
 python -m scripts.harness_conformance.table --harness opencode \

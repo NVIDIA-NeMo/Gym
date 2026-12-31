@@ -24,6 +24,7 @@ from nemo_gym.agents import (
     SandboxSession,
     check_agent_seed_rejected,
 )
+from nemo_gym.agents.base_responses_api_agent import report_completed_rollout_stop
 from nemo_gym.client import ServerClient
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import SandboxExecResult
@@ -83,6 +84,7 @@ if mode == "delegate":
                 "values ('d1', 's2', 'assistant', ?, 1)", (json.dumps(error),))
 con.commit()
 con.close()
+(root / "output-ready").touch()
 if mode == "extension":
     print("Failed to start extension 'developer': boom", file=sys.stderr)
 if mode == "extensions":
@@ -109,6 +111,8 @@ sys.exit({"crash": 3, "killed": 137}.get(mode, 0))
 
 class LocalSandbox:
     """Run every sandbox command on this host, except the installer, which writes the fake Goose."""
+
+    uploads_independent_of_execs = True
 
     def __init__(self):
         self.events = []
@@ -231,6 +235,43 @@ def test_network_access_refusals(network_access, borrowed, reason):
     assert check_agent_seed_rejected(server.setup_webserver(), seed(borrowed=borrowed)) == reason
 
 
+@pytest.mark.parametrize(
+    ("env", "rejected"),
+    [
+        ({"HOME": "/task-home", "OPENAI_ORG_ID": "org-value"}, ["OPENAI_ORG_ID"]),
+        ({"GOOSE_RECIPE": "recipe-value"}, ["GOOSE_RECIPE"]),
+        ({"OTEL_EXPORTER_OTLP_ENDPOINT": "http://traces.invalid"}, ["OTEL_EXPORTER_OTLP_ENDPOINT"]),
+        ({"LANGFUSE_HOST": "http://traces.invalid"}, ["LANGFUSE_HOST"]),
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, ["NEMO_GYM_SUPERVISOR"]),
+        ({"HOME": "/task-home", "BAD-NAME": "task-value"}, ["BAD-NAME"]),
+        ({"TASK_TOKEN": "secret\0token"}, ["TASK_TOKEN"]),
+    ],
+    ids=["allowed_and_reserved", "goose", "otel", "langfuse", "nemo_gym", "invalid_name", "nul_value"],
+)
+def test_sandbox_access_env_that_goose_cannot_take_is_rejected_before_connecting(monkeypatch, env, rejected):
+    import responses_api_agents.goose_agent.app as module
+
+    # The sandbox would accept the setup, so a seed that is not refused answers HTTP 200.
+    create_provider = MagicMock()
+    connect = AsyncMock(return_value=MagicMock(sandbox_id="task"))
+    monkeypatch.setattr(module, "create_provider", create_provider)
+    monkeypatch.setattr(module, "AsyncSandbox", MagicMock(connect=connect))
+    monkeypatch.setattr(module, "resolve_provider_config", lambda *args: {})
+    monkeypatch.setattr(module, "get_global_config_dict", lambda: {})
+    monkeypatch.setattr(GooseSession, "install", AsyncMock())
+    server = agent()
+    request = seed()
+    request.sandbox_access.env = env
+    detail = check_agent_seed_rejected(server.setup_webserver(), request)
+    # The refusal names only the rejected entries, and no part of a value.
+    assert detail.startswith("Goose does not accept these SandboxAccess.env entries: ")
+    assert detail.endswith(f": {rejected}")
+    assert not any(part in detail for value in env.values() for part in value.split("\0"))
+    create_provider.assert_not_called()
+    connect.assert_not_awaited()
+    assert not server._session_records
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("network_access", ["inherit", "model_only"])
 async def test_owned_sandbox_egress_allows_only_the_model_server(monkeypatch, network_access):
@@ -295,12 +336,6 @@ def session(tmp_path: Path, mode: str) -> tuple[GooseSession, LocalSandbox]:
         "TEST_MODE": mode,
         "TASK_TEST": "task-value",
         "HOME": str(tmp_path / "task-home"),
-        "OPENAI_BASE_URL": "http://must-not-inherit",
-        "OPENAI_ORG_ID": "must-not-inherit",
-        "GOOSE_PROVIDER": "must-not-inherit",
-        "GOOSE_RECIPE": "must-not-inherit",
-        "OTEL_EXPORTER_OTLP_ENDPOINT": "http://must-not-inherit",
-        "LANGFUSE_HOST": "http://must-not-inherit",
     }
     sandbox = LocalSandbox()
     state = GooseSession(
@@ -316,7 +351,14 @@ def session(tmp_path: Path, mode: str) -> tuple[GooseSession, LocalSandbox]:
 
 
 async def activate(
-    tmp_path: Path, mode: str, *, timeout: float = 20, delegate: bool = False, stop_before_launch: bool = False
+    tmp_path: Path,
+    mode: str,
+    *,
+    timeout: float = 20,
+    delegate: bool = False,
+    stop_before_launch: bool = False,
+    stop_completed: bool = False,
+    expire_after_output: bool = False,
 ):
     server = agent(timeout=timeout, delegate=delegate, context_limit=262144)
     state, sandbox = session(tmp_path, mode)
@@ -331,13 +373,25 @@ async def activate(
     request = body(temperature=0.6)
     state.activation_request = request
     if stop_before_launch:
-        assert await state.session.expire(timeout=10, reason="budget")
+        assert await state.session.expire(timeout=10, reason="budget", completed=stop_completed)
     endpoint = SimpleNamespace(base_url="http://model.invalid/ng-rollout/rollout-1/v1")
     with patch.object(GooseAgent, "model_endpoint", return_value=endpoint):
+        activation = asyncio.create_task(server._activate(state, request))
         try:
-            response = await asyncio.wait_for(server._activate(state, request), timeout=60)
+            if expire_after_output:
+                # Expire only after the fake CLI commits output, regardless of startup speed.
+                async with asyncio.timeout(30):
+                    while not (Path(state.root) / "output-ready").exists():
+                        assert not activation.done(), "Goose ended before committing output"
+                        await asyncio.sleep(0.01)
+                assert await state.session.expire(timeout=10)
+            response = await asyncio.wait_for(activation, timeout=60)
         except Exception as error:
             response = error
+        finally:
+            if not activation.done():
+                activation.cancel()
+                await asyncio.gather(activation, return_exceptions=True)
     seen_path = Path(state.root) / "seen.json"
     seen = json.loads(seen_path.read_text()) if seen_path.exists() else None
     close = await asyncio.wait_for(server._close_agent_session_state(state), timeout=60)
@@ -418,7 +472,8 @@ async def test_real_run_maps_goose_output_and_keeps_the_task_environment(tmp_pat
     assert seen["env"]["GOOSE_TEMPERATURE"] == "0.6"
     assert seen["env"]["GOOSE_CONTEXT_LIMIT"] == "262144"
     assert seen["env"]["GOOSE_PATH_ROOT"] == state.root
-    assert not {"OPENAI_ORG_ID", "GOOSE_RECIPE", "OTEL_EXPORTER_OTLP_ENDPOINT", "LANGFUSE_HOST"} & set(seen["env"])
+    # Staging leaves the entries of the session's request as the seed accepted them.
+    assert sorted(state.request.sandbox_access.env) == ["HOME", "TASK_TEST", "TEST_MODE"]
     # Goose gets CA roots only when the image has none, so a task's own trust store reaches its tool shells.
     cert_file = None if trust_store else f"{state.root}/ca-certificates.pem"
     assert seen["env"].get("SSL_CERT_FILE") == cert_file
@@ -516,6 +571,21 @@ async def test_rollout_stop_before_launch_is_an_empty_incomplete_run(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="Shared process supervisor requires Linux")
+async def test_a_stop_for_an_ended_task_says_completed_in_the_response_and_the_invocation(tmp_path):
+    """A run stopped because its task had ended answers as completed, and the close the agent server returns for it
+    (report_completed_rollout_stop) says so of its invocation too; the sandbox keeps the supervisor's timeout."""
+    response, close, _, _, _ = await activate(tmp_path, "normal", stop_before_launch=True, stop_completed=True)
+    assert response.status == "completed"
+    invocation, sandbox = close.agent_observations.records
+    assert (invocation.status, sandbox.outcome) == ("incomplete", "timeout")
+
+    invocation, sandbox = report_completed_rollout_stop(close).agent_observations.records
+
+    assert (invocation.status, invocation.error_type, sandbox.outcome) == ("completed", None, "timeout")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("uname", "arch"), [("amd64", "x86_64"), ("arm64", "aarch64"), ("riscv64", None)])
 async def test_install_maps_or_rejects_the_sandbox_architecture(tmp_path, uname, arch):
     state, sandbox = session(tmp_path, "normal")
@@ -550,7 +620,9 @@ async def test_staging_creates_stdout_before_the_runner_opens_it(tmp_path):
 @pytest.mark.skipif(sys.platform != "linux", reason="Shared process supervisor requires Linux")
 @pytest.mark.parametrize(("mode", "output"), [("sleep", 3), ("hang", 0)])
 async def test_timeout_is_incomplete_with_or_without_output(tmp_path, mode, output):
-    response, close, _, state, _ = await activate(tmp_path, mode, timeout=3)
+    response, close, _, state, _ = await activate(
+        tmp_path, mode, timeout=60 if output else 3, expire_after_output=bool(output)
+    )
     assert state.session.cleanup["timed_out"]
     assert response.status == "incomplete"
     assert len(response.output) == output

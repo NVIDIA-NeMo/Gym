@@ -38,6 +38,7 @@ from pydantic import ConfigDict, Field
 
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    JUDGE_UNPARSEABLE,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -216,26 +217,54 @@ def extract_text_from_response(response: NeMoGymResponse) -> str:
     return ""
 
 
-def parse_judge_grade(judge_text: str) -> str:
-    """Parse the single-letter grade (A/B/C) from the judge's response.
+_LABEL_TO_GRADE = {"CORRECT": "A", "INCORRECT": "B", "NOT_ATTEMPTED": "C"}
+_GRADE_TOKEN = r"(?:[ABC]|CORRECT|INCORRECT|NOT_ATTEMPTED)"
+_GRADE_LINE = re.compile(
+    rf"(?:(?i:(?:the |my )?(?:final )?grade\s*(?:is|:|=)\s*(?:an? )?))?"
+    rf"(?P<grade>{_GRADE_TOKEN})(?:\s*(?:[:.)-]|(?i:\bbecause\b|\bbased on\b))\s*(?P<reason>.+))?"
+)
+_GRADE_ASSERTION = re.compile(
+    rf"(?:(?P<preamble>[^.?!]*)\b(?i:shows|confirms|indicates)\s+(?i:that\s+)?)?"
+    rf"(?i:(?:the (?:answer|prediction|response)|this|it) is )({_GRADE_TOKEN})"
+)
+_UNCERTAIN_PREAMBLE = re.compile(r"\b(?:no|not|nothing|whether|if|maybe|perhaps)\b", re.IGNORECASE)
+_UNCERTAIN_REASON = re.compile(
+    r"\?|^(?:maybe|perhaps|possibly)\b|\bI (?:cannot|can't|am not sure|am unsure|am uncertain)\b",
+    re.IGNORECASE,
+)
+# Quoted text in an explanation is the question or the answer being graded, not the judge's own doubt: a question mark
+# inside it does not make the grade uncertain. A closing double quote may be lost when the line's edges are stripped.
+_QUOTED = re.compile(r"\"[^\"\n]*(?:\"|$)|“[^”\n]*(?:”|$)|(?<!\w)'[^'\n]*'(?!\w)")
+# A followed by ordinary prose can be an article ("B: A comparison shows ...").
+_GRADE_MENTION = re.compile(r"\b(CORRECT|INCORRECT|NOT_ATTEMPTED|[BC]|A(?!\s+[a-z]))\b")
 
-    Returns "A", "B", or "C". Falls back to "B" (INCORRECT) when the
-    output cannot be reliably parsed.
-    """
-    cleaned = judge_text.strip()
-    if cleaned in ("A", "B", "C"):
-        return cleaned
 
-    last_line = cleaned.rsplit("\n", 1)[-1].strip()
-    for letter in ("A", "B", "C"):
-        if last_line == letter:
-            return letter
-
-    for letter in ("A", "B", "C"):
-        if letter in cleaned:
-            return letter
-
-    return "B"
+def parse_judge_grade(judge_text: str) -> str | None:
+    """Read a grade at either end of the reply if every explicit grade in the reply agrees."""
+    lines = [line.strip() for line in judge_text.splitlines() if line.strip()]
+    grades: set[str] = set()
+    boundary_grade = None
+    for index, line in enumerate(lines):
+        line = line.replace("**", "").replace("__", "").strip("*_`\"'()[] .")
+        if match := _GRADE_LINE.fullmatch(line):
+            token = match.group("grade")
+            grade = _LABEL_TO_GRADE.get(token, token)
+            reason = match.group("reason") or ""
+            if _UNCERTAIN_REASON.search(_QUOTED.sub("", reason).strip()):
+                return None
+            if any(_LABEL_TO_GRADE.get(other, other) != grade for other in _GRADE_MENTION.findall(reason)):
+                return None
+        elif match := _GRADE_ASSERTION.fullmatch(line):
+            if _UNCERTAIN_PREAMBLE.search(match.group("preamble") or ""):
+                continue
+            token = match.group(2)
+            grade = _LABEL_TO_GRADE.get(token, token)
+        else:
+            continue
+        grades.add(grade)
+        if index == 0 or index == len(lines) - 1:
+            boundary_grade = grade
+    return boundary_grade if len(grades) == 1 else None
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +348,8 @@ class AbstentionServer(SimpleResourcesServer):
             json=request_params,
             response_model=NeMoGymResponse,
         )
+        if judge_response.status == "incomplete" or judge_response.incomplete_details is not None:
+            raise JudgeError("judge reply was cut off before its grade", failure_kind=JUDGE_UNPARSEABLE)
         return extract_text_from_response(judge_response)
 
     async def verify(self, body: AbstentionVerifyRequest) -> AbstentionVerifyResponse:
@@ -336,6 +367,13 @@ class AbstentionServer(SimpleResourcesServer):
             verdict = "abstain"
             reward = self.config.abstention_reward
             judge_text = None
+        elif not extracted.strip():
+            # No final answer (e.g. a reply that ends right after its reasoning). Judged, it would most likely be graded
+            # NOT_ATTEMPTED and earn the abstention reward, paying for an empty reply as if it were an explicit
+            # abstention (the abstention_token). It is scored as incorrect instead, without a judge call.
+            verdict = "incorrect"
+            reward = self.config.incorrect_reward
+            judge_text = None
         else:
             judge_prompt = self.config.judge_prompt_template.format(
                 question=body.question or "",
@@ -348,6 +386,12 @@ class AbstentionServer(SimpleResourcesServer):
                 raise JudgeError("empty judge response")
 
             grade = parse_judge_grade(judge_text)
+            if grade is None:
+                # A reply without a grade is the judge's failure, not the policy's: mask the row rather than score
+                # it INCORRECT.
+                raise JudgeError(
+                    f"judge reply has no A/B/C grade: {judge_text[-500:]!r}", failure_kind=JUDGE_UNPARSEABLE
+                )
             if grade == "A":
                 verdict = "correct"
                 reward = self.config.correct_reward

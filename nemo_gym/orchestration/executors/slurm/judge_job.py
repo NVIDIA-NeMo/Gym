@@ -162,7 +162,7 @@ class JudgeJobs:
         job = record.benchmark_job(benchmark)
         job_dir = Path(job.job_dir)
         with get_connection(record.hostname) as conn:
-            config = self._saved_config(conn, Path(record.run_dir))
+            config = self._saved_config(conn, self._config_dir(conn, record, benchmark))
             original = config.driver.benchmarks[benchmark]
             resume = original.resume_config
             compute = config.compute[record.cluster]
@@ -263,8 +263,9 @@ class JudgeJobs:
                     *flatten_run_args(run),
                 ]
             )
-            # No preparation, fresh model run, reset prologue, or afternotok successor.
-            bench = original.model_copy(update={"prepare": {}, "run": {}, "command": command, "resumable": False})
+            # The run's own preparation, since a server can read a prepared file at start; no fresh model run, reset
+            # prologue, or afternotok successor.
+            bench = original.model_copy(update={"run": {}, "command": command, "resumable": False})
             bounded_compute = compute.model_copy(
                 update={"walltime": f"{remaining // 3600:02}:{remaining % 3600 // 60:02}:{remaining % 60:02}"}
             )
@@ -274,7 +275,7 @@ class JudgeJobs:
             script = script.replace("#!/bin/bash", "#!/bin/bash\n#SBATCH --no-requeue", 1)
             script_path = job_dir / f"reverify-{nonce}.sh"
             expected = {k: v for k, v in evidence.accounting_snapshot.items() if k != "resume_config"}
-            config_path = Path(record.run_dir) / RESOLVED_CONFIG_NAME
+            config_path = self._config_dir(conn, record, benchmark) / RESOLVED_CONFIG_NAME
             config_digest = conn.run([f"sha256sum {shlex.quote(str(config_path))}"]).split()[0]
             if not re.fullmatch(r"[0-9a-f]{64}", config_digest):
                 return _stopped(decision, "saved submission configuration digest is unknown")
@@ -472,7 +473,7 @@ class JudgeJobs:
         script = build_sbatch_script(bound, benchmark, bench, bound.compute[record.cluster], job_dir)
         script = script.replace("#!/bin/bash", "#!/bin/bash\n#SBATCH --no-requeue", 1)
         script_path = job_dir / f"reverify-{nonce}.sh"
-        config_path = Path(record.run_dir) / RESOLVED_CONFIG_NAME
+        config_path = self._config_dir(conn, record, benchmark) / RESOLVED_CONFIG_NAME
         config_digest = conn.run([f"sha256sum {shlex.quote(str(config_path))}"]).split()[0]
         if not re.fullmatch(r"[0-9a-f]{64}", config_digest):
             return _stopped(decision, "saved submission configuration digest is unknown")

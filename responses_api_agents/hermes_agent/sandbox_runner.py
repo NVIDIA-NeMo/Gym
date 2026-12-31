@@ -23,6 +23,7 @@ def _write_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 _MODEL_API_KEY = "gym"
 _COMPRESSION_CONFIG_KEY = "compression"
+_OBSERVER_PLUGIN = "gym-observer"
 
 
 def _use_model_server(base_url: str, api_key: str = _MODEL_API_KEY) -> None:
@@ -33,6 +34,23 @@ def _use_model_server(base_url: str, api_key: str = _MODEL_API_KEY) -> None:
     """
     os.environ["OPENAI_BASE_URL"] = base_url
     os.environ["OPENAI_API_KEY"] = api_key
+
+
+def _install_observer_plugin(hermes_home: Path, config: dict[str, Any]) -> None:
+    """Register the observer for Hermes' documented `post_api_request` hook, as a plugin of this session's home."""
+    module = f"{__package__}.sandbox_observer" if __package__ else "sandbox_observer"
+    plugin = hermes_home / "plugins" / _OBSERVER_PLUGIN
+    plugin.mkdir(parents=True, exist_ok=True)
+    (plugin / "plugin.yaml").write_text(
+        f"name: {_OBSERVER_PLUGIN}\nversion: 1.0.0\ndescription: Records which response requested each tool call\n"
+        "provides_hooks: [post_api_request]\n"
+    )
+    (plugin / "__init__.py").write_text(
+        "def register(ctx):\n"
+        f"    from {module} import on_model_response\n\n"
+        '    ctx.register_hook("post_api_request", on_model_response)\n'
+    )
+    config["plugins"] = {"enabled": [_OBSERVER_PLUGIN]}
 
 
 def _install_request_gzip(model_base_url: str, context_compression_base_url: str) -> None:
@@ -83,6 +101,7 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
         "api_key": api_key,
         "model": payload["model"],
     }
+    _install_observer_plugin(hermes_home, config)
     (hermes_home / "config.yaml").write_text(yaml.safe_dump(config))
     os.environ["HERMES_HOME"] = str(hermes_home)
     os.environ["TERMINAL_ENV"] = payload.get("terminal_backend", "local")
@@ -92,10 +111,10 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
     _use_model_server(payload["model_base_url"], api_key)
 
     try:
-        from .model_kwargs import configure_model_calls
+        from .model_kwargs import configure_model_calls, retained_terminal_response_id
         from .sandbox_observer import SESSION_TOKEN_COUNTERS, SandboxHermesObserver
     except ImportError:
-        from model_kwargs import configure_model_calls
+        from model_kwargs import configure_model_calls, retained_terminal_response_id
         from sandbox_observer import SESSION_TOKEN_COUNTERS, SandboxHermesObserver
     from run_agent import AIAgent
     from tools.delegate_tool_config import gateway_delegation_inline_scope
@@ -105,6 +124,10 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
 
     # Hermes runs top-level delegations in the background and delivers their results between turns, which a
     # one-turn run never reaches. The joined delegate_task finishes its children inside the tool call.
+    effort = payload.get("reasoning_effort")
+    reasoning_config = {"enabled": effort != "none"}
+    if effort and effort != "none":
+        reasoning_config["effort"] = effort
     with gateway_delegation_inline_scope(True):
         agent = AIAgent(
             base_url=payload["model_base_url"],
@@ -113,7 +136,7 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
             provider="custom",
             api_mode="chat_completions",
             request_overrides={"temperature": payload["temperature"]} if payload["temperature"] is not None else {},
-            reasoning_config={"enabled": True},
+            reasoning_config=reasoning_config,
             skip_background_review=True,
             max_iterations=payload["max_turns"],
             max_tokens=payload["max_tokens"],
@@ -124,7 +147,11 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
             skip_memory=True,
             save_trajectories=False,
         )
-    configure_model_calls(agent, preserve_reasoning_history=payload["chat_template_kwargs_enabled"])
+    configure_model_calls(
+        agent,
+        preserve_reasoning_history=payload["chat_template_kwargs_enabled"],
+        retain_inline_tokens_on_tool_id_change=payload.get("retain_inline_tokens_on_tool_id_change", False),
+    )
     observer = SandboxHermesObserver().instrument(agent, capture_summaries=True)
     result = None
     error = None
@@ -179,6 +206,11 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
     # Hermes omits aggregates on early returns. Preserve its actual counters, including zero
     # before any completed call, without manufacturing usage absent from the runtime.
     result = dict(result)
+    terminal_response_id = retained_terminal_response_id(agent, result)
+    if terminal_response_id is not None:
+        result["terminal_response_id"] = terminal_response_id
+    else:
+        result.pop("terminal_response_id", None)
     for field, counter in SESSION_TOKEN_COUNTERS.items():
         count = getattr(agent, counter, None)
         if field not in result and type(count) is int and count >= 0:

@@ -1,16 +1,5 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 """Daytona provider implementation."""
 
@@ -30,6 +19,7 @@ from nemo_gym.sandbox.providers.base import (
     SandboxCreateVerificationError,
     SandboxExecResult,
     SandboxHandle,
+    SandboxProviderOptionTypeError,
     SandboxResources,
     SandboxSpec,
     SandboxStatus,
@@ -354,7 +344,7 @@ class DaytonaProviderOptions:
         if options is None:
             return cls()
         if not isinstance(options, Mapping):
-            raise TypeError("Daytona provider_options must be a mapping")
+            raise SandboxProviderOptionTypeError("Daytona provider_options must be a mapping")
 
         allowed = set(cls.__dataclass_fields__)
         unknown = set(options) - allowed
@@ -366,15 +356,15 @@ class DaytonaProviderOptions:
 
         extensions = options.get(PROVIDER_OPTION_EXTENSIONS, {})
         if not isinstance(extensions, Mapping):
-            raise TypeError("Daytona provider option 'extensions' must be a mapping")
+            raise SandboxProviderOptionTypeError("Daytona provider option 'extensions' must be a mapping")
         snapshot_id = options.get(PROVIDER_OPTION_SNAPSHOT_ID)
         if snapshot_id is not None and not isinstance(snapshot_id, str):
-            raise TypeError("Daytona provider option 'snapshot_id' must be a string")
+            raise SandboxProviderOptionTypeError("Daytona provider option 'snapshot_id' must be a string")
         volumes = options.get(PROVIDER_OPTION_VOLUMES)
         if volumes is None:
             volumes = ()
         if not isinstance(volumes, (list, tuple)) or not all(isinstance(volume, Mapping) for volume in volumes):
-            raise TypeError("Daytona provider option 'volumes' must be a list of mappings")
+            raise SandboxProviderOptionTypeError("Daytona provider option 'volumes' must be a list of mappings")
 
         return cls(
             extensions=_string_map(dict(extensions)),

@@ -13,6 +13,7 @@ from nemo_gym.data.tasks.harbor.dockerfile import (
     RECORD_VERSION,
     BaseImageConfig,
     DockerfileNeedsBuild,
+    OverlayCopy,
     OverlayImage,
     OverlayRun,
     base_image_only,
@@ -32,6 +33,81 @@ RUN echo 'source /opt/miniconda3/bin/activate testbed' >> /root/.bashrc
 """
 
 SWEBENCH_IMAGE_ENV = [f"PATH=/opt/miniconda3/bin:{IMAGE_PATH}", "LANG=C.UTF-8"]
+
+
+class TestOverlayCopyDockerfile:
+    """Plain ``COPY`` lines are overlay steps only when the dataset opts in (``allow_copy``)."""
+
+    ENV = {"Env": [f"PATH={IMAGE_PATH}"]}
+
+    def resolved(self, text, **config):
+        record = {"record_version": RECORD_VERSION, "config": config or self.ENV}
+        return resolve_dockerfile(parse_dockerfile(text, allow_copy=True), BaseImageConfig.from_record(record))
+
+    def test_copy_sits_among_the_run_lines_in_order_with_its_workdir_resolved(self):
+        overlay = self.resolved(
+            "FROM img\nRUN pip install x\nWORKDIR /workspace\nCOPY documents documents\n"
+            "RUN test -f /workspace/documents/a.txt\nCOPY a.txt b.txt /opt/files/\n"
+        )
+        assert [type(step) for step in overlay.runs] == [OverlayRun, OverlayCopy, OverlayRun, OverlayCopy]
+        assert overlay.runs[1] == OverlayCopy(sources=("documents",), destination="/workspace/documents")
+        assert overlay.runs[3] == OverlayCopy(
+            sources=("a.txt", "b.txt"), destination="/opt/files", into_directory=True
+        )
+        assert overlay.runs[1].command == "COPY documents /workspace/documents"
+        # The WORKDIR sits after the first RUN: it is made before step 1 (the COPY counts as a step).
+        assert [(w.path, w.before) for w in overlay.workdirs] == [("/workspace", 1)]
+
+    def test_a_trailing_slash_or_several_sources_copy_into_the_destination(self):
+        assert self.resolved("FROM img\nCOPY a /d/\n").runs[0].into_directory
+        assert not self.resolved("FROM img\nCOPY a /d\n").runs[0].into_directory
+
+    def test_sources_are_normalised_inside_the_context_and_expand_variables(self):
+        overlay = self.resolved("FROM img\nENV D=/data\nCOPY ./x//y/ $D/y\nCOPY . /all\n")
+        assert [step.sources for step in overlay.runs] == [("x/y",), (".",)]
+        assert overlay.runs[0].destination == "/data/y"
+
+    def test_the_lines_copy_is_not_overlay_mode_without_the_setting(self):
+        text = "FROM img\nCOPY a /a\n"
+        with pytest.raises(DockerfileNeedsBuild, match="^COPY"):
+            parse_dockerfile(text)
+        assert overlay_image(text) is None and overlay_image(text, allow_copy=True) is not None
+
+    @pytest.mark.parametrize(
+        ("line", "named"),
+        [
+            ("COPY --chown=1:1 a /a", "COPY --chown"),
+            ("COPY --from=build /x /a", "COPY --from"),
+            ("COPY --chmod=755 a /a", "COPY --chmod"),
+            ('COPY ["a", "/a"]', "COPY in exec form"),
+            ("COPY a*.txt /a/", "COPY source 'a*.txt' (wildcard"),
+            ("COPY https://example.com/a /a", "COPY source 'https://example.com/a'"),
+            ("COPY ../a /a", "COPY source '../a' is outside the build context"),
+            ("COPY a", "COPY a (needs a source and a destination)"),
+            ("COPY <<EOF /a\nx\nEOF", "COPY with a heredoc"),
+        ],
+    )
+    def test_what_overlay_mode_does_not_reproduce_needs_a_build(self, line, named):
+        with pytest.raises(DockerfileNeedsBuild) as excinfo:
+            self.resolved(f"FROM img\n{line}\n")
+        assert str(excinfo.value).startswith(named), str(excinfo.value)
+
+    def test_a_relative_destination_needs_the_base_images_working_directory(self):
+        from nemo_gym.data.tasks.harbor.dockerfile import ImageConfigRequired
+
+        with pytest.raises(ImageConfigRequired, match="COPY to d is relative"):
+            resolve_dockerfile(parse_dockerfile("FROM img\nCOPY a d\n", allow_copy=True), None)
+        # An absolute destination needs no base configuration, and a WORKDIR first makes a relative one known.
+        assert resolve_dockerfile(parse_dockerfile("FROM img\nCOPY a /d\n", allow_copy=True), None).runs
+        assert (
+            resolve_dockerfile(parse_dockerfile("FROM img\nWORKDIR /w\nCOPY a d\n", allow_copy=True), None)
+            .runs[0]
+            .destination
+            == "/w/d"
+        )
+
+    def test_a_dockerfile_with_only_a_copy_is_overlay_not_pull(self):
+        assert parse_dockerfile("FROM img\nCOPY a /a\n", allow_copy=True).has_runs
 
 
 class TestOverlayDockerfile:

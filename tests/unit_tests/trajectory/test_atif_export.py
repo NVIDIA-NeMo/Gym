@@ -3,18 +3,20 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
 from nemo_gym import __version__
 from nemo_gym.trajectory.atif_export import (
     AtifExportError,
+    AtifImageFiles,
     ExportAtifConfig,
     encode_atif_trajectory,
     export_rollouts_to_atif,
@@ -227,13 +229,162 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.write_text("".join(f"{json.dumps(row)}\n" for row in rows), encoding="utf-8")
 
 
-def _export_config(source: Path, output: Path) -> ExportAtifConfig:
+def _export_config(
+    source: Path, output: Path, *, profile: Literal["strict", "diagnostic"] = "strict"
+) -> ExportAtifConfig:
     return ExportAtifConfig(
         rollouts_jsonl_fpath=source,
         output_dirpath=output,
+        profile=profile,
         session_id="evaluation-42",
         agent_version="2.3.1",
     )
+
+
+def test_diagnostic_export_preserves_timeout_and_independent_retry(tmp_path: Path) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    row = _canonical_rollout()
+    record = row["ng_trajectory"]
+    first = record["invocations"][0]
+    record["invocations"].append(dict(first, invocation_id="retry"))
+    first.update(status="failed", conversation=[], error_type="TimeoutError")
+    record["model_calls"][0]["response_metadata"]["model_operations"] = [{"http_attempts": 2}]
+    _write_jsonl(source, [row])
+    result = export_rollouts_to_atif(
+        ExportAtifConfig(
+            rollouts_jsonl_fpath=source, output_dirpath=tmp_path / "out", session_id="s", profile="diagnostic"
+        )
+    )
+    exported = AtifTrajectoryV1_7.model_validate_json((result.output_dirpath / "3-7.json").read_text())
+    evidence = exported.extra["nemo_gym"]
+    assert evidence["invocation"]["error_type"] == "TimeoutError"
+    assert exported.steps[0].extra["nemo_gym"]["placeholder"]
+    assert exported.subagent_trajectories is None
+    assert evidence["additional_invocations"][0]["steps"][-1]["message"] == "Both records contain the same value."
+    assert "model_call_retried" in evidence["conversion"]["reasons"]
+
+
+@pytest.mark.parametrize("filename", ["rollouts.jsonl", "rollouts_failures.jsonl"])
+def test_diagnostic_export_keeps_failed_tools_subagents_and_other_rows(tmp_path: Path, filename: str) -> None:
+    source = tmp_path / filename
+    output = tmp_path / "atif"
+    row = _canonical_rollout(agent_name="worker")
+    trajectory = row["ng_trajectory"]
+    trajectory.update(
+        schema_version="2.0", gaps=[{"code": "missing_output"}], failure_events={"err": {"stage": "tool"}}
+    )
+    trajectory["invocations"][0]["status"] = "failed"
+    trajectory["invocations"].append(
+        {
+            "invocation_id": "child",
+            "parent_invocation_id": "root",
+            "spawned_by_tool_call_id": "call-read",
+            "status": "incomplete",
+            "conversation": [{"role": "user", "content": "Look up the record."}],
+        }
+    )
+    tool = trajectory["tool_calls"][0]
+    tool.update(
+        status="failed",
+        span_id="attempt",
+        agent_instance="worker",
+        model_call_id="model-call-1",
+        failure_id="err",
+        timings=[{"boundary": "executor", "duration_ms": 100}],
+    )
+    _write_jsonl(source, [row, {"broken": True}, _canonical_rollout(task_index=4, agent_name="worker")])
+    (tmp_path / "rollouts_resolved_config.yaml").write_text(
+        "worker:\n  responses_api_agents:\n    opencode_agent:\n      opencode_version: '1.2.3'\n"
+    )
+    result = export_rollouts_to_atif(
+        ExportAtifConfig(
+            rollouts_jsonl_fpath=source,
+            output_dirpath=output,
+            session_id="eval",
+            profile="diagnostic",
+        )
+    )
+    assert result.trajectory_count == 2
+    manifest = [json.loads(line) for line in result.manifest_fpath.read_text().splitlines()]
+    assert [entry["conversion"]["status"] for entry in manifest] == ["partial", "failed", "complete"]
+    exported = AtifTrajectoryV1_7.model_validate_json((output / "3-7.json").read_text())
+    assert exported.agent.version == "1.2.3"
+    evidence = exported.extra["nemo_gym"]
+    assert evidence["gaps"] == trajectory["gaps"]
+    assert evidence["failure_events"] == trajectory["failure_events"]
+    assert evidence["tool_calls"][0]["timings"] == tool["timings"]
+    assert evidence["tool_calls"][0]["failure_id"] == "err"
+    assert evidence["model_calls"][0]["response_metadata"]["latency_ttft_ms"] == 12.0
+    assert "request" not in evidence["model_calls"][0]
+    child = AtifTrajectoryV1_7.model_validate(exported.subagent_trajectories[0])
+    observation = next(
+        r for s in exported.steps if s.observation for r in s.observation.results if r.source_call_id == "call-read"
+    )
+    assert observation.subagent_trajectory_ref == [{"trajectory_id": child.trajectory_id}]
+
+
+def test_diagnostic_export_retains_messages_and_matched_results_around_gaps(tmp_path: Path) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    row = _canonical_rollout()
+    conversation = row["ng_trajectory"]["invocations"][0]["conversation"]
+    conversation[5]["output"] = [
+        {"type": "input_text", "text": "visible caption"},
+        {"type": "input_image", "file_id": "no-local-image"},
+    ]
+    conversation.insert(6, _function_output("orphan", "unmatched result"))
+    _write_jsonl(source, [row])
+    result = export_rollouts_to_atif(_export_config(source, tmp_path / "out", profile="diagnostic"))
+    trajectory = AtifTrajectoryV1_7.model_validate_json((result.output_dirpath / "3-7.json").read_bytes())
+    assert trajectory.steps[1].message == "Compare the two records."
+    assert trajectory.steps[-1].message == "Both records contain the same value."
+    assert {item.source_call_id: item.content for item in trajectory.steps[2].observation.results} == {
+        "call-read": "visible caption",
+        "call-search": "search results",
+    }
+    conversion = json.loads(result.manifest_fpath.read_text())["conversion"]
+    assert conversion["status"] == "partial"
+    assert "unmatched_tool_result" in conversion["reasons"]
+    assert "unsupported_content" in conversion["reasons"]
+
+
+def test_diagnostic_export_keeps_reasoning_before_compaction(tmp_path: Path) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    row = _canonical_rollout()
+    conversation = row["ng_trajectory"]["invocations"][0]["conversation"]
+    conversation[3:-1] = [{"role": "system", "content": "Continue with the summary."}]
+    _write_jsonl(source, [row])
+    result = export_rollouts_to_atif(_export_config(source, tmp_path / "out", profile="diagnostic"))
+    trajectory = AtifTrajectoryV1_7.model_validate_json((result.output_dirpath / "3-7.json").read_bytes())
+    assert trajectory.steps[2].reasoning_content == "Read both records before comparing them."
+    assert trajectory.steps[3].message == "Continue with the summary."
+    assert trajectory.steps[4].message == "Both records contain the same value."
+    assert "later_instruction" in json.loads(result.manifest_fpath.read_text())["conversion"]["reasons"]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "message_status", "reason"),
+    [
+        ({"dialect": "chat", "finish_reason": "length", "response_status": None}, "completed", "incomplete_response"),
+        ({"status_code": 503}, "completed", "model_call_error"),
+        ({}, "incomplete", "incomplete_message"),
+    ],
+)
+def test_diagnostic_export_marks_incomplete_evidence_partial(
+    tmp_path: Path, metadata: dict[str, object], message_status: str, reason: str
+) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    row = _canonical_rollout()
+    record = row["ng_trajectory"]
+    record["model_calls"][-1]["response_metadata"].update(metadata)
+    record["invocations"][0]["conversation"][-1]["status"] = message_status
+    _write_jsonl(source, [row])
+    result = export_rollouts_to_atif(_export_config(source, tmp_path / "out", profile="diagnostic"))
+    conversion = json.loads(result.manifest_fpath.read_text())["conversion"]
+    assert conversion["status"] == "partial"
+    assert reason in conversion["reasons"]
+    trajectory = json.loads((result.output_dirpath / "3-7.json").read_text())
+    assert trajectory["extra"]["nemo_gym"]["conversion"] == conversion
+    assert trajectory["steps"][-1]["message"] == "Both records contain the same value."
 
 
 def test_gym_rollout_to_atif_preserves_provenance_turns_metrics_and_tool_identity() -> None:
@@ -334,6 +485,17 @@ def test_gym_rollout_to_atif_preserves_provenance_turns_metrics_and_tool_identit
             "conversion": {"profile": "ng-trajectory-to-atif-v1", "status": "complete"},
         }
     }
+
+
+def test_gym_rollout_to_atif_asks_for_referenced_questions_to_be_restored() -> None:
+    """A row collected with ``model_call_payloads: reference`` names its turn questions' capture lines instead."""
+    rollout = _canonical_rollout()
+    turn = rollout["ng_trajectory"]["turns"][0]
+    turn["question"] = None
+    turn["payload_ref"] = {"capture_file": "0-0.capture.jsonl", "call_index": 0}
+
+    with pytest.raises(AtifExportError, match=r"turns\[0\]\.question: only referenced .*resolve_model_call_payloads"):
+        gym_rollout_to_atif(rollout, session_id="evaluation-42", agent_version="2.3.1")
 
 
 def test_gym_rollout_to_atif_preserves_optional_function_output_item_ids() -> None:
@@ -459,6 +621,8 @@ def test_strict_export_rejects_output_details_not_losslessly_representable_by_in
         ("trailing-reasoning", "reasoning is not followed by an agent answer"),
         ("copied-assistant", "copied assistant context is not supported"),
         ("later-user-message", "later system or user turns are not supported"),
+        ("image-after-answer", "later system or user turns are not supported"),
+        ("incomplete-tool-image", "expected completed, got 'incomplete'"),
         ("no-agent-output", "contains no agent output"),
     ],
 )
@@ -479,6 +643,10 @@ def test_strict_export_rejects_incomplete_or_lossy_conversation_boundaries(mutat
         conversation.insert(2, {"type": "message", "role": "assistant", "content": "Earlier answer."})
     elif mutation == "later-user-message":
         conversation.insert(7, {"type": "message", "role": "user", "content": "Try again."})
+    elif mutation == "image-after-answer":
+        conversation.append({"type": "message", "role": "user", "content": [_image()]})
+    elif mutation == "incomplete-tool-image":
+        conversation.insert(7, {"type": "message", "role": "user", "status": "incomplete", "content": [_image()]})
     else:
         conversation[:] = conversation[:2]
         rollout["ng_trajectory"]["tool_calls"] = []
@@ -896,14 +1064,151 @@ def test_gym_rollout_to_atif_preserves_text_only_multipart_tool_results() -> Non
     ]
 
 
+# A 1x1 PNG, the image in the tests below.
+_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+_PNG_URL = "data:image/png;base64," + base64.b64encode(_PNG).decode()
+_PNG_PATH = f"images/{hashlib.sha256(_PNG).hexdigest()}.png"
+
+
+def _image(url: str = _PNG_URL, **fields: Any) -> dict[str, Any]:
+    return {"type": "input_image", "image_url": url, "detail": "auto", **fields}
+
+
+def _image_part(path: str = _PNG_PATH, media_type: str = "image/png") -> dict[str, Any]:
+    return {"type": "image", "source": {"media_type": media_type, "path": path}}
+
+
+def _parts(content: Any) -> Any:
+    return content if isinstance(content, str) else [part.model_dump(exclude_none=True) for part in content]
+
+
+def _with_image_rows(rollout: dict[str, Any]) -> dict[str, Any]:
+    """The canonical rollout with an image in the user's prompt and the same image in the read tool's result."""
+    conversation = rollout["ng_trajectory"]["invocations"][0]["conversation"]
+    conversation[1]["content"] = [{"type": "input_text", "text": "Compare the two records."}, _image()]
+    result = [{"type": "input_text", "text": "record contents"}, _image()]
+    conversation[5]["output"] = result
+    rollout["ng_trajectory"]["tool_calls"][0]["output"] = result
+    return rollout
+
+
+def test_diagnostic_export_retains_prompt_and_tool_images(tmp_path: Path) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    row = _with_image_rows(_canonical_rollout())
+    _write_jsonl(source, [row])
+    config = _export_config(source, tmp_path / "atif", profile="diagnostic")
+    result = export_rollouts_to_atif(config)
+    trajectory = json.loads((result.output_dirpath / "3-7.json").read_text())
+    assert result.image_count == 1
+    assert (result.output_dirpath / _PNG_PATH).read_bytes() == _PNG
+    assert trajectory["steps"][1]["message"][1] == _image_part()
+    assert trajectory["steps"][2]["observation"]["results"][0]["content"][1] == _image_part()
+
+
+def test_diagnostic_export_does_not_publish_images_from_a_rejected_row(tmp_path: Path) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    rejected = _with_image_rows(_canonical_rollout())
+    rejected["ng_trajectory"]["invocations"] *= 2  # Duplicate ID discovered after converting the first invocation.
+    _write_jsonl(source, [rejected, _canonical_rollout(task_index=4)])
+
+    result = export_rollouts_to_atif(_export_config(source, tmp_path / "atif", profile="diagnostic"))
+
+    first, second = [json.loads(line) for line in result.manifest_fpath.read_text().splitlines()]
+    assert first["conversion"]["status"] == "failed"
+    assert second["trajectory_path"] == "4-7.json"
+    assert result.image_count == 0
+    assert not (result.output_dirpath / _PNG_PATH).exists()
+
+
+def test_gym_rollout_to_atif_writes_prompt_and_tool_result_images_as_files() -> None:
+    images = AtifImageFiles()
+
+    trajectory = gym_rollout_to_atif(
+        _with_image_rows(_canonical_rollout()), session_id="evaluation-42", agent_version="2.3.1", images=images
+    )
+
+    assert _parts(trajectory.steps[1].message) == [{"type": "text", "text": "Compare the two records."}, _image_part()]
+    read_result = next(r for r in trajectory.steps[2].observation.results if r.source_call_id == "call-read")
+    assert _parts(read_result.content) == [{"type": "text", "text": "record contents"}, _image_part()]
+    # The prompt and the tool result hold the same image: one file, named by both parts.
+    assert images.files == {_PNG_PATH: _PNG}
+    encoded = encode_atif_trajectory(trajectory)
+    assert b"data:" not in encoded
+    assert AtifTrajectoryV1_7.model_validate_json(encoded) == trajectory
+
+
+def test_strict_export_refuses_an_inline_image_without_a_place_for_its_file() -> None:
+    with pytest.raises(AtifExportError, match=r"steps\[1\]\.message\[1\]: image content parts need a place"):
+        gym_rollout_to_atif(_with_image_rows(_canonical_rollout()), session_id="evaluation-42", agent_version="2.3.1")
+
+
 def test_strict_export_rejects_non_text_multipart_tool_results() -> None:
+    """ATIF v1.7 holds text and images only; a file part stays refused."""
     rollout = _canonical_rollout()
-    result = [{"type": "input_image", "image_url": "data:image/png;base64,AA==", "detail": "auto"}]
+    result = [{"type": "input_file", "file_data": "JVBERi0=", "filename": "report.pdf"}]
     rollout["ng_trajectory"]["invocations"][0]["conversation"][5]["output"] = result
     rollout["ng_trajectory"]["tool_calls"][0]["output"] = result
 
-    with pytest.raises(AtifExportError, match="only text content parts are supported"):
-        gym_rollout_to_atif(rollout, session_id="evaluation-42", agent_version="2.3.1")
+    with pytest.raises(AtifExportError, match="only text and image content parts are supported"):
+        gym_rollout_to_atif(rollout, session_id="evaluation-42", agent_version="2.3.1", images=AtifImageFiles())
+
+
+def test_export_writes_each_image_once_beside_the_trajectories(tmp_path: Path) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    rows = [_with_image_rows(_canonical_rollout()), _with_image_rows(_canonical_rollout(task_index=4))]
+    _write_jsonl(source, rows)
+    output = tmp_path / "atif"
+
+    result = export_rollouts_to_atif(_export_config(source, output))
+
+    assert result.trajectory_count == 2 and result.image_count == 1
+    assert sorted(path.name for path in output.iterdir()) == ["3-7.json", "4-7.json", "images", "manifest.jsonl"]
+    assert (output / _PNG_PATH).read_bytes() == _PNG
+    for name in ("3-7.json", "4-7.json"):
+        trajectory = AtifTrajectoryV1_7.model_validate_json((output / name).read_text())
+        assert _parts(trajectory.steps[1].message)[1] == _image_part()
+
+
+def test_export_keeps_simple_agent_tool_images_after_the_turns_results(tmp_path: Path) -> None:
+    rollout = _canonical_rollout()
+    trajectory = rollout["ng_trajectory"]
+    messages = [
+        {"type": "message", "role": "user", "content": [_image()]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Crop"}, _image()]},
+    ]
+    trajectory["invocations"][0]["conversation"][7:7] = messages
+    trajectory["turns"][1]["question"].extend(messages)
+    source = tmp_path / "rollouts.jsonl"
+    _write_jsonl(source, [rollout])
+    output = tmp_path / "atif"
+
+    export_rollouts_to_atif(_export_config(source, output))
+
+    exported = AtifTrajectoryV1_7.model_validate_json((output / "3-7.json").read_bytes())
+    results = exported.steps[2].observation.results
+    assert [result.source_call_id for result in results] == ["call-read", "call-search", None, None]
+    assert results[2].extra == {"nemo_gym": {"observation_source": "user_turn"}}
+    assert _parts(results[2].content) == [_image_part()]
+    assert _parts(results[3].content) == [{"type": "text", "text": "Crop"}, _image_part()]
+    assert (output / _PNG_PATH).read_bytes() == _PNG
+
+
+def test_failed_export_leaves_no_staged_images(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failure after the images are staged removes the staging folder with its images/ subfolder."""
+    source = tmp_path / "rollouts.jsonl"
+    _write_jsonl(source, [_with_image_rows(_canonical_rollout())])
+
+    def fail_replace(src: Any, dst: Any) -> None:
+        assert (Path(src) / _PNG_PATH).read_bytes() == _PNG
+        raise OSError("disk full")
+
+    monkeypatch.setattr("nemo_gym.trajectory.atif_export.os.replace", fail_replace)
+    with pytest.raises(OSError, match="disk full"):
+        export_rollouts_to_atif(_export_config(source, tmp_path / "atif"))
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["rollouts.jsonl"]
 
 
 def test_strict_export_rejects_empty_multipart_tool_results() -> None:
@@ -1803,7 +2108,7 @@ def _with_turn_mismatch(row: dict[str, Any]) -> None:
         (_with_gap, "source coverage gaps are not supported"),
         (_with_failed_invocation, "expected completed, got 'failed'"),
         (_with_subagent, "expected exactly one root invocation"),
-        (_with_multimodal_content, "only text content parts are supported"),
+        (_with_multimodal_content, "image content parts need a place for their files"),
         (_with_developer_message, "developer messages are not supported"),
         (_with_incomplete_input_message, "expected completed, got 'incomplete'"),
         (_with_orphan_tool_output, "unsupported conversation item NeMoGymFunctionCallOutput"),
@@ -1972,8 +2277,117 @@ def test_transcript_to_atif_accepts_a_refusal_only_in_the_models_own_message(
 ) -> None:
     """A refusal is something the model says; in a tool result or a user turn it is not a Responses API shape
     (the item union may read such a turn as some other, unsupported item; either way it never exports)."""
-    with pytest.raises(AtifExportError, match="not a Responses API|only text content parts|unsupported transcript"):
+    with pytest.raises(
+        AtifExportError, match="not a Responses API|only text and image content parts|unsupported transcript"
+    ):
         _transcript([{"role": "user", "content": "go"}], output_items)
+
+
+def test_transcript_to_atif_writes_prompt_tool_and_user_turn_images_once() -> None:
+    """Images reach ATIF from the prompt, a tool's result (Responses or Chat spelling) and a Terminus-style user turn."""
+    images = AtifImageFiles("trajectory-images")
+    path = f"trajectory-images/{hashlib.sha256(_PNG).hexdigest()}.png"
+    trajectory = _transcript(
+        [{"role": "user", "content": [{"type": "input_text", "text": "What is in the image?"}, _image()]}],
+        [
+            _function_call("call_1", "crop", {"box": [0, 0, 1, 1]}),
+            _function_call("call_2", "zoom", {"factor": 2}),
+            {**_function_output("call_1", ""), "output": [_image()]},
+            {
+                **_function_output("call_2", ""),
+                "output": [{"type": "text", "text": "zoomed"}, {"type": "image_url", "image_url": {"url": _PNG_URL}}],
+            },
+            _assistant_message("msg_1", "Look closer."),
+            {"role": "user", "content": [{"type": "input_text", "text": "Here:"}, _image()]},
+            _assistant_message("msg_2", "A dot."),
+        ],
+        images=images,
+    )
+
+    assert _parts(trajectory.steps[0].message) == [
+        {"type": "text", "text": "What is in the image?"},
+        _image_part(path),
+    ]
+    crop, zoom = trajectory.steps[1].observation.results
+    # A result that is one image stays a list: only one text part becomes a plain string.
+    assert _parts(crop.content) == [_image_part(path)]
+    assert _parts(zoom.content) == [{"type": "text", "text": "zoomed"}, _image_part(path)]
+    assert _parts(trajectory.steps[2].observation.results[0].content) == [
+        {"type": "text", "text": "Here:"},
+        _image_part(path),
+    ]
+    assert images.files == {path: _PNG}
+    assert trajectory.extra["nemo_gym"]["conversion"]["status"] == "complete"
+    assert AtifTrajectoryV1_7.model_validate_json(encode_atif_trajectory(trajectory)) == trajectory
+
+
+def test_transcript_to_atif_refuses_an_inline_image_without_a_place_for_its_file() -> None:
+    """The reward-hacking judge exports without an image store, so an image transcript still fails there cleanly."""
+    with pytest.raises(AtifExportError, match=r"steps\[1\]\.observation\.results\[0\]\.content\[1\]: image"):
+        _transcript(
+            "go",
+            [
+                _function_call("call_1", "crop", {}),
+                {**_function_output("call_1", ""), "output": [{"type": "input_text", "text": "x"}, _image()]},
+            ],
+        )
+
+
+@pytest.mark.parametrize(
+    ("part", "expected"),
+    [
+        (
+            _image("https://example.com/a/cat.JPG?size=2"),
+            _image_part("https://example.com/a/cat.JPG?size=2", "image/jpeg"),
+        ),
+        (_image("http://example.com/dog.webp"), _image_part("http://example.com/dog.webp", "image/webp")),
+        (
+            _image("data:image/jpg;base64," + base64.b64encode(b"jpeg bytes").decode()),
+            _image_part(f"images/{hashlib.sha256(b'jpeg bytes').hexdigest()}.jpg", "image/jpeg"),
+        ),
+        (
+            _image("data:image/gif;base64,R0lG\nODlh"),
+            _image_part(f"images/{hashlib.sha256(base64.b64decode('R0lGODlh')).hexdigest()}.gif", "image/gif"),
+        ),
+        (_image("DATA:IMAGE/PNG;BASE64," + _PNG_URL.split(",", 1)[1]), _image_part()),
+    ],
+    ids=["https-url", "http-url", "jpg-alias", "wrapped-base64", "upper-case"],
+)
+def test_transcript_to_atif_image_sources(part: dict[str, Any], expected: dict[str, Any]) -> None:
+    """A URL is kept as the path and never fetched; a data: URL becomes a file named by its bytes."""
+    images = AtifImageFiles()
+    trajectory = _transcript([{"role": "user", "content": [part]}], [_assistant_message("m", "ok")], images=images)
+
+    assert _parts(trajectory.steps[0].message) == [expected]
+    assert sorted(images.files) == (
+        [expected["source"]["path"]] if expected["source"]["path"].startswith("images/") else []
+    )
+
+
+@pytest.mark.parametrize(
+    ("part", "message"),
+    [
+        (_image("https://example.com/render?id=7"), "an image URL must end in .png, .jpg, .jpeg, .gif or .webp"),
+        (_image("file:///tmp/cat.png"), "expected a base64 data: URL or an http\\(s\\) URL"),
+        (_image("data:image/png,raw"), "a data: image URL must be base64"),
+        (_image("data:image/png;base64,***"), "the data: URL is not valid base64"),
+        (_image("data:image/png;base64,"), "the data: URL holds no image"),
+        (_image("data:image/bmp;base64,Qk0="), "image type 'image/bmp' is not one ATIF can hold"),
+        ({"type": "input_image", "file_id": "file-123", "detail": "auto"}, "an image given only by file_id"),
+        ({"type": "input_file", "file_data": "JVBERi0=", "filename": "a.pdf"}, "only text and image content parts"),
+        ({"type": "input_video", "video_url": "https://example.com/a.mp4"}, "only text and image content parts"),
+    ],
+    ids=["url-without-type", "file-url", "not-base64", "bad-base64", "empty", "bmp", "file-id", "file", "video"],
+)
+def test_transcript_to_atif_refuses_parts_atif_cannot_hold(part: dict[str, Any], message: str) -> None:
+    with pytest.raises(AtifExportError, match=message):
+        _transcript([{"role": "user", "content": [part]}], [_assistant_message("m", "ok")], images=AtifImageFiles())
+
+
+@pytest.mark.parametrize("directory", ["", ".", "..", "a/b", "a\\b"])
+def test_atif_image_files_needs_one_folder_name(directory: str) -> None:
+    with pytest.raises(ValueError, match="one folder name"):
+        AtifImageFiles(directory)
 
 
 def _bad_arguments_call(call_id: str, arguments: str) -> dict[str, Any]:
@@ -1987,8 +2401,10 @@ def _bad_arguments_call(call_id: str, arguments: str) -> dict[str, Any]:
         (
             [_assistant_message("m1", "ls"), _reasoning("rs", "half a thought")],
             ["trailing_reasoning"],
-            lambda t: (t.steps[-1].message, t.steps[-1].reasoning_content, t.steps[-1].extra)
-            == ("", "half a thought", {"nemo_gym": {"incomplete": "max_output_tokens"}}),
+            lambda t: (
+                (t.steps[-1].message, t.steps[-1].reasoning_content, t.steps[-1].extra)
+                == ("", "half a thought", {"nemo_gym": {"incomplete": "max_output_tokens"}})
+            ),
         ),
         # Terminus keeps that output and goes on after compaction: the next user turn is its observation.
         (
@@ -2002,22 +2418,27 @@ def _bad_arguments_call(call_id: str, arguments: str) -> dict[str, Any]:
                 _assistant_message("m2", "```bash\nls\n```"),
             ],
             ["trailing_reasoning"],
-            lambda t: [(s.source, s.message, s.reasoning_content) for s in t.steps]
-            == [
-                ("user", "go", None),
-                ("agent", "```bash\nmake\n```", "plan"),
-                ("agent", "", "cut off"),
-                ("agent", "```bash\nls\n```", "retry"),
-            ]
-            and t.steps[2].observation.results[0].content == "(terminal unchanged)"
-            and t.steps[2].extra["nemo_gym"] == {"incomplete": "max_output_tokens", "observation_source": "user_turn"},
+            lambda t: (
+                [(s.source, s.message, s.reasoning_content) for s in t.steps]
+                == [
+                    ("user", "go", None),
+                    ("agent", "```bash\nmake\n```", "plan"),
+                    ("agent", "", "cut off"),
+                    ("agent", "```bash\nls\n```", "retry"),
+                ]
+                and t.steps[2].observation.results[0].content == "(terminal unchanged)"
+                and t.steps[2].extra["nemo_gym"]
+                == {"incomplete": "max_output_tokens", "observation_source": "user_turn"}
+            ),
         ),
         # Reasoning between a call and its result (the harness returned the result after the cut-off turn).
         (
             [_function_call("c1", "t", {}), _reasoning("rs", "x"), _function_output("c1", "out")],
             ["trailing_reasoning"],
-            lambda t: [s.reasoning_content for s in t.steps[1:]] == [None, "x"]
-            and t.steps[1].observation.results[0].content == "out",
+            lambda t: (
+                [s.reasoning_content for s in t.steps[1:]] == [None, "x"]
+                and t.steps[1].observation.results[0].content == "out"
+            ),
         ),
         # Two <think> blocks in one completion: one reasoning item per block, or one item with two parts.
         (
@@ -2051,8 +2472,10 @@ def _bad_arguments_call(call_id: str, arguments: str) -> dict[str, Any]:
         (
             [_bad_arguments_call("c1", ""), _function_output("c1", "error"), _assistant_message("m", "ok")],
             ["unparsable_arguments"],
-            lambda t: t.steps[1].tool_calls[0].arguments == {}
-            and t.steps[1].tool_calls[0].extra["nemo_gym"] == {"source_item_id": "item-c1", "raw_arguments": ""},
+            lambda t: (
+                t.steps[1].tool_calls[0].arguments == {}
+                and t.steps[1].tool_calls[0].extra["nemo_gym"] == {"source_item_id": "item-c1", "raw_arguments": ""}
+            ),
         ),
         (
             [_bad_arguments_call("c1", '{"cmd": "ls" '), _function_output("c1", "error")],
@@ -2073,12 +2496,14 @@ def _bad_arguments_call(call_id: str, arguments: str) -> dict[str, Any]:
                 _assistant_message("m2", "```bash\nls\n```"),
             ],
             ["refusal"],
-            lambda t: t.steps[1].message == "I can't help with that."
-            and t.steps[1].extra["nemo_gym"]
-            == {"source_item_id": "m1", "refusal": True, "observation_source": "user_turn"}
-            and t.steps[1].observation.results[0].content == "(terminal unchanged)"
-            and t.steps[2].message == "```bash\nls\n```"
-            and t.steps[2].extra == {"nemo_gym": {"source_item_id": "m2"}},
+            lambda t: (
+                t.steps[1].message == "I can't help with that."
+                and t.steps[1].extra["nemo_gym"]
+                == {"source_item_id": "m1", "refusal": True, "observation_source": "user_turn"}
+                and t.steps[1].observation.results[0].content == "(terminal unchanged)"
+                and t.steps[2].message == "```bash\nls\n```"
+                and t.steps[2].extra == {"nemo_gym": {"source_item_id": "m2"}}
+            ),
         ),
         # An empty refusal is exactly Harbor's own shape for a refused turn: an agent step with an empty message.
         (

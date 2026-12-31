@@ -6,10 +6,29 @@ integration_profile: custom-gym-agent-loop
 domain: other
 description: Video-MME v2 answered by OpenCode in a sandbox that holds the video, with frame-sampling video tools;
   a judge model reads the chosen option and the official group rating scores it.
-modality: video
+modality:
+- text
+- video
 licensing: MIT
 authors:
 - Guo Chen
+maintainers:
+- cg1177
+capabilities:
+- multimodal_input_understanding
+- multimodal_input_understanding/temporal_media_understanding
+- multimodal_input_understanding/scene_understanding
+- tool_and_computer_use
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/tool_calling
+- reasoning
+- reasoning/spatial_temporal_reasoning
+domains:
+- general
+primary_metric: Video_MME_v2_agentic/nonlinear_score
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range:
   - 0.0
@@ -26,6 +45,10 @@ datasets:
   prepare_script: benchmarks/videomme_v2_agentic/prepare.py
   num_repeats: 1
 model_server: policy_model
-canonical_split: benchmark
+canonical_split: test
 prompt_source: prepared
+adopted_from:
+  source: https://huggingface.co/datasets/MME-Benchmarks/Video-MME-v2
+  ref: 6e4bebb03202e1ddbf3d37703e560e51c5aa2d64  # pragma: allowlist secret
+  reconciled: '2026-11-21'
 lifecycle: active

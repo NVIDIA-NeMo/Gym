@@ -34,7 +34,7 @@ Recovered grading attempts are reported separately and do not count toward the t
 
 The job script begins with a prologue that runs before any service starts. Each job in the chain receives its predecessor's Slurm job ID, looks at that job's final state with `sacct`, and decides whether to carry on. **Before doing any real work**, it queues its own successor with `sbatch --dependency=afternotok:<this job> --kill-on-invalid-dep=yes`, so the chain continues even if this job is killed mid-run.
 
-It then queues a sentinel for that successor, `sbatch --dependency=afterany:<successor>`. The sentinel continues the chain only if the successor dies after it started and before its own prologue recorded it; otherwise it exits without doing work.
+It then queues a sentinel for that successor, `sbatch --dependency=afterany:<successor>`. The sentinel continues the chain only if the successor dies after it started and before its own prologue recorded it; otherwise it exits without doing work. So the successor cancels that sentinel itself (its ID is in `.gym_followup_sentinel.<previous job ID>`) once it has queued its own successor and sentinel, or when its prologue finds the run complete, and the sentinel never waits for an allocation it would not use.
 
 If a job finishes successfully, its queued successor has a dependency that can never be satisfied, and Slurm cancels it. That cancellation satisfies the sentinel's dependency, so a sentinel left in the queue would start and exit at once. A job whose driver finishes the run therefore ends the chain itself: after the driver step it cancels its queued sentinel and successor and journals both, with their job IDs and the `scancel` result, in `chain-end-journal.jsonl`, so no allocation starts for a finished run. A stop the chain recorded earlier (a refused follow-up, unknown accounting, the walltime cap) no longer applies once a segment completes the run: that segment removes `.gym_chain_incomplete`, logs the stop it supersedes and journals `run_complete_stop_superseded`. A complete run whose required MLflow export has no current receipt ends as `run_complete_export_receipt_missing` instead, and the marker says so. A job whose driver exits 76 (nothing is eligible for another attempt) ends its chain the same way, unless its driver left one of the failure kinds the next job's guard stops on (see below): it writes the `no_eligible_retry` stop to `.gym_chain_incomplete`, cancels its sentinel and successor, and journals the end. The `ended` field of each journal line is `run_complete`, `run_complete_stop_superseded`, `run_complete_export_receipt_missing` or `no_eligible_retry`. In a `job.sh` rendered before that, or when the journal reports `scancel_failed`, cancel the sentinel yourself (its ID is in `.gym_followup_sentinel.<job ID>`).
 
@@ -77,6 +77,11 @@ The prologue keeps its state in dot-files in the benchmark directory:
 
 For a submitted Slurm benchmark, recovery reads the existing materialized inventory, results, failure sidecar, quality report, scheduler state and retry/time counters before choosing an action. It requires the saved resumable configuration and a job script that supports budget-preserving recovery.
 
+When a submission contains several benchmarks, a recovery that changes the Gym revision or walltime saves
+`resolved-config.yaml` in the selected benchmark's directory. Other benchmarks keep their settings. Recovery
+uses the shared configuration until the benchmark has its own copy. If the configuration changes while recovery
+is deciding what to queue, inspect the run again before retrying.
+
 For managed rollouts on a remote host, recovery uses the saved `driver.gym_install` repository and immutable commit to run the authoritative Store reader over SSH. The temporary installation and read are bounded by a size-aware limit (see `NEMO_GYM_REMOTE_READER_TIMEOUT_S` below), with one retry at twice the bound after a timeout or a failed SSH hop; recovery checks the imported source, exact job directory, stable artifact snapshots and saved submission configuration. An unavailable runtime, an unpinned ref, or an older pinned version without the reader stops recovery. It does not silently upgrade the saved version or copy saved answers to the caller.
 
 Use the submission ID printed by `gym eval submit` and the benchmark name. Select an aggregate entry by its saved `agent_ref.name` and, where needed, `_ng_environment_server`; its position in the aggregate array is not an identity.
@@ -96,13 +101,24 @@ The JSON response separates dispatch from acceptance:
 | --- | --- |
 | `ok` | The requested recovery operation was supported and completed. A successful NOOP does not certify the evaluation. |
 | `dispatched` | The action actually taken; null means no job or re-verification was dispatched. |
+| `exports` | With `--inspect`, lists each unfinished post-run exporter as `pending` or `failed`. With `--recover`, lists the results of the exports attempted. |
 | `gate_task.status = RUNNING` | A job for the run is already live; recovery does not queue a duplicate. |
 | `PLANNED` | `--inspect` found eligible work or supported saved-answer re-verification and dispatched nothing; `warnings` says `PLANNED (NOT DISPATCHED)`. |
 | `RESUMING` | Eligible work was submitted or supported saved-answer re-verification was dispatched. Only a dispatch reports it. |
 | `FAILED` | Recovery stopped, the action is unsupported, or required acceptance evidence is missing or failed. Read `errors` and `unsupported`. |
 | `SUCCESS` | Requires complete results and every acceptance gate. Trial health can pass only when supported, source-bound operation and grading observations cover every expected identity; completion alone is insufficient. |
 
-Completed answers, ordinary incorrect answers and supported final model zeros are not regenerated. Judge-only failures request re-verification of saved answers: on Slurm, a submission that deploys no model service re-judges in place within its remaining allowance, and a run that served its own model gets a judge-only job on a CPU partition (the saved config's CPU pool, or `--judge-partition`; without a CPU partition the refusal names the option). A run containing both judge failures and missing or retryable policy work is resubmitted; the resumed run re-judges the saved judge failures before its policy work, while its judge servers are up, and again at the end of the run.
+Completed answers, ordinary incorrect answers and supported final model zeros are not regenerated. Judge-only failures request re-verification of saved answers: on Slurm, a submission that deploys no model service re-judges in place within its remaining allowance, and a run that served its own model gets a judge-only job on a CPU partition (the saved config's CPU pool, or `--judge-partition`; without a CPU partition the refusal names the option). The judge-only job prepares the benchmark data first, as the run did, because a resources server can read a prepared file when it starts. A run containing both judge failures and missing or retryable policy work is resubmitted; the resumed run re-judges the saved judge failures before its policy work, while its judge servers are up, and again at the end of the run.
+
+### Retry unfinished exports
+
+Run `gym eval resubmit "$GYM_JOB_ID" gpqa --recover --inspect` to check delivery without uploading anything.
+For a complete run with no live job, omit `--inspect` to retry missing, interrupted or failed post-run exports
+without running the model again. NeMo Gym skips exporters with a `succeeded` or `skipped` result in
+`exports/<exporter>.result.json`. It attempts each remaining exporter even if an earlier one fails.
+
+An export failure sets `ok` to `false`. The operator verdict names the remaining exports separately from
+evaluation health, so a successful evaluation can still need a delivery retry.
 
 ### Where the remote readers run
 
@@ -162,6 +178,9 @@ Without `--recover`, ordinary `gym eval resubmit` keeps its existing explicit-re
 - If queueing a successor fails in any other way, the job prints a warning (`Failed to submit auto-resume follow-up`) and carries on. `sbatch` can fail after it created the job, so check with `squeue --me --all`. A missing queue entry does not prove that a successor never ran. Automatic continuation remains stopped until the complete queue and terminal accounting are reconciled, including guard-stopped allocations. Requeueing does not repair unknown accounting or reset its stop state.
 - A job that finds its predecessor `CANCELLED` stops the chain. Because each job queues its successor before doing work, a successor may already be waiting in the queue when you cancel; check `squeue --me --all` and cancel any job still pending: the IDs of a job's successor and its sentinel are in `.gym_followup_queued.<job ID>` and `.gym_followup_sentinel.<job ID>`, and `.gym_job_chain` lists the jobs that have run.
 - An empty `sacct` reply for the previous job is retried: the job asks up to 6 times, 10 seconds apart, and then stops the chain with accounting unknown instead of resuming, so a scheduler whose accounting lags by about a minute stops chains. The stop's log line names the continuation, `gym eval resubmit <GYM_JOB_ID> <BENCHMARK> --recover --max-walltime HH:MM:SS --walltime-reason TEXT`, adding `--extend-retries N` when the retries are spent, and `gym eval resubmit --recover --inspect` reports it too; the `.gym_chain_incomplete` marker keeps the bare reason.
+- Each job hands its environment to its successor, so a forwarded key rotated after submit never reaches the chain
+  unless `compute.env_file` names a file that every job re-reads when it starts. See
+  [Values that change during a run](/orchestration/configuration#values-that-change-during-a-run).
 - `resumable` does not work with a benchmark `command`, because resuming relies on `gym eval run`'s cache.
 - The `gym-job.json` record contains the first job's ID only.
 

@@ -117,9 +117,14 @@ def regenerate(*, root: Path, commit: str, output: Path, harnesses: list[str], t
         for scenario in summary["harnesses"][harness]["scenarios"]:
             if scenario.get("unsupported_reason"):
                 continue  # A declared failure did not start a runtime.
-            runtime = json.loads((probes / harness / scenario["scenario"] / "runtime.json").read_text())
-            # Runtime locations are machine-local; versions and source hashes are portable.
-            identities.append({key: value for key, value in runtime.items() if key not in ("source", "executable")})
+            directory = probes / harness / scenario["scenario"]
+            directories = [directory / run for run in scenario["runs"]] if "runs" in scenario else [directory]
+            for run_directory in directories:
+                runtime = json.loads((run_directory / "runtime.json").read_text())
+                # Runtime locations are machine-local; versions and source hashes are portable.
+                identities.append(
+                    {key: value for key, value in runtime.items() if key not in ("source", "executable")}
+                )
         if not identities or not identities[0] or any(identity != identities[0] for identity in identities):
             raise ValueError(f"{harness} runtime changed during probing")
         runtimes[harness] = identities[0]

@@ -21,8 +21,26 @@ from nemo_gym._public_api import lazy_exports
 
 
 if TYPE_CHECKING:
-    from nemo_gym.trajectory.atif_export import AtifExportError, encode_atif_trajectory, transcript_to_atif
-    from nemo_gym.trajectory.model_call_record import ModelCallRecord, build_model_call_record
+    from nemo_gym.trajectory.atif_export import (
+        AtifExportError,
+        AtifImageFiles,
+        encode_atif_trajectory,
+        transcript_to_atif,
+    )
+    from nemo_gym.trajectory.model_call_record import (
+        ModelCallRecord,
+        build_model_call_record,
+        extract_cache_write_tokens,
+    )
+    from nemo_gym.trajectory.row_media import (
+        NG_ROW_MEDIA_KEY,
+        RowMediaReferences,
+        RowMediaUnavailable,
+        reference_row_media,
+        restore_row_media,
+        rollouts_media_location,
+        row_media_dirs,
+    )
     from nemo_gym.trajectory.tool_timing import normalize_operation_timing, normalize_tool_calls, tool_attempt_id
     from nemo_gym.trajectory.trajectory_format import project_bundle_v1, project_trajectory_v1
     from nemo_gym.trajectory.trajectory_record import (
@@ -34,6 +52,7 @@ if TYPE_CHECKING:
         AgentInvocation,
         AgentObservationBundle,
         ContextCompactionObservation,
+        ModelCallPayloadRef,
         ModelCallRef,
         ObservationGap,
         SandboxObservation,
@@ -44,6 +63,7 @@ if TYPE_CHECKING:
         TrajectoryTokenStats,
         TrajectoryToolCall,
         TrajectoryTurn,
+        VerifierGradingRecord,
         VerifierInvocation,
         failure_observations,
         grading_result_binding,
@@ -64,14 +84,19 @@ _PUBLIC_API = {
     "AgentInvocation": "trajectory_record",
     "AgentObservationBundle": "trajectory_record",
     "AtifExportError": "atif_export",
+    "AtifImageFiles": "atif_export",
     "ContextCompactionObservation": "trajectory_record",
+    "ModelCallPayloadRef": "trajectory_record",
     "ModelCallRecord": "model_call_record",
     "ModelCallRef": "trajectory_record",
     "NG_AGENT_OBSERVATIONS_KEY": "trajectory_record",
     "NG_AGENT_SANDBOX_OBSERVATION_KEY": "trajectory_record",
+    "NG_ROW_MEDIA_KEY": "row_media",
     "NG_TRAJECTORY_KEY": "trajectory_record",
     "NG_VERIFIER_INVOCATIONS_KEY": "trajectory_record",
     "ObservationGap": "trajectory_record",
+    "RowMediaReferences": "row_media",
+    "RowMediaUnavailable": "row_media",
     "SandboxObservation": "trajectory_record",
     "ToolCallObservation": "trajectory_record",
     "TrajectoryModelCall": "trajectory_record",
@@ -80,13 +105,19 @@ _PUBLIC_API = {
     "TrajectoryTokenStats": "trajectory_record",
     "TrajectoryToolCall": "trajectory_record",
     "TrajectoryTurn": "trajectory_record",
+    "VerifierGradingRecord": "trajectory_record",
     "VerifierInvocation": "trajectory_record",
     "build_model_call_record": "model_call_record",
     "encode_atif_trajectory": "atif_export",
+    "extract_cache_write_tokens": "model_call_record",
     "failure_observations": "trajectory_record",
     "grading_result_binding": "trajectory_record",
     "join_agent_model_calls": "trajectory_record",
     "join_assistant_message_calls": "trajectory_record",
+    "reference_row_media": "row_media",
+    "restore_row_media": "row_media",
+    "rollouts_media_location": "row_media",
+    "row_media_dirs": "row_media",
     "transcript_to_atif": "atif_export",
 }
 __getattr__, __dir__ = lazy_exports(__name__, _PUBLIC_API)
