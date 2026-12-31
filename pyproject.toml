@@ -587,7 +587,7 @@ nemo-lens = { git = "https://github.com/NVIDIA-NeMo/Lens.git", rev = "4d045c0318
 # files. (Adding `environments` to packages.find above is what makes that tree ship at all.) Bulk
 # train/validation JSONL is intentionally not committed to git, so it is excluded automatically.
 # Only nemo_gym's own non-package data files need an explicit entry here.
-nemo_gym = ["models/token_capture/staging/conformance/golden_vectors.json"]
+nemo_gym = ["models/token_capture/staging/conformance/golden_vectors.json", "server_runtime/supervisor/build_harness.sh"]
 
 [tool.setuptools.dynamic]
 version = {attr = "nemo_gym.__version__"}
@@ -713,6 +713,9 @@ include = [
 # SWE harnesses create mutable runtime trees inside their package directory.
 # Package discovery must never race or ship those caches and rollout outputs.
 exclude = [
+    # Downloaded APEX-Agents Pro task code and staged images are runtime inputs, outside the Gym distribution.
+    "benchmarks.apex_agents_pro.data",
+    "benchmarks.apex_agents_pro.data.*",
     "responses_api_agents.swe_agents.results",
     "responses_api_agents.swe_agents.results.*",
     "responses_api_agents.swe_agents.swe_openhands_setup",
@@ -929,7 +932,7 @@ layers = [
     # nothing that runs inside a server may import it
     "nemo_gym.server_runtime.supervisor",
     # server_runtime/
-    "nemo_gym.server_runtime._checkpoint : nemo_gym.server_runtime.agent_context : nemo_gym.server_runtime.attempt_sandbox : nemo_gym.server_runtime.base_environment_server : nemo_gym.server_runtime.base_resources_server : nemo_gym.server_runtime.base_server : nemo_gym.server_runtime.entrypoint_flags : nemo_gym.server_runtime.episode_tokens : nemo_gym.server_runtime.episode_tools : nemo_gym.server_runtime.mcp_auto_exposure : nemo_gym.server_runtime.owned_sandboxes : nemo_gym.server_runtime.ray_support : nemo_gym.server_runtime.registry_server : nemo_gym.server_runtime.request_handling : nemo_gym.server_runtime.runtime_dir : nemo_gym.server_runtime.sandbox_borrow : nemo_gym.server_runtime.sandbox_lending : nemo_gym.server_runtime.server_status : nemo_gym.server_runtime.single_agent_turn_types : nemo_gym.server_runtime.tool_access : nemo_gym.server_runtime.tool_sidecar : nemo_gym.server_runtime.testing : nemo_gym.server_runtime.uvicorn_reuse_port : nemo_gym.server_runtime.verifier_observability",
+    "nemo_gym.server_runtime._checkpoint : nemo_gym.server_runtime.agent_context : nemo_gym.server_runtime.attempt_sandbox : nemo_gym.server_runtime.base_environment_server : nemo_gym.server_runtime.base_resources_server : nemo_gym.server_runtime.base_server : nemo_gym.server_runtime.entrypoint_flags : nemo_gym.server_runtime.episode_tokens : nemo_gym.server_runtime.episode_tools : nemo_gym.server_runtime.mcp_auto_exposure : nemo_gym.server_runtime.owned_sandboxes : nemo_gym.server_runtime.ray_support : nemo_gym.server_runtime.registry_server : nemo_gym.server_runtime.request_handling : nemo_gym.server_runtime.runtime_dir : nemo_gym.server_runtime.sandbox_lending : nemo_gym.server_runtime.server_status : nemo_gym.server_runtime.single_agent_turn_types : nemo_gym.server_runtime.tool_access : nemo_gym.server_runtime.tool_sidecar : nemo_gym.server_runtime.testing : nemo_gym.server_runtime.uvicorn_reuse_port : nemo_gym.server_runtime.verifier_observability",
     # artifacts/
     "nemo_gym.artifacts",
     # metrics/

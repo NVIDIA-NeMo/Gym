@@ -1141,8 +1141,14 @@ async def run_multistage_stages(
     # Sample each stage's ``T`` tasks up front (``num_tasks=None`` ⇒ the full task
     # set). Within a stage each task is then assigned one reference (see
     # ``_plan_stage``); stages differ in ``T`` and in which references are included.
+    # The cached distribution describes the entire dataset. Apply the collection's
+    # task selection before drawing, so excluded tasks cannot consume a stage slot.
+    available = {
+        group: {**entry, "task_ids": [tid for tid in entry["task_ids"] if tid in rows_by_task]}
+        for group, entry in distribution.items()
+    }
     stage_task_sets = plan_stage_task_ids(
-        distribution,
+        available,
         multistage_config.stages,
         rng=base_rng,
         nested=multistage_config.nested_tasks,

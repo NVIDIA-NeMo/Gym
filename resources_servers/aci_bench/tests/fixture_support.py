@@ -12,13 +12,13 @@ from resources_servers.aci_bench.app import AciBenchResourcesServer, AciBenchRes
 from resources_servers.aci_bench.verification import CRITERIA
 
 
-JUDGE_NAMES = ("aci_bench_judge_gpt", "aci_bench_judge_llama", "aci_bench_judge_claude")
+JUDGE_NAMES = ("aci_bench_judge_1", "aci_bench_judge_2", "aci_bench_judge_3")
 
 
 def make_server(**overrides: Any) -> AciBenchResourcesServer:
     settings: dict[str, Any] = {
         "judges": [{"type": "responses_api_models", "name": name} for name in JUDGE_NAMES],
-        "judge_chat_completion_params": {"messages": [], "temperature": 0.0, "max_tokens": 4096},
+        "judge_chat_completion_params": {"messages": [], "temperature": 0.0, "max_tokens": 16384},
     } | overrides
     config = AciBenchResourcesServerConfig(
         host="127.0.0.1", port=11000, entrypoint="app.py", name="aci_bench", **settings

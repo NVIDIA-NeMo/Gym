@@ -39,9 +39,9 @@ def _capture(tmp_path: Path, scenario: str, agent: str, **env: str) -> dict:
     return json.loads(run.stdout[run.stdout.rindex("\n{\n") :])
 
 
-@pytest.mark.parametrize(("agent", "mode"), [("shell", "embedded"), ("atom", "embedded"), ("atom", "sandboxed")])
-def test_every_policy_call_is_captured_and_delivered_as_one_chain(tmp_path, agent, mode):
-    row = _capture(tmp_path, "tool_success", agent, NOOA_CONFORMANCE_MODE=mode)
+@pytest.mark.parametrize("agent", ["shell", "atom"])
+def test_every_policy_call_is_captured_and_delivered_as_one_chain(tmp_path, agent):
+    row = _capture(tmp_path, "tool_success", agent)
     capture = row["_ng_token_capture"]
     assert row["mask_sample"] is False and row["reward"] == 1.0
     # Two tool turns and the final answer: each request continued the call before it, token for token.

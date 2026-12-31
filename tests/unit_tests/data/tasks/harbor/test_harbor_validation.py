@@ -430,6 +430,7 @@ def oracle_collection(monkeypatch, validation_cli):
     from types import SimpleNamespace
 
     from nemo_gym.cli.eval import ServerSupervisor
+    from nemo_gym.client.server_client import ServerClient
     from nemo_gym.rollouts.rollout_collection import RolloutCollectionHelper, _CompletedRollout
 
     collection = SimpleNamespace(dispatched=[], payload=lambda row: result())
@@ -438,13 +439,14 @@ def oracle_collection(monkeypatch, validation_cli):
         collection.dispatched.append(row)
         return _CompletedRollout(row=row, result=collection.payload(row), rollout_latency_ms=1.0)
 
+    def server_client(*args):
+        return SimpleNamespace(global_config_dict=global_config.get_global_config_dict())
+
     monkeypatch.setattr(ServerSupervisor, "start", lambda *args: None)
     monkeypatch.setattr(ServerSupervisor, "shutdown", lambda *args: None)
-    monkeypatch.setattr(
-        RolloutCollectionHelper,
-        "setup_server_client",
-        lambda *args: SimpleNamespace(global_config_dict=global_config.get_global_config_dict()),
-    )
+    # Resume checks the deployment synchronously before the collector starts its event loop.
+    monkeypatch.setattr(ServerClient, "load_from_global_config", server_client)
+    monkeypatch.setattr(RolloutCollectionHelper, "setup_server_client", server_client)
     monkeypatch.setattr(
         RolloutCollectionHelper,
         "_run_examples_with_metadata",

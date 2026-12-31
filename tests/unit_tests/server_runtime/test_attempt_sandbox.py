@@ -17,7 +17,7 @@ from pydantic import BaseModel, ValidationError
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.core.episode_types import BaseEpisodeRequest, BaseEpisodeResponse, EpisodeId, MaterializedTask, TaskId
-from nemo_gym.core.failure_kinds import PROVIDER_REQUEST_REJECTED, PROVIDER_SETUP_FAILED
+from nemo_gym.core.failure_kinds import PROVIDER_CREATE_UNRECORDED, PROVIDER_REQUEST_REJECTED, PROVIDER_SETUP_FAILED
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.failures import sandbox_failure
@@ -772,6 +772,62 @@ async def test_a_provider_that_refuses_the_sandbox_request_fails_the_attempt_for
     assert error.value.failure_kind == PROVIDER_REQUEST_REJECTED
     assert "no egress allow list" in error.value.failure_reason
     assert provider.running() == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "terminal"),
+    [(PROVIDER_REQUEST_REJECTED, True), (PROVIDER_CREATE_UNRECORDED, False), (None, False)],
+)
+async def test_a_reusable_verifier_that_cannot_start_keeps_the_providers_failure_kind(kind, terminal) -> None:
+    provider = _Provider()
+    server = _server(provider)
+    group = SandboxGroupSpec(image="python:3.13-slim", workdir="/workspace", max_verifier_uses=16)
+    attempt, _ = await server.seed_attempt_sandbox(_request(), key="a", verifier_mode="separate", verifier_group=group)
+    provider.fail_create = (
+        SandboxCreateError("provider unreachable")
+        if kind is None
+        else sandbox_failure(operation="create", failure_kind=kind, provider=provider.name, reason="refused")
+    )
+
+    with pytest.raises(NgFailureEvent) as error:
+        async with server.verifier_checkout(_request(), attempt, partial_response="kept"):
+            pytest.fail("a verifier that cannot start is never lent")
+
+    # As start_attempt_sandbox does: a refusal is final, and the provider's kind reaches the outcome policy.
+    assert _refusal(error) == ("verification", terminal)
+    assert error.value.failure_kind == (kind or PROVIDER_SETUP_FAILED)
+    assert error.value.episode_evidence == {"partial_response": "kept"}
+    assert provider.running() == []
+
+
+@pytest.mark.parametrize("max_uses", [1, 16], ids=["fresh", "reused"])
+async def test_a_verifier_cap_makes_concurrent_grades_wait_for_a_live_verifier(max_uses: int) -> None:
+    class _Counting(_Provider):
+        peak = 0
+
+        async def create(self, spec: SandboxSpec) -> SandboxHandle:
+            handle = await super().create(spec)
+            self.peak = max(self.peak, len(self.running()))
+            return handle
+
+    provider = _Counting()
+    server = _server(provider)
+    group = SandboxGroupSpec(
+        image="python:3.13-slim", workdir="/workspace", max_verifier_uses=max_uses, max_concurrent_verifiers=1
+    )
+    attempt, _ = await server.seed_attempt_sandbox(_request(), key="a", verifier_mode="separate", verifier_group=group)
+
+    async def grade() -> None:
+        async with server.verifier_checkout(_request(), attempt) as (_, use):
+            for _ in range(20):
+                await asyncio.sleep(0)
+            use.reusable = True
+
+    await asyncio.wait_for(asyncio.gather(grade(), grade()), 5)
+
+    # One verifier at a time: a reused one serves both grades, a fresh one is stopped before the next starts.
+    assert provider.peak == 1
+    assert len(provider.boxes) == (2 if max_uses > 1 else 3)  # The agent's group, then the verifiers.
 
 
 async def test_a_failed_prepare_is_retried_only_when_the_resources_servers_error_is() -> None:

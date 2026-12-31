@@ -52,6 +52,7 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     check_sandbox_access_env,
+    harness_kill_evidence,
     resolve_agent_timeout,
     restrict_sandbox_network,
     stage_skills,
@@ -104,7 +105,7 @@ from responses_api_agents.codex_agent.observability import (
     parse_codex_usage,
     read_codex_observations,
 )
-from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE, CodexSandboxSession, harness_kill_evidence
+from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE, CodexSandboxSession
 from responses_api_agents.codex_agent.setup_codex import ensure_codex
 from responses_api_agents.codex_agent.tool_host import (
     codex_config_overrides,
@@ -1406,6 +1407,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         )
         if failure is None and error:
             harness_kill = harness_kill_evidence(
+                harness="Codex",
                 cleanup=cleanup,
                 cleanup_receipt_missing=state.session.cleanup_receipt_missing,
                 launch_return_code=state.session.launch_return_code,

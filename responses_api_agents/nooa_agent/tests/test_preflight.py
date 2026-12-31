@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import sys
 
 import pytest
 import uvicorn
@@ -24,6 +25,7 @@ from nemo_gym.models import ChatCompletionsConverter as ResponsesConverter
 
 
 nooa_gym = pytest.importorskip("nooa_bench.gym", reason="NOOA harness not installed in this venv")
+nooa_harness = pytest.importorskip("nooa_bench.harness", reason="this NOOA has no harness protocol")
 
 
 def _call(name: str, **arguments) -> dict:
@@ -134,30 +136,41 @@ def _downconvert_all(bodies: list[dict]) -> list:
     return converted
 
 
-def _atom_policy(tmp_path) -> dict:
-    """The benchmark-policy arguments the worker gives AtomHarness; without them the episode is refused."""
-    from nooa_atom.benchmark_policy import POLICY
+def _atom_harness(llm, tmp_path, workdir):
+    """AtomHarness as NOOA's worker builds it: the task's set-up, then the run's settings.
 
-    return {
-        "benchmark_policy": POLICY,
-        "experimental_done_reflection": False,
-        "benchmark_allow_session_titles": False,
-        "benchmark_policy_path": str(tmp_path / "result.json.atom-policy.json"),
-    }
+    The settings are the benchmark-policy ones an Atom config ships; without them the episode is refused.
+    The workspace, the session folder and the receipt path belong to the set-up, not to the settings.
+    """
+    from nooa_atom.benchmark_policy import POLICY
+    from nooa_atom.gym import AtomHarness
+
+    setup = nooa_harness.TaskSetup(
+        workdir=str(workdir),
+        sessions_dir=str(tmp_path / "sessions"),
+        policy_receipt_path=str(tmp_path / "result.json.atom-policy.json"),
+    )
+    return AtomHarness(
+        llm,
+        setup,
+        turn_method="handle_batch",
+        benchmark_policy=POLICY,
+        experimental_done_reflection=False,
+        benchmark_allow_session_titles=False,
+    )
 
 
 def _roles(chat) -> list[str]:
     return [m["role"] if isinstance(m, dict) else m.role for m in chat.messages]
 
 
-def test_shell_loop_requests_downconvert_to_chat_completions():
-    async def run_command(command: str) -> str:
-        return "hi\n[exit 0]"
-
+def test_shell_loop_requests_downconvert_to_chat_completions(tmp_path):
+    # A plain agent runs through NOOA's default harness and opens its own shell in the task's workspace.
+    shell_harness = nooa_harness.DefaultHarness.for_agent(nooa_gym.ShellAgent)
     bodies, _ = asyncio.run(
         _harness_requests(
-            lambda llm: nooa_gym.ShellAgent(llm=llm, run_command=run_command),
-            lambda agent: agent.solve("say hi"),
+            lambda llm, tools: shell_harness(llm, nooa_harness.TaskSetup(workdir=str(tmp_path), tools=tuple(tools))),
+            lambda harness: harness.solve("say hi"),
             SHELL_SCRIPT,
         )
     )
@@ -167,20 +180,14 @@ def test_shell_loop_requests_downconvert_to_chat_completions():
 
 
 def test_atom_requests_downconvert_to_chat_completions(tmp_path, monkeypatch):
-    atom_gym = pytest.importorskip("nooa_atom.gym", reason="nooa-atom not installed in this venv")
+    pytest.importorskip("nooa_atom.gym", reason="nooa-atom not installed in this venv")
     workdir = tmp_path / "task"
     workdir.mkdir()
     monkeypatch.chdir(workdir)  # the worker runs with cwd = task dir; Atom's cells resolve paths against it
     bodies, episode = asyncio.run(
         _harness_requests(
-            lambda llm: atom_gym.AtomHarness(
-                llm,
-                turn_method="handle_batch",
-                workdir=str(workdir),
-                sessions_dir=str(tmp_path / "sessions"),
-                **_atom_policy(tmp_path),
-            ),
-            lambda agent: agent.solve("Create hello.txt containing 'hello gym', then finish."),
+            lambda llm, tools: _atom_harness(llm, tmp_path, workdir),
+            lambda harness: harness.solve("Create hello.txt containing 'hello gym', then finish."),
             ATOM_SCRIPT,
             policy_required=True,
             policy_path=tmp_path / "result.json.atom-policy.json",
@@ -232,20 +239,14 @@ def test_atom_show_images_downconvert_to_chat_completions(tmp_path, monkeypatch,
     """With media on, the image rides a user turn as input_image (with the detail Gym's schema requires)
     and becomes a chat image_url part; off, NOOA replaces it with a note. Tool outputs stay text either
     way: a chat-backed vllm_model in strict mode refuses image parts there."""
-    atom_gym = pytest.importorskip("nooa_atom.gym", reason="nooa-atom not installed in this venv")
+    pytest.importorskip("nooa_atom.gym", reason="nooa-atom not installed in this venv")
     workdir = tmp_path / "task"
     workdir.mkdir()
     monkeypatch.chdir(workdir)
     bodies, _ = asyncio.run(
         _harness_requests(
-            lambda llm: atom_gym.AtomHarness(
-                llm,
-                turn_method="handle_batch",
-                workdir=str(workdir),
-                sessions_dir=str(tmp_path / "sessions"),
-                **_atom_policy(tmp_path),
-            ),
-            lambda agent: agent.solve("Show the image, then finish."),
+            lambda llm, tools: _atom_harness(llm, tmp_path, workdir),
+            lambda harness: harness.solve("Show the image, then finish."),
             IMAGE_SCRIPT,
             policy_required=True,
             policy_path=tmp_path / "result.json.atom-policy.json",
@@ -276,34 +277,47 @@ def test_atom_show_images_downconvert_to_chat_completions(tmp_path, monkeypatch,
         assert any("image" in json.dumps(item).lower() for item in second["input"] if item.get("role") == "user")
 
 
-def test_a_tasks_image_reaches_the_model_in_the_first_request(tmp_path):
-    """End to end in embedded mode: the request's image is decoded, handed to NOOA's worker as a file, and
-    arrives at the model server as an input_image part of the first request, with the task's text."""
-    from responses_api_agents.nooa_agent.app import NOOASession, _task
-    from responses_api_agents.nooa_agent.tests.test_app import (
-        _agent,
-        _image_part,
-        _params,
-        _Sandbox,
-        _seed_request,
-    )
+@pytest.mark.skipif(sys.platform != "linux", reason="agent sessions run on Linux only")
+def test_a_tasks_image_reaches_the_model_in_the_first_request(tmp_path, monkeypatch):
+    """End to end, in a sandbox of Gym's local provider: the request's image is decoded, written into the
+    sandbox, handed to NOOA's worker as a file, and arrives at the model server as an input_image part of
+    the first request, with the task's text."""
+    from responses_api_agents.nooa_agent import app as app_module
+    from responses_api_agents.nooa_agent.app import NOOAAgent, _task
+    from responses_api_agents.nooa_agent.tests.test_app import _agent, _image_part, _params, _seed_request
+    from responses_api_agents.nooa_agent.tests.test_budget_stop import QUIET_TRACING
 
+    for key, value in QUIET_TRACING.items():
+        monkeypatch.setenv(key, value)
     agent = _agent()
-    agent.config.execution_mode = "embedded"
-    agent.config.agent = "nooa_bench.gym:ShellAgent"  # the default agent has a shell of its own
+    agent.config.agent = "nooa_bench.gym:ShellAgent"
     agent.config.media_inputs = ("image",)
+    agent.config.runtime_python = sys.executable  # the sandbox is this host
+    agent.config.artifacts_dir = None
+    agent.config.sandbox_provider = "task_sandbox"
+    agent.config.sandbox_config = {"workdir": str(tmp_path)}
+    monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {"task_sandbox": {"local": {}}})
+    monkeypatch.setattr(NOOAAgent, "effective_tool_accesses", lambda self, body: [])
     body = _params(
         input=[{"role": "user", "content": [{"type": "input_text", "text": "What is in the picture?"}, _image_part()]}]
     )
     task, media = _task(body)
     agent._check_media(media)
-    state = NOOASession(request=_seed_request(), sandbox=_Sandbox(), workdir=str(tmp_path), task_media=media)
 
     async def run() -> tuple[list[dict], object]:
         bodies: list[dict] = []
         server, serving, port = await _serve(_policy_app(bodies, SHELL_SCRIPT))
+        monkeypatch.setattr(
+            NOOAAgent, "resolve_model_base_url", lambda self, name, **kwargs: f"http://127.0.0.1:{port}/v1"
+        )
         try:
-            episode = await agent._run_embedded(state, task, f"http://127.0.0.1:{port}/ng-rollout/r1/v1", body)
+            state = await agent._seed_agent_session_state(_seed_request(borrowed=False))
+            try:
+                state.task_media = media
+                model_url = f"http://127.0.0.1:{port}/ng-rollout/r1/v1"
+                episode = await agent._run_sandboxed(state, task, model_url, 120, body)
+            finally:
+                await agent._close_agent_session_state(state)
         finally:
             server.should_exit = True
             await serving

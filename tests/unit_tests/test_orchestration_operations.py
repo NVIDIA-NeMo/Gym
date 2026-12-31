@@ -709,7 +709,7 @@ def test_logs_of_a_benchmark_that_was_never_queued_say_so():
         }
     )
 
-    with pytest.raises(ValueError, match="No job was queued for gsm8k of a"):
+    with pytest.raises(ValueError, match="No job is known for gsm8k of a"):
         operations.logs(_Controller({("a", "gsm8k"): _state(JobState.FAILED)}), record, "gsm8k")
 
 

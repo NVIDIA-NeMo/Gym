@@ -469,11 +469,6 @@ requester belongs to an eligible team. The repository review rubric returns
 `approve` for only NOTEs or no findings. Requesting approval does not override
 the findings or the rubric.
 
-The retired `/claude review` and `/claude strict-review` commands only reply
-with migration instructions when posted as an exact command by an
-owner, member, or collaborator. Other commenters, bots, and quoted mentions
-do not trigger a notice. These commands never run or automatically request a review.
-
 The repository policy lives in `.agents/skills/pr-review/SKILL.md`. The review service
 must load this rubric from protected `main`, not the pull-request branch.
 Before relying on repository-specific reviews, publish the rubric, register

@@ -148,6 +148,7 @@ def test_cpu_rejudge_existing_accounting(tmp_path, monkeypatch, case, login_umas
             return subprocess.check_output(["bash", "-c", "\n".join(commands)], text=True, stderr=subprocess.STDOUT)
 
     record = SimpleNamespace(
+        benchmarks=[job],
         cluster="test",
         hostname=None,
         run_dir=str(job.parent),

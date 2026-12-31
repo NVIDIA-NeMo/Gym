@@ -100,7 +100,9 @@ logger = logging.getLogger(__name__)
 # Bump the minor version for fixes and additions, the major for incompatible changes to health results.
 # 1.0: First versioned suite, including agent outcome counts.
 # 1.1: Count scored Harbor verifier timeouts.
-HEALTH_CHECK_VERSION = "1.1"
+# 1.2: Not used.
+# 1.3: Count DeepSWE verifier test deadlines.
+HEALTH_CHECK_VERSION = "1.3"
 
 _PROCESS_POOL_CHUNKS_PER_WORKER = 4
 _PROCESS_POOL_MAX_CHUNKSIZE = 128

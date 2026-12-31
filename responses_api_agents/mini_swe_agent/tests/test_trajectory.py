@@ -4,7 +4,7 @@ import base64
 import json
 
 from nemo_gym.config import ModelServerRef
-from nemo_gym.trajectory import AgentInvocation
+from nemo_gym.trajectory import AgentInvocation, ContextCompactionObservation
 from responses_api_agents.mini_swe_agent.trajectory import observation_records, original_response_id, project
 
 
@@ -210,6 +210,65 @@ def test_usage_stays_unknown_when_a_model_call_saved_no_response() -> None:
 
     trajectory["info"]["model_stats"] = {"api_calls": 4}
     assert project(trajectory, []).usage is None
+
+
+def test_repeated_compaction_preserves_the_previous_summary_only_until_the_next_boundary() -> None:
+    messages = native_trajectory()["messages"][:4]
+    for index in (1, 2):
+        messages.append(
+            {
+                "role": "user",
+                "content": f"resume {index}",
+                "extra": {
+                    "compaction": {
+                        "replaced_messages": [2 if index == 1 else 4, len(messages)],
+                        "request": {"role": "user", "content": "summarize"},
+                        "response": {
+                            "content": f"summary {index}",
+                            "extra": {"response": model_response(f"summary_{index}"), "timestamp": index},
+                        },
+                    }
+                },
+            }
+        )
+        if index == 1:
+            messages.extend([step(model_response("resp_2", call_id="call_2"), "call_2"), observation("call_2", "x")])
+
+    # The next policy call was interrupted. No following call ID or subtotal can be inferred.
+    projection = project({"messages": messages, "info": {"model_stats": {"api_calls": 5}}}, [])
+    assert projection.usage is None
+    second_summary_input = projection.history[-1]["input"]
+    assert second_summary_input[:2] == messages[:2]
+    assert second_summary_input[2] == {"role": "user", "content": "resume 1"}
+    assert [item["call_id"] for item in second_summary_input if "call_id" in item] == ["call_2", "call_2"]
+    assert second_summary_input[-1]["content"] == "summarize"
+    invocation = AgentInvocation(invocation_id="run")
+    records, gaps = observation_records(
+        projection, invocation=invocation, model_server=MODEL, sandbox_id=None, stopped="timeout"
+    )
+    assert not gaps
+    first, last = [r for r in records if isinstance(r, ContextCompactionObservation)]
+    assert first.after_model_call == last.before_model_call == invocation.model_calls[2]
+    assert last.after_model_call is None
+    assert last.model_calls == [invocation.model_calls[3]]
+    assert last.observed_at == 2
+    assert [r.response_id for r in invocation.model_calls] == ["resp_1", "summary_1", "resp_2", "summary_2"]
+
+
+def test_a_malformed_compaction_cannot_be_mistaken_for_a_regular_user_message() -> None:
+    messages = native_trajectory()["messages"][:4]
+    messages.append({"role": "user", "content": "resume", "extra": {"compaction": {}}})
+    projection = project({"messages": messages}, [])
+    assert projection.invalid_response
+    assert [r.id for r in projection.responses] == ["resp_1"]
+
+
+def test_the_last_rejected_call_keeps_its_reply_in_the_conversation() -> None:
+    messages = native_trajectory()["messages"][:5] + [{"role": "exit", "content": "RepeatedFormatError"}]
+    projection = project({"messages": messages}, [])
+    invocation = AgentInvocation(invocation_id="run")
+    observation_records(projection, invocation=invocation, model_server=MODEL, sandbox_id=None, stopped=None)
+    assert invocation.conversation[-1].id == "msg_resp_rejected"
 
 
 def test_a_malformed_saved_response_stops_the_projection() -> None:

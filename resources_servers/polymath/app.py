@@ -82,6 +82,8 @@ class PolyMathResourcesServer(LibraryJudgeMathResourcesServer):
                 response=body.response,
                 question=body.question,
                 expected_answer=body.expected_answer,
+                # Pass the lent sandbox on, so the Math-Verify check runs in it as math_with_judge's does.
+                ng_sandbox_access=body.ng_sandbox_access,
             )
         )
         return PolyMathVerifyResponse(

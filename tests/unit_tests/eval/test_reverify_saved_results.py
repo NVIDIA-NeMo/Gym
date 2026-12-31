@@ -363,6 +363,27 @@ async def test_a_masked_verify_http_error_is_settled_by_verify_alone(tmp_path, v
     assert settled["reward"] == 1.0 and not settled.get("mask_sample") and settled["response"] == ANSWER
 
 
+@pytest.mark.parametrize("upload", [False, True])
+async def test_auto_recovery_only_reloads_seeded_successes_for_export(tmp_path, verifier, monkeypatch, upload) -> None:
+    import nemo_gym.eval.rollout_reverification as reverify
+
+    output = _run(tmp_path, [ungraded(0), ungraded(1, judge_response="A")])
+    verifier["grade"] = lambda json: json | {"reward": 0.25}
+    metrics, exported = {}, []
+    monkeypatch.setattr(reverify, "get_exporters", lambda: [object()])
+    monkeypatch.setattr(reverify, "export_metrics", metrics.update)
+    monkeypatch.setattr(reverify, "export_rollouts", exported.extend)
+    if not upload:
+        monkeypatch.setattr(reverify, "_load_reverified_results", lambda *_: pytest.fail("reloaded all saved grades"))
+
+    config = {"output_jsonl_fpath": str(output), "upload_rollouts": upload}
+    assert await rejudge_saved_judge_failures(config, output) == 1
+    assert sorted(row["reward"] for row in _selected(output)[0].values()) == [0.25, 1.0]
+    assert [row["reward"] for row in exported] == ([0.25, 1.0] if upload else [])
+    assert metrics == {"coverage/expected": 2, "coverage/scored": 2, "coverage/missing": 0}
+    assert verifier["posted"] == [("rs", "/verify")]
+
+
 async def test_an_ungraded_result_is_reverified_and_one_with_a_grading_artifact_is_not(tmp_path, verifier) -> None:
     output = _run(tmp_path, [ungraded(0), ungraded(1, judge_response="A")])
     assert len(due_judge_failures(output)) == 1  # the row with a saved grading artifact is not due
@@ -650,6 +671,9 @@ class _Collection:
     def __init__(self, order: list, error: BaseException | None = None):
         self.order, self.error = order, error
 
+    def validate_resume_for_rejudge(self, config):
+        self.order.append("validate")
+
     async def run_from_config(self, config):
         self.order.append("collect")
         if self.error is not None:
@@ -670,7 +694,7 @@ def test_a_resumed_run_reverifies_its_saved_answers_before_its_policy_work(tmp_p
     )
     resumed = SimpleNamespace(resume_from_cache=True, require_complete=True)
     eval_cli._collect_and_rejudge(_Collection(order), resumed, {}, output)
-    assert order == [("reverify", False), "collect", ("reverify", True)]
+    assert order == ["validate", ("reverify", False), "collect", ("reverify", True)]
 
     order.clear()
     fresh = SimpleNamespace(resume_from_cache=False, require_complete=True)

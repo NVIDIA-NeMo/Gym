@@ -23,6 +23,7 @@ from typing import List, Tuple
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.config.secret_utils import hide_secrets_in_overrides
+from nemo_gym.eval.comparison.confirmation import apply_confirmation
 from nemo_gym.eval.comparison.diff import compare_runs
 from nemo_gym.eval.comparison.loading import (
     LoadedRun,
@@ -68,11 +69,15 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
     candidate_pooled = config.pooled_candidate_rollouts_jsonl_fpaths is not None
     baseline_paths = config.baseline_rollouts_jsonl_fpaths or [config.baseline_rollouts_jsonl_fpath]
     baseline_overrides = config.baseline_aggregate_metrics_fpaths or [config.baseline_aggregate_metrics_fpath]
+    record_inputs = config.candidate_groups is not None or config.screening_report is not None
+    baseline_targets: dict[Path, Path] = {}
+    candidate_targets: dict[Path, Path] = {}
     baseline_files = [
         load_agg_metrics_file(
             fpath,
             role="baseline",
             index=index,
+            resolved_inputs=baseline_targets if record_inputs else None,
             aggregate_metrics_fpath_override=baseline_overrides[index] if index < len(baseline_overrides) else None,
         )
         for index, fpath in enumerate(baseline_paths)
@@ -83,6 +88,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
             fpath,
             role="candidate",
             index=index,
+            resolved_inputs=candidate_targets if record_inputs else None,
             aggregate_metrics_fpath_override=(
                 config.candidate_aggregate_metrics_fpaths[index] if config.candidate_aggregate_metrics_fpaths else None
             ),
@@ -134,6 +140,7 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         baseline_agent_selections = [baseline_agents]
         warnings, skipped = [], {}
     else:
+        confirming = config.screening_report is not None
         selections, warnings, skipped = resolve_source_agent_selections(
             baseline_files=baseline_files,
             candidate_files=candidate_files,
@@ -141,22 +148,30 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
             baseline_agent_name=config.baseline_agent_name,
             baseline_agent_names=config.baseline_agent_names,
             candidate_agent_names=config.candidate_agent_names,
+            single_pair=confirming,
         )
         for agents in selections:
-            if baseline_pooled or candidate_pooled:
+            if baseline_pooled or candidate_pooled or confirming:
                 validate_independent_sources(
                     baseline_files=baseline_files, candidate_files=candidate_files, selection=agents
                 )
             (baseline_run,) = _load_runs(baseline_files, agents.baseline_agents, pooled=baseline_pooled)
             candidate_runs = _load_runs(candidate_files, agents.candidate_agents, pooled=candidate_pooled)
-            comparisons.append(compare_runs(baseline_run, candidate_runs, confidence_level=config.confidence_level))
+            comparisons.append(
+                compare_runs(
+                    baseline_run,
+                    candidate_runs,
+                    confidence_level=config.confidence_level,
+                    allow_no_common_metrics=confirming,
+                )
+            )
         candidate_summaries = _summarize_runs(
             candidate_files, [agents.candidate_agents for agents in selections], pooled=candidate_pooled
         )
         baseline_agent_selections = [agents.baseline_agents for agents in selections]
 
     (baseline_summary,) = _summarize_runs(baseline_files, baseline_agent_selections, pooled=baseline_pooled)
-    return ComparisonResult(
+    result = ComparisonResult(
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         nemo_gym_version=__version__,
         command=command,
@@ -170,7 +185,16 @@ def build_comparison_result(config: ComparisonConfig, command: str) -> Compariso
         warnings=warnings,
         selection=selection,
         selection_unavailable_reason=selection_unavailable_reason,
+        resolved_baseline_paths=baseline_targets if record_inputs else None,
+        resolved_input_paths=sorted({*baseline_targets.values(), *candidate_targets.values()})
+        if record_inputs
+        else None,
     )
+    if config.screening_report is not None:
+        apply_confirmation(
+            result, screening_report=config.screening_report, candidate_inputs=set(candidate_targets.values())
+        )
+    return result
 
 
 def resolve_output_dir(config: ComparisonConfig) -> Path:

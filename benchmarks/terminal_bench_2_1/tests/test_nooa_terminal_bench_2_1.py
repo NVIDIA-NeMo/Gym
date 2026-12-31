@@ -17,7 +17,7 @@ from nemo_gym.single_agent_turn_types import SingleAgentTurnTaskInput
 
 
 ROOT = Path(__file__).resolve().parents[3]
-RECIPE = ROOT / "benchmarks/terminal_bench_2_1/nooa.yaml"
+RECIPE = ROOT / "benchmarks/terminal_bench_2_1/nooa_single_agent_turn.yaml"
 
 
 def _load_config(recipe: Path = RECIPE) -> DictConfig:

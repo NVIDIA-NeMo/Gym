@@ -210,6 +210,7 @@ When a command needs overrides for keys that have no dedicated flag, you can kee
 gym eval run \
     --benchmark aime24 \
     --model-type openai_model \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     ++responses_create_params.reasoning.effort=low \
     +wandb_project=gym-dev
 ```
@@ -956,6 +957,7 @@ In place of `--benchmark`, a positional `TARGET` runs a dataset in the Harbor ta
 # End-to-end: spin up servers, then collect rollouts for a benchmark
 gym eval run --benchmark aime24 \
     --model-type openai_model \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --output results/aime24.jsonl \
     --split validation \
     --concurrency 10
@@ -967,6 +969,7 @@ gym eval run --benchmark aime24 \
 # Terminal 1 — start servers with the model endpoint configured:
 gym env start \
     --resources-server math_with_judge \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --model-type openai_model \
     --model openai/gpt-oss-120b \
     --model-url http://127.0.0.1:10240/v1 \
@@ -1135,24 +1138,25 @@ gym eval aggregate \
 
 Export a finished run with an exporter, chosen by the optional `EXPORTER` argument. `atif` is the default; `mlflow` and `wandb` send a finished run to those tracking backends, and `evalrdl` uploads it to EvalRDL. Exporter settings are Hydra `+key=value` overrides; the option flags below are equivalent forms for `atif`.
 
-`atif` exports supported `ng_trajectory` attachments from a Gym rollouts JSONL file as ATIF v1.7. The command writes one ATIF
-trajectory per rollout plus a manifest that preserves Gym's task and rollout identity. It is a strict offline conversion:
-if Gym cannot represent a source trajectory completely in the supported ATIF subset, the export fails instead of silently
-omitting data. All invalid JSONL rows are reported together, and no destination is published if any row fails. Captured
+`atif` exports `ng_trajectory` attachments from a rollouts JSONL file as ATIF v1.7. The default `strict` profile writes one
+trajectory per rollout plus a manifest that preserves the task and rollout identity. It reports all invalid rows together
+and publishes no destination if any row falls outside the supported subset. Captured
 model attempts not selected by a turn, such as failed retries, remain in `extra.nemo_gym.surplus_model_calls`; they do not
 become canonical ATIF steps or contribute to final usage totals. The destination directory must not already exist.
 
-This command does not parse ATIF and does not load NeMo Relay. Each ATIF trajectory takes its agent name from the source
-row's `agent_ref.name`; `--agent-version` records the version of that agent implementation.
+Use `--profile diagnostic` to inspect incomplete episodes. The exporter keeps the messages it can represent and reports
+each row's outcome in `manifest.jsonl`. See [ATIF Export](/main/reference/atif-export#diagnostic-export) for an example.
+The exporter reads the saved run configuration for a deployed agent version unless you supply `--agent-version`.
 
 | Option | Description |
 | --- | --- |
 | `EXPORTER` | Exporter to run: `atif`, `mlflow`, `wandb` or `evalrdl`. Defaults to `atif`. |
 | `--format atif` | Deprecated. Pass the exporter name instead. |
-| `--rollouts PATH` | Gym rollouts JSONL containing `ng_trajectory` version `1.0` attachments. |
+| `--rollouts PATH` | Rollouts JSONL or its failures sidecar. Diagnostic export accepts `ng_trajectory` versions `1.0` and `2.0`. |
+| `--profile PROFILE` | `strict` (default) or `diagnostic`. |
 | `--output-dir DIR` | New directory for the ATIF files and manifest. |
 | `--session-id ID` | Stable identifier for the source evaluation run. |
-| `--agent-version VERSION` | Version of the agent implementation that produced the rollouts. |
+| `--agent-version VERSION` | Defaults to `auto`. If the saved version is unavailable, strict export requires a version and diagnostic export records `unknown`. |
 | `+model_call_capture_dir=DIR` | Where rows written with `row_media: reference` keep their images: the run's model-call capture directory. Defaults to the one in the run's saved config next to the rollouts file (or the run's, for its failures sidecar). |
 
 ```bash
@@ -1194,9 +1198,13 @@ gym eval export mlflow \
 
 #### Exporting to EvalRDL
 
-`evalrdl` uploads one run: the whole directory the rollouts file is in. Everything there is part of the upload (the
-rollouts and their sidecars, health reports, model-call captures and any benchmark-specific files), and nothing is copied
-or picked out, so keep each run in a directory of its own (the export is refused when the directory holds another
+`evalrdl` uploads one run: the whole directory the rollouts file is in. For a submitted job that is the benchmark's
+directory, which also holds telemetry, logs and other exports. Everything there is part of the upload (the
+rollouts and their sidecars, health reports, model-call captures and any benchmark-specific files), except a submitted
+job's Slurm scripts: any file outside its `artifacts` and `model-calls` that starts as a batch script. These belong to
+the job and are owner-only. To leave them out, the export hard-links the other files into a temporary directory beside the run;
+an account that may not write there copies them to its own temporary directory, which `TMPDIR` sets. The SDK also writes a
+compressed archive of the run to the temporary directory. Keep each run in a directory of its own (the export is refused when the directory holds another
 rollouts file, because EvalRDL would read both as one run). The run still needs `<stem>_aggregate_metrics.json` and
 `<stem>_resolved_config.yaml` there, like the `mlflow` and `wandb` exporters. The `evalrdl` SDK is installed into the
 exporter's own virtual environment, so it never enters Gym's environment. The SDK is served by the EvalRDL
@@ -1211,6 +1219,7 @@ service stops accepting an old client, the export fails and names the environmen
 | Setting | Description |
 | --- | --- |
 | `+rollouts_jsonl_fpath=PATH` | The run's rollouts JSONL. |
+| `+run_dir=PATH` | Directory to upload. It must contain the rollouts file. For a submitted job it defaults to the benchmark's directory and cannot go above it, to keep the submission configuration and other benchmarks out of the upload. Slurm job scripts are excluded. For a local run the default is the directory containing the rollouts file. |
 | `+label=TEXT` | Label for the uploaded run. |
 | `+tags=[a,b]` | Tags for the uploaded run. |
 | `+meta.KEY=VALUE` | Extra metadata for the uploaded run. |
@@ -1355,6 +1364,7 @@ See [Compare Results](/main/evaluation/compare-results) for the evaluation workf
 | `--all-candidates` | Show each supplied checkpoint against the same baseline in input order and mark the selected checkpoint. With default ranking, if all lack finite reward scores, show their available metrics and explain why selection and bias are unavailable. |
 | `--maximize METRIC`, `--minimize METRIC` | Select the highest or lowest score for one metric, e.g. `--maximize mean/reward` for highest reward or `--minimize mean/output_tokens` for fewest output tokens on average. The report gives the selected checkpoint’s delta and its signed worst-case expected bias, reached when the true scores are equal. See [Find a selection metric](#find-a-selection-metric). |
 | `--candidates-without-runs N` | Number of additional screened checkpoints whose runs you cannot supply (nonnegative integer, default `0`). The bias calculation uses the median standard error of the supplied checkpoints with eligible scores for each additional checkpoint. See [Count screened checkpoints without runs](/main/evaluation/compare-results#count-screened-checkpoints-without-runs). |
+| `--screening-report PATH` | Supply a screening `compare_report.json` and fresh runs of the selected checkpoint. Use the complete screening baseline for a preplanned confirmation, or supply fresh baseline runs. For the selection metric, the report shows the screening delta, confirmation delta, drop (screening minus confirmation) and the screening report’s **Worst-case expected bias**. See [Confirm the selected checkpoint](/main/evaluation/compare-results#confirm-the-selected-checkpoint). |
 | `--baseline-runs PATH[,PATH...]` | Pool independent baseline runs into one repeat sample. Use instead of `--baseline`. |
 | `--candidate-runs PATH[,PATH...]` | Pool independent candidate runs into one repeat sample. Use instead of `--candidates`. |
 | `--baseline-agg-metrics PATH` | Baseline's aggregate-metrics JSON, when it is not the sibling of `--baseline`. |
@@ -1438,7 +1448,7 @@ gym eval plan-repeats \
 | `--output-dir DIR`, `-o` | Report directory; defaults to the planning YAML's directory. |
 | `--report-format` | `md`, `json`, or `both` (default). |
 
-Writes `repeat_planning_report.md` and/or `repeat_planning_report.json`, with full-precision numerical evidence in JSON. Statistical targets, candidate experiment count, repeat increments, costs, search bounds, and optional simulation validation are configured in YAML. See [Plan Repeats](/main/evaluation/plan-repeats) for complete examples and the distinction between analytic power and validation through the comparison procedure.
+Writes `repeat_planning_report.md` and/or `repeat_planning_report.json`, with full-precision numerical evidence in JSON. Statistical targets, candidate experiment count, repeat increments, costs, search bounds, and optional simulation validation are configured in YAML. With two or more candidates, the report estimates selection bias if the highest score is selected. Set `confirmation: true` to reuse the full screening baseline and budget fresh repeats for the selected checkpoint. See [Plan Repeats](/main/evaluation/plan-repeats) for complete examples and the distinction between analytic power and validation through the comparison procedure.
 
 Follow [Plan a Comparison Budget](/main/tutorials/evaluation-tutorials/plan-repeats) for a walkthrough from SD inputs to verified example allocations and the final comparison decision.
 
@@ -1634,7 +1644,7 @@ gym env start \
 
 # End-to-end rollout collection
 # Before:
-config_paths="responses_api_models/openai_model/configs/openai_model.yaml,resources_servers/math_with_judge/configs/math_with_judge.yaml"
+config_paths="responses_api_models/openai_model/configs/openai_model.yaml,nemo_gym/sandbox/providers/docker/configs/docker.yaml,resources_servers/math_with_judge/configs/math_with_judge.yaml"
 ng_e2e_collect_rollouts "+config_paths=[${config_paths}]" \
     ++output_jsonl_fpath=results/aime24.jsonl \
     ++split=validation
@@ -1642,6 +1652,7 @@ ng_e2e_collect_rollouts "+config_paths=[${config_paths}]" \
 gym eval run \
     --model-type openai_model \
     --resources-server math_with_judge \
+    --config nemo_gym/sandbox/providers/docker/configs/docker.yaml \
     --output results/aime24.jsonl \
     --split validation
 

@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import base64
 import errno
+import hashlib
 import inspect
 import io
 import json
@@ -32,6 +34,7 @@ from environment_servers.harbor.app import (
     HarborEnvironmentServerConfig,
     HarborEpisodeRequest,
     _split_request_sampling,
+    counted_verifier_deadline,
 )
 from environment_servers.harbor.sandboxes import SEED_CREATE_GRACE_S, _is_image_pull_failure
 from environment_servers.harbor.tests.conftest import (
@@ -64,6 +67,7 @@ from environment_servers.harbor.verifier import (
     COLLECT_HOOK_GRACE_S,
     EXIT_RECORD_NAME,
     TIMEOUT_WRAPPER_GUARD,
+    ExportedTrajectory,
     _verifier_image,
     _verifier_runs_task_image,
     _verifier_start,
@@ -77,7 +81,14 @@ from environment_servers.harbor.verifier import (
 from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcomePolicyConfig, ModelSidecarConfig, OutcomeAction
 from nemo_gym.client import ServerClient
 from nemo_gym.config import AggregateMetricsRequest
-from nemo_gym.core import ModelCallSampling, NgFailureEvent, RequestFailureLog, encode_model_sampling, failure_kinds
+from nemo_gym.core import (
+    ModelCallSampling,
+    NgFailureEvent,
+    RequestFailureLog,
+    encode_model_sampling,
+    failure_kinds,
+    is_policy_counted_zero,
+)
 from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION
 from nemo_gym.data.tasks.harbor import (
     BUILT_IMAGES_FILE,
@@ -1792,7 +1803,7 @@ class TestVerify:
         commands = [call["command"] for call in sandbox.execs]
         prepare = next(command for command in commands if "-mindepth 1 -delete" in command)
         steps = prepare.split(" && ")
-        clear = steps.index("rm -rf -- /logs/agent/trajectory.json")
+        clear = steps.index("rm -rf -- /logs/agent/trajectory.json /logs/agent/trajectory-images")
         # After the roots exist as directories (a linked /logs/agent was unlinked and remade just before), and
         # before the wipe of the verifier's folders; nothing else under /logs/agent is deleted.
         assert steps[clear - 1] == "mkdir -p /tests /logs/verifier /logs/agent"
@@ -1818,16 +1829,24 @@ class TestVerify:
         (root / "logs" / "verifier" / "reward.json").write_text('{"reward": 1}')
         (root / "logs" / "verifier" / "actions.jsonl").write_text("{}\n")  # an undeclared sidecar input: removed
         (agent_logs / "agent.log").write_text("kept")
+        (root / "elsewhere").mkdir()
+        (root / "elsewhere" / "kept.png").write_bytes(b"png")
         if planted == "dangling_symlink":
             (agent_logs / "trajectory.json").symlink_to(root / "nowhere")
+            # The images folder as a link to a folder elsewhere: the upload would unpack through it.
+            (agent_logs / "trajectory-images").symlink_to(root / "elsewhere", target_is_directory=True)
         else:
             (agent_logs / "trajectory.json" / "sub").mkdir(parents=True)
+            (agent_logs / "trajectory-images").mkdir()
+            (agent_logs / "trajectory-images" / "planted.png").write_bytes(b"planted")
         command = prepare.replace("/tests", str(root / "tests")).replace("/logs", str(root / "logs"))
 
         subprocess.run(["sh", "-c", command], check=True)
 
-        planted_path = agent_logs / "trajectory.json"
-        assert not planted_path.exists() and not planted_path.is_symlink()
+        for name in ("trajectory.json", "trajectory-images"):
+            planted_path = agent_logs / name
+            assert not planted_path.exists() and not planted_path.is_symlink()
+        assert (root / "elsewhere" / "kept.png").read_bytes() == b"png"
         assert (agent_logs / "agent.log").read_text() == "kept"
         assert list((root / "tests").iterdir()) == []
         assert list((root / "logs" / "verifier").iterdir()) == []
@@ -2093,6 +2112,17 @@ class TestVerify:
         assert event.operation == SCORED_DESPITE_FAILURE_OPERATION
         assert event.failure_kind == result.failure_kind
         assert event.failure_reason == result.failure_reason
+        # The measured zero is recorded as the row's decision, classified as a verification-stage failure.
+        row = result.model_dump(mode="json")
+        assert (row["failure_outcome_action"], row["failure_outcome_attribution"]) == ("count_as_zero", "evaluation")
+        assert is_policy_counted_zero(row)
+
+    def test_only_an_unmasked_verifier_deadline_carries_the_counted_zero(self):
+        assert counted_verifier_deadline(
+            {"reward": 0.0, "mask_sample": False, "failure_kind": "harbor:missing_reward"}
+        ) == {"reward": 0.0, "mask_sample": False, "failure_kind": "harbor:missing_reward"}
+        masked = {"reward": 0.0, "mask_sample": True, "failure_kind": "harbor:verifier_timeout"}
+        assert counted_verifier_deadline(masked) == masked
 
     async def test_reward_written_before_the_kill_still_counts(self, tmp_path, monkeypatch):
         sandbox = FakeSandbox(
@@ -2278,7 +2308,7 @@ class TestSeparateVerification:
 
     CLEAR_TRAJECTORY = (
         "if test -L /logs/agent; then rm -- /logs/agent; fi && mkdir -p /logs/agent "
-        "&& rm -rf -- /logs/agent/trajectory.json"
+        "&& rm -rf -- /logs/agent/trajectory.json /logs/agent/trajectory-images"
     )
 
     def with_artifacts(self, *sources: str) -> str:
@@ -2385,7 +2415,7 @@ class TestSeparateVerification:
         logs_dir = tmp_path / "logs"
         logs_dir.mkdir()
 
-        await server._upload_trajectory(verifier, b"{}", logs_dir, restored=restored)
+        await server._upload_trajectory(verifier, ExportedTrajectory(b"{}"), logs_dir, restored=restored)
 
         commands = [c["command"] for c in verifier.execs]
         assert (self.CLEAR_TRAJECTORY in commands) is cleared
@@ -5113,20 +5143,27 @@ class TestGeneralization:
         assert verifier_exec["env"] == {"JUDGE": "sk-judge", "MODE": "strict"}
         assert "sk-from-the-process" not in str(sandbox.execs)
 
-    async def test_failed_trajectory_export_masks_the_turn_before_test_sh(self, tmp_path, monkeypatch):
-        from nemo_gym.trajectory import AtifExportError
-
+    @pytest.mark.parametrize("url", ["https://[bad/crop.png", "https:///crop.png", "https://example.com:bad/crop.png"])
+    async def test_failed_trajectory_export_masks_the_turn_before_test_sh(self, tmp_path, monkeypatch, url):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        turn = agent_response().model_dump(mode="json")
+        turn["output"] = [
+            {"type": "function_call", "call_id": "call-1", "name": "crop", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "call-1",
+                "output": [{"type": "input_image", "image_url": url, "detail": "auto"}],
+            },
+            *turn["output"],
+        ]
+        server.server_client.turn_response = turn
 
-        def broken_export(request, agent_response):
-            raise AtifExportError("transcript[3]: unsupported transcript item")
-
-        monkeypatch.setattr(server, "_export_trajectory", broken_export)
         response = await run_episode(server, task)
 
         result = response.result
+        assert result is not None, response.failure
         assert result.mask_sample is True and result.failure_kind == "harbor:trajectory_export_failed"
-        assert "unsupported transcript item" in result.failure_reason
+        assert "output[0].image_url" in result.failure_reason
         assert result.verifier_mode is None and result.response.id == "response"
         assert not any("test.sh" in call["command"] for call in sandbox.execs)
         assert sandbox.stopped and not server._sandboxes
@@ -5158,6 +5195,49 @@ class TestGeneralization:
         assert steps[1]["observation"]["results"][0]["content"] == "(terminal unchanged)"
         assert steps[2]["message"] == "echo hello > hello.txt"
         assert trajectory["extra"]["nemo_gym"]["conversion"]["reasons"] == ["refusal"]
+
+    async def test_a_transcript_with_images_reaches_test_sh_with_its_image_files(self, tmp_path, monkeypatch):
+        """An image a tool returned (a crop, a screenshot) failed the export, and the turn was masked as
+        harbor:trajectory_export_failed before test.sh. Now each image is a file under /logs/agent/trajectory-images
+        that its image part names, uploaded with trajectory.json, and the episode is graded."""
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        png = b"\x89PNG\r\n\x1a\n a crop"
+        url = "data:image/png;base64," + base64.b64encode(png).decode()
+        image = {"type": "input_image", "image_url": url, "detail": "auto"}
+        turn = agent_response().model_dump(mode="json")
+        answer = turn["output"][0]
+        turn["output"] = [
+            {"type": "function_call", "id": "fc-1", "call_id": "call-1", "name": "crop", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "call-1",
+                "output": [{"type": "input_text", "text": "x"}, image],
+            },
+            {**answer, "id": "message-1", "content": [{**answer["content"][0], "text": "Look again."}]},
+            {"type": "message", "role": "user", "content": [image]},
+            answer,
+        ]
+        server.server_client.turn_response = turn
+
+        response = await run_episode(server, task)
+
+        result = response.result
+        assert result is not None, response.failure
+        assert result.mask_sample is False and result.failure_kind is None and result.reward == 1.0
+        name = f"trajectory-images/{hashlib.sha256(png).hexdigest()}.png"
+        part = {"type": "image", "source": {"media_type": "image/png", "path": name}}
+        logs = Path(result.verifier_logs_dir)
+        steps = json.loads((logs / "trajectory.json").read_text())["steps"]
+        assert steps[1]["observation"]["results"][0]["content"] == [{"type": "text", "text": "x"}, part]
+        assert steps[2]["observation"]["results"][0]["content"] == [part]
+        # One file for the image both parts name: kept on the host and uploaded before test.sh, opened to every reader.
+        assert (logs / name).read_bytes() == png
+        assert uploaded_file(sandbox, posixpath.basename(name)) == [png]
+        commands = [call["command"] for call in sandbox.execs]
+        readable = commands.index(
+            "chmod a+r /logs/agent/trajectory.json && chmod -R a+rX /logs/agent/trajectory-images"
+        )
+        assert readable < next(i for i, c in enumerate(commands) if "test.sh" in c and "timeout" in c)
 
     async def test_terminus_shaped_transcript_exports_user_turns_as_observations(self, tmp_path, monkeypatch):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)

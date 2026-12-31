@@ -141,7 +141,7 @@ crew's calls in flight, kills a running shell command, and writes its report bef
 
 The runtime is a pinned standalone CPython with CrewAI, `aiohttp` and `mcp` installed at this server's versions,
 built by the Agent Server for the sandbox's architecture and C library with
-[`SandboxPythonRuntime`](../../nemo_gym/agents/utils/sandbox_python.py) and cached under `sandbox_python` in Gym's
+[`SandboxPythonRuntime`](../../nemo_gym/sandbox/python_runtime.py) and cached under `sandbox_python` in Gym's
 `cache_dir`. Building needs `uv` on the Agent Server and a wheel of every dependency for the sandbox's platform. The
 sandbox needs no Python, network or `uv` of its own. The runtime lives in `/tmp/nemo-gym-crewai-runtime-<key>`,
 outside the task directory and `HOME`, and a later session in the same sandbox reuses it. Each new sandbox receives

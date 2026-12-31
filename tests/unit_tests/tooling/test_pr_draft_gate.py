@@ -99,6 +99,45 @@ class DraftGateTest(unittest.TestCase):
             with self.subTest(pages=pages, exit_code=exit_code):
                 self.assertNotEqual(self.gate(pages, exit_code=exit_code).returncode, 0)
 
+    def test_dispatch_inputs_are_validated_before_the_gate_runs(self) -> None:
+        """Run the gate only after the dispatched PR number and action pass validation."""
+        workflow = yaml.safe_load((ROOT / ".github/workflows/force-draft-pr.yml").read_text())
+        on = workflow.get("on", workflow.get(True))
+        self.assertEqual(set(on), {"workflow_dispatch"})
+        self.assertEqual(set(on["workflow_dispatch"]["inputs"]), {"pr_number", "action"})
+        self.assertEqual(workflow["concurrency"]["group"], "draft-gate-${{ inputs.pr_number }}")
+        self.assertEqual(workflow["permissions"], {})
+        validate = workflow["jobs"]["validate-inputs"]
+        self.assertNotIn("permissions", validate)
+        force_draft = workflow["jobs"]["force-draft"]
+        self.assertEqual(force_draft["needs"], ["validate-inputs"])
+        self.assertEqual(force_draft["permissions"], {"contents": "read", "pull-requests": "write"})
+        [step] = validate["steps"]
+        cases = [
+            ("123", "opened", True),
+            ("123", "ready_for_review", True),
+            ("0", "opened", False),
+            ("12a", "opened", False),
+            ("123; ls", "opened", False),
+            ("1" * 19, "opened", False),
+            ("123", "closed", False),
+            ("123", "", False),
+        ]
+        for pr_number, action, accepted in cases:
+            with self.subTest(pr_number=pr_number, action=action):
+                result = subprocess.run(
+                    ["bash", "-e", "-c", step["run"]],
+                    env={**os.environ, "PR_NUMBER": pr_number, "PR_ACTION": action},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode == 0, accepted)
+                if not accepted:
+                    self.assertIn("::error::", result.stdout)
+                    self.assertNotIn(pr_number, result.stdout)
+                    self.assertNotIn("closed", result.stdout)
+
     def test_conversion_step_handles_failed_opening_retries(self) -> None:
         """Execute the workflow condition and conversion against each event outcome."""
         workflow = yaml.safe_load((ROOT / ".github/workflows/force-draft-pr.yml").read_text())
@@ -108,7 +147,7 @@ class DraftGateTest(unittest.TestCase):
         condition = step["if"].removeprefix("${{").removesuffix("}}")
         for source, target in {
             "!cancelled()": "$CANCELLED != true",
-            "github.event.action": "$PR_ACTION",
+            "inputs.action": "$PR_ACTION",
             "steps.gate.outputs.decision": "$DECISION",
             "steps.gate.outcome": "$GATE_OUTCOME",
         }.items():

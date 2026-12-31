@@ -54,13 +54,15 @@ class ProcessSandbox:
             self.runners.append(process)
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout_s)
-        except (TimeoutError, asyncio.CancelledError):
+        except (TimeoutError, asyncio.CancelledError) as error:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             await process.wait()
-            raise
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            return SandboxExecResult(None, f"timed out after {timeout_s}s", 124, error_type="timeout")
         return SandboxExecResult(stdout.decode(errors="replace"), stderr.decode(errors="replace"), process.returncode)
 
 

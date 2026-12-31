@@ -22,7 +22,6 @@ from nemo_gym.agents import (
     AgentSessionSetupError,
     ModelSidecarConfig,
     RolloutStopRequest,
-    SandboxPythonRuntime,
     SandboxSession,
     check_agent_seed_rejected,
 )
@@ -32,7 +31,13 @@ from nemo_gym.agents.utils.model_sidecar import ModelSidecar
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import EpisodeId, NeMoGymResponseCreateParamsNonStreaming, TaskId
-from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, SandboxExecResult, SandboxSpec
+from nemo_gym.sandbox import (
+    DirectSandboxConnection,
+    SandboxAccess,
+    SandboxExecResult,
+    SandboxPythonRuntime,
+    SandboxSpec,
+)
 from nemo_gym.server_runtime import DirectHTTPToolAccess
 from nemo_gym.trajectory import AgentInvocation, SandboxObservation, ToolCallObservation
 from responses_api_agents.terminus_2_agent import sandbox as terminus_sandbox
@@ -688,7 +693,12 @@ class TestActivation:
             ),
             ({"stop_reason": "error", "error_kind": "harness_error"}, "failed", {"failure_kind": "unknown"}, "failed"),
             ({"stop_reason": "error", "error_kind": "context_limit"}, "incomplete", None, "completed"),
-            ({"stop_reason": "wall_time", "finished_naturally": False}, "incomplete", None, "timeout"),
+            (
+                {"stop_reason": "wall_time", "finished_naturally": False},
+                "incomplete",
+                {"failure_kind": "agent_timeout"},
+                "timeout",
+            ),
             ({"stop_reason": "max_turns", "finished_naturally": False}, "incomplete", None, "completed"),
             ({"stop_reason": "cancelled", "finished_naturally": False}, "incomplete", None, "cancelled"),
             ({"stop_reason": "terminal_exited", "finished_naturally": False}, "incomplete", None, "completed"),
@@ -904,6 +914,7 @@ class TestActivation:
             None,
         )
         assert '"timed_out": false' in response.metadata["terminus_2"]
+        assert "ng_agent_outcome" not in response.metadata
         [invocation] = [record for record in closed.agent_observations.records if isinstance(record, AgentInvocation)]
         assert (invocation.status, invocation.stop_reason, invocation.error_type) == ("incomplete", "terminated", None)
         [sandbox] = [record for record in closed.agent_observations.records if isinstance(record, SandboxObservation)]
@@ -931,6 +942,7 @@ class TestActivation:
         response = await activation.respond()
 
         assert response.metadata["stop_reason"] == "wall_time"
+        assert json.loads(response.metadata["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
         assert response.status == "incomplete"
 
     async def test_an_early_provider_timeout_stays_a_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1257,6 +1269,7 @@ class TestSandboxLifecycle:
         response = await asyncio.wait_for(running, 30)
 
         assert (response.status, response.metadata["stop_reason"], response.error) == ("incomplete", "wall_time", None)
+        assert json.loads(response.metadata["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
         assert "ng_rollout_stop" not in response.metadata
 
     async def test_a_runner_that_saved_nothing_without_a_stop_is_still_an_error(self, wired: SimpleNamespace) -> None:
