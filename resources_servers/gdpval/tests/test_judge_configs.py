@@ -90,11 +90,16 @@ def test_minimax_overlay_repoints_the_default_judge_proxy(judge_env, monkeypatch
 
 
 @pytest.mark.parametrize("config_path", [STANDALONE, BENCHMARK], ids=["standalone", "benchmark"])
-@pytest.mark.parametrize("variable", ["PERSIST_DELIVERABLES_DIR", "TAVILY_API_KEY"])
-def test_the_configs_do_not_resolve_without_their_required_environment(judge_env, monkeypatch, config_path, variable):
-    monkeypatch.delenv(variable)
+def test_configs_allow_run_relative_deliverables(judge_env, monkeypatch, config_path) -> None:
+    monkeypatch.delenv("PERSIST_DELIVERABLES_DIR")
+    assert _gdpval_config(_resolved(config_path)).persist_deliverables_dir is None
 
-    with pytest.raises(Exception, match=variable):
+
+@pytest.mark.parametrize("config_path", [STANDALONE, BENCHMARK], ids=["standalone", "benchmark"])
+def test_the_configs_require_tavily(judge_env, monkeypatch, config_path) -> None:
+    monkeypatch.delenv("TAVILY_API_KEY")
+
+    with pytest.raises(Exception, match="TAVILY_API_KEY"):
         _resolved(config_path)
 
 

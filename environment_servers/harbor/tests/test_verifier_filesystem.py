@@ -21,13 +21,13 @@ from environment_servers.harbor.tests.conftest import (
     run_episode,
 )
 from environment_servers.harbor.tests.test_review_regressions import during_turn
-from environment_servers.harbor.verifier import verifier_command
+from environment_servers.harbor.verifier import ExportedTrajectory, verifier_command
 from nemo_gym.data.tasks.harbor import load_task
 from nemo_gym.sandbox import SandboxExecResult
 
 
 # What run() hands the verifier: the exported ATIF transcript, written to /logs/agent before test.sh runs.
-TRAJECTORY = b'{"schema_version": "ATIF-v1.7"}\n'
+TRAJECTORY = ExportedTrajectory(b'{"schema_version": "ATIF-v1.7"}\n')
 
 
 class LocalSandbox:
@@ -231,12 +231,37 @@ async def test_the_uploaded_transcript_is_readable_by_a_non_root_verifier_user_u
     finally:
         os.umask(previous)
     uploaded = logs / "agent" / "trajectory.json"
-    assert uploaded.read_bytes() == TRAJECTORY
+    assert uploaded.read_bytes() == TRAJECTORY.json
     mode = stat.S_IMODE(uploaded.stat().st_mode)
     assert mode & 0o444 == 0o444, f"trajectory.json is {oct(mode)}: a non-root verifier user cannot read it"
     # The host copy beside the verifier logs is the diagnostic, written as the server's umask says.
     host = logs_dir / "trajectory.json"
-    assert host.read_bytes() == TRAJECTORY and stat.S_IMODE(host.stat().st_mode) == 0o600
+    assert host.read_bytes() == TRAJECTORY.json and stat.S_IMODE(host.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(shutil.which("tar") is None, reason="tar is required")
+async def test_the_transcripts_images_land_beside_it_readable_under_umask_077(tmp_path, monkeypatch, verifier_tree):
+    """The image files the transcript names go up as one folder beside it, and are opened to every reader as it is."""
+    _, logs, _ = verifier_tree
+    server, _, _, _ = make_server(tmp_path, monkeypatch)
+    logs_dir = tmp_path / "verifier_logs"
+    logs_dir.mkdir()
+    images = {"trajectory-images/aa.png": b"png", "trajectory-images/bb.jpg": b"jpeg"}
+    previous = os.umask(0o077)
+    try:
+        await server._upload_trajectory(LocalSandbox(), ExportedTrajectory(TRAJECTORY.json, images), logs_dir)
+    finally:
+        os.umask(previous)
+    folder = logs / "agent" / "trajectory-images"
+    assert sorted(path.name for path in folder.iterdir()) == ["aa.png", "bb.jpg"]
+    assert stat.S_IMODE(folder.stat().st_mode) & 0o555 == 0o555
+    for path, data in images.items():
+        uploaded = logs / "agent" / path
+        assert uploaded.read_bytes() == data and stat.S_IMODE(uploaded.stat().st_mode) & 0o444 == 0o444
+        # The host copy beside the verifier logs, which a download of /logs/verifier never replaces.
+        assert (logs_dir / path).read_bytes() == data
+    assert (logs / "agent" / "trajectory.json").read_bytes() == TRAJECTORY.json
+    await server.shutdown()
 
 
 @pytest.mark.skipif(shutil.which("tar") is None, reason="tar is required")
@@ -265,7 +290,7 @@ async def test_a_restored_artifact_over_the_logs_cannot_replace_the_graders_rewa
     # The agent's other folders came back with the restore, and the transcript was written after it.
     assert (logs / "agent" / "agent.log").read_text() == "agent output"
     assert (logs / "artifacts" / "state.db").read_text() == "db"
-    assert (logs / "agent" / "trajectory.json").read_bytes() == TRAJECTORY
+    assert (logs / "agent" / "trajectory.json").read_bytes() == TRAJECTORY.json
     # The planted file was collected, as the host diagnostic every artifact leaves, under /logs's own staging root.
     staged = Path(outcome["verifier_logs_dir"]) / "artifacts" / "01" / str(logs).lstrip("/")
     assert (staged / "verifier" / "reward.json").read_text() == '{"reward": 1}'
@@ -353,8 +378,8 @@ async def test_the_oracles_shared_verifier_finds_oracle_txt_exit_code_txt_and_th
     assert outcome["reward"] == 1 and not outcome.get("mask_sample", False), outcome
     verifier_logs = Path(outcome["verifier_logs_dir"])
     assert (verifier_logs / "agent-files.txt").read_text() == "exit-code.txt\noracle.txt\ntrajectory.json\n"
-    assert (agent_logs / "trajectory.json").read_bytes() == TRAJECTORY
-    assert (verifier_logs / "trajectory.json").read_bytes() == TRAJECTORY
+    assert (agent_logs / "trajectory.json").read_bytes() == TRAJECTORY.json
+    assert (verifier_logs / "trajectory.json").read_bytes() == TRAJECTORY.json
     assert (agent_logs / "oracle.txt").read_text() == "solve.sh output\n"
     assert (agent_logs / "exit-code.txt").read_text() == "1"
     await server.shutdown()
@@ -651,8 +676,9 @@ async def test_after_a_turns_verification_the_next_agent_reads_none_of_its_gradi
         tests.mkdir()
         (tests / "test.sh").write_text("echo 1 > /logs/verifier/reward.txt\n")
         (tests / "test.patch").write_text("hidden tests\n")
-    (logs / "agent").mkdir(parents=True)
-    (logs / "agent" / "trajectory.json").write_bytes(TRAJECTORY)
+    (logs / "agent" / "trajectory-images").mkdir(parents=True)
+    (logs / "agent" / "trajectory.json").write_bytes(TRAJECTORY.json)
+    (logs / "agent" / "trajectory-images" / "0123.png").write_bytes(b"png")
     (logs / "agent" / "commits.txt").write_text("written by the agent in its turn\n")
     if linked == "verifier":
         (logs / "verifier").symlink_to(planted, target_is_directory=True)

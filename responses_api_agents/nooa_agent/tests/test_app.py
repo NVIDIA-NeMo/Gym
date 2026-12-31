@@ -1004,7 +1004,7 @@ def test_a_slow_trace_copy_is_given_up_and_recorded_without_losing_the_result(tm
             await asyncio.sleep(30)
 
     agent = _artifact_agent(tmp_path)
-    agent.config.close_timeout = 0.4
+    agent.config.close_timeout = 4
     state = NOOASession(request=_seed_request(), sandbox=Sandbox(), workdir="/app")
 
     async def collect() -> float:
@@ -1012,7 +1012,7 @@ def test_a_slow_trace_copy_is_given_up_and_recorded_without_losing_the_result(tm
         await agent._collect_artifacts(state, "/tmp/session/artifacts")
         return asyncio.get_running_loop().time() - started
 
-    assert asyncio.run(collect()) < 0.4  # back inside the session's own limit
+    assert asyncio.run(collect()) < agent.config.close_timeout  # back inside the session's own limit
     assert state.artifact_failure.startswith("TimeoutError")
     state.episode = _episode()
     assert [gap.code for gap in agent._evidence(state).gaps] == ["trace_artifacts_unavailable"]

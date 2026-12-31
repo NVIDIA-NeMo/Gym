@@ -251,7 +251,11 @@ def _driver_command(
         # instead (see _command_env) -- build_job_manifest merges those into the driver's env.
         gym_cmd = ""
     entrypoint = render_driver_entrypoint(
-        repo=gi.repo if gi else None, ref=gi.ref if gi else None, prepare_cmd=prepare_cmd, command=benchmark.command
+        repo=gi.repo if gi else None,
+        ref=gi.ref if gi else None,
+        prepare_cmd=prepare_cmd,
+        command=benchmark.command,
+        extras=("sandbox",),
     )
 
     script_lines = [
