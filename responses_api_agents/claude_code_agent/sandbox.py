@@ -37,6 +37,7 @@ from responses_api_agents.claude_code_agent.observability import (
 
 
 LOG = logging.getLogger(__name__)
+REQUIRE_MCP_SERVERS_SCRIPT = Path(__file__).with_name("require_mcp_servers.sh")
 
 
 class HarnessProcessInfo(BaseModel):
@@ -185,7 +186,11 @@ class ClaudeCodeSandboxSession(AgentSessionState):
         return artifacts
 
     async def stage_activation(self, payload: dict[str, JsonValue]) -> SandboxCommand:
-        """Stage the invocation and return the runner command."""
+        """Stage the invocation and return the runner command.
+
+        With ``required_mcp_servers``, the CLI runs under ``require_mcp_servers.sh``, which stops it once its init
+        event reports that one of those servers did not connect.
+        """
         payload = dict(payload)
         await self.upload_json("config/settings.json", payload.pop("settings"))
         mcp_config = payload.pop("mcp_config")
@@ -201,6 +206,7 @@ class ClaudeCodeSandboxSession(AgentSessionState):
         if prompt is not None:
             stdin = f"{directory}/prompt.txt"
             await upload_text(self.session.sandbox, path=stdin, text=prompt)
+        events = f"{directory}/events.jsonl"
         command, env = payload["command"], payload["env"]
         access = self.request.sandbox_access
         access_env = access.env if access else {}
@@ -210,20 +216,27 @@ class ClaudeCodeSandboxSession(AgentSessionState):
         # in ``env`` are left out, so the adapter's own variables keep their values, and so is PWD, which the
         # runner's ``cd`` sets.
         assignments = [f"{key}={value}" for key, value in access_env.items() if key not in env and key != "PWD"]
-        if assignments:
+        required_mcp_servers = payload.pop("required_mcp_servers")
+        if assignments or (required_mcp_servers and "PATH" in env):
             if "PATH" in env:
-                # The runner searches the PATH of its shell for env(1). That PATH stays the sandbox's, and env(1)
-                # sets the adapter's PATH for the CLI.
+                # The runner searches the PATH of its shell for env(1) and for the bash of the MCP check. That PATH
+                # stays the sandbox's, and env(1) sets the adapter's PATH for the CLI.
                 assignments.append(f"PATH={env['PATH']}")
                 env = {key: value for key, value in env.items() if key != "PATH"}
             command = ["env", *assignments, *command]
+        if required_mcp_servers:
+            # The check starts env(1), not env(1) the check, so the entries still reach the CLI alone. env(1) then
+            # replaces itself with the CLI, which is the process the check stops.
+            script = f"{directory}/{REQUIRE_MCP_SERVERS_SCRIPT.name}"
+            await self.session.sandbox.upload(REQUIRE_MCP_SERVERS_SCRIPT, script)
+            command = ["bash", script, events, *required_mcp_servers, "--", *command]
         # Regular files avoid waiting for detached task services to close inherited pipes.
         params = {
             "cwd": payload["cwd"],
             "command": command,
             "env": env,
             "stdin": stdin,
-            "stdout": f"{directory}/events.jsonl",
+            "stdout": events,
             "stderr": f"{directory}/stderr.log",
         }
         await upload_text(self.session.sandbox, path=f"{directory}/params.sh", text=shell_assignments(params))
