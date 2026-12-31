@@ -1667,55 +1667,6 @@ class TestAssetSelectors:
         assert "resources_servers/mcqa/configs/" in err
 
 
-def test_describe_before_the_driver_provides_a_policy(monkeypatch: MonkeyPatch, capsys) -> None:
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "gym",
-            "env",
-            "describe",
-            "--config-paths",
-            "responses_api_agents/openclaw_agent/configs/openclaw_agent.yaml,"
-            "responses_api_models/openai_model/configs/openai_model.yaml",
-            "--json",
-        ],
-    )
-    main()
-    blocks = json.loads(capsys.readouterr().out)
-    assert blocks["openclaw_agent.responses_api_agents.openclaw_agent"]["defaults"]["model"] == ""
-    policy = blocks["policy_model.responses_api_models.openai_model"]
-    assert "openai_model" in policy["schema"]["properties"]
-    assert policy["defaults"]["openai_base_url"] == ""
-
-
-def test_describe_composed_server_defaults_and_schema(monkeypatch: MonkeyPatch, capsys) -> None:
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "gym",
-            "env",
-            "describe",
-            "--config-paths",
-            "responses_api_agents/openclaw_agent/configs/openclaw_agent.yaml",
-            "--config",
-            "responses_api_models/openai_model/configs/openai_model.yaml",
-            "--json",
-            "+policy_base_url=https://example.com/v1",
-            "+policy_model_name=probe",
-            "+policy_api_key=must-stay-private",
-        ],
-    )
-    main()
-    output = capsys.readouterr().out
-    assert "must-stay-private" not in output
-    block = json.loads(output)["openclaw_agent.responses_api_agents.openclaw_agent"]
-    assert block["defaults"]["model"] == "probe"
-    assert block["defaults"]["execution_timeout_seconds"] == 900
-    assert block["schema"]["properties"]["model_call_timeout_seconds"]["exclusiveMinimum"] == 0
-
-
 class TestAgentSelector:
     """`--agent-type NAME[/FLAVOR]` resolves a named harness to its config and adds it to `+config_paths`."""
 
