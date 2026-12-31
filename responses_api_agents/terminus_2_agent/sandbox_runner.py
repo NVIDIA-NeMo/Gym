@@ -100,8 +100,9 @@ async def _run(payload: dict[str, Any], output_path: Path) -> dict[str, Any]:
         model_name=payload["model"],
         api_base=payload["model_base_url"],
         llm=llm,
-        record_terminal_session=False,
-        **settings,
+        # Off unless the configuration turns it on; Harbor's own default records. A recording installs asciinema in
+        # the sandbox the way Harbor's Terminus does, during the agent's setup.
+        **{"record_terminal_session": False, **settings},
     )
     environment = LocalEnvironment(
         Path(payload["workdir"]),
