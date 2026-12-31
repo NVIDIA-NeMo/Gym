@@ -54,6 +54,7 @@ from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_valid
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.artifacts.exporters import export_metrics, export_rollouts, get_exporters
 from nemo_gym.artifacts.exporters.metrics import flatten_aggregate_metrics
+from nemo_gym.artifacts.resolved_config import deployed_harness_config, write_resolved_config
 from nemo_gym.artifacts.rollout_rows import (
     NG_DISPATCH_DRAINED_KEY,
     NG_FAILURE_CLASS_KEY,
@@ -120,6 +121,7 @@ from nemo_gym.core.failure_kinds import (
     ENVIRONMENT_SERVER_FAILED,
     JUDGE_FAILED,
     JUDGE_FAILURE_KINDS,
+    PROVIDER_CREATE_UNRECORDED,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
     TRANSPORT_PEER_DROP,
@@ -188,6 +190,7 @@ from nemo_gym.rollouts.rollout_recovery import (
     resume_drift_path_for,
     run_lock,
     unsettled_masked_note,
+    validate_resume,
 )
 from nemo_gym.rollouts.rollout_recovery import (
     _get_max_rollout_attempts as _get_max_rollout_attempts,
@@ -866,6 +869,8 @@ class _CompletedRollout:
     # A failed `/run` with route_failures_to_sidecar off: the writer keeps evidence of it, then raises this error.
     run_error: Optional[BaseException] = None
     is_looping: bool | None = None
+    # The failure a failed `/run` reply selected in the report it forwarded; Collection's own failure is the saved one.
+    reply_failure_id: str | None = None
 
 
 def _collection_failure_report(exc: BaseException, failure_class: str, headers: Any) -> FailureReport:
@@ -2072,6 +2077,42 @@ def _credentials_rejected_stop(failures: Iterable[Mapping[str, Any]]) -> Incompl
         retryable=False,
         failure_kind=PROVIDER_CREDENTIALS_REJECTED,
     )
+
+
+def _sandbox_creates_unrecorded(row: Mapping[str, Any], reply_failure_id: str | None = None) -> bool:
+    """Whether this result failed because its sandbox deployment takes no create requests up: an event of that kind on
+    the explicit cause chain of the row's failure, or of the failure a failed `/run` reply selected. Other saved events
+    are observations a later attempt may have recovered from, so they never count."""
+    report = FailureReportRow.report(row)
+    for failure_id in (report.failure_id, reply_failure_id):
+        event = report.events.get(failure_id) if failure_id is not None else None
+        while event is not None:
+            if event.boundary == FailureBoundary.SANDBOX and event.failure_kind == PROVIDER_CREATE_UNRECORDED:
+                return True
+            event = report.events.get(event.cause_id) if event.cause_id is not None else None
+    return False
+
+
+def _sandbox_creates_unrecorded_stop() -> IncompleteEvaluationError:
+    """The end of a run whose sandbox deployment takes no create requests up: every later task would fail to start."""
+    return IncompleteEvaluationError(
+        f"EVAL STOPPED: the sandbox deployment recorded no sandbox for its recent create requests "
+        f"({PROVIDER_CREATE_UNRECORDED}), so every later task would fail to start too. Fix the deployment, then "
+        "continue with gym eval resubmit --recover, which runs those tasks again.",
+        retryable=False,
+        failure_kind=PROVIDER_CREATE_UNRECORDED,
+    )
+
+
+def _holds_outcome(future: Future) -> bool:
+    """Whether a rollout drained at a stop has an outcome to record. One that raised is logged and left out, so the run
+    still ends with its typed stop."""
+    if future.cancelled():
+        return False
+    if (error := future.exception()) is not None:
+        logger.warning("A rollout drained at the run's stop raised; it has no result", exc_info=error)
+        return False
+    return True
 
 
 def _protocol_violation_stop(server: str, answered: int) -> IncompleteEvaluationError:
@@ -4130,7 +4171,7 @@ class RolloutCollectionHelper(BaseModel):
     _landed_keys: set = PrivateAttr(default_factory=set)
     # The CLI supplies its signal state; library callers need no CLI import or signal handler.
     _termination_requested: Callable[[], bool] | None = PrivateAttr(default=None)
-    _on_deployment_config: Callable[[DictConfig], None] | None = PrivateAttr(default=None)
+    _requested_config: DictConfig | None = PrivateAttr(default=None)
     _collection_started: bool = PrivateAttr(default=False)
     _store: RolloutStore | None = PrivateAttr(default=None)
 
@@ -4701,6 +4742,34 @@ executions → not run again (left to recovery)
                     else:
                         await asyncio.to_thread(report)
 
+    def _prepare_run_inputs(
+        self, config: RolloutCollectionConfig, deployment: DictConfig, selection: TaskSelection | None
+    ) -> tuple[list[dict], RunManifest]:
+        """Resolve routing against the running deployment for both resume checks and collection."""
+        rows = self._preprocess_rows_from_config(config, selection)
+        direct = [row for row in rows if NG_ENVIRONMENT_SERVER_KEY not in row]
+        if any(
+            (row.get(AGENT_REF_KEY_NAME) or {}).get("name") is None and row.get(TASK_SOURCE_KEY_NAME) is not None
+            for row in direct
+        ):
+            self.resolve_task_sources(direct, deployment)
+        if config.environment_routing_mode != "agent" or config.environment_server_routes:
+            self._stamp_environment_server_agent_refs(rows, deployment)
+        return rows, RunManifest.create(
+            _resolve_under_cwd_or_install(config.input_jsonl_fpath), rows, config.model_dump(), deployment
+        )
+
+    def validate_resume_for_rejudge(self, config: RolloutCollectionConfig) -> None:
+        """Check the saved run before a judge can consume attempts or append outcomes to it."""
+        deployment = ServerClient.load_from_global_config().global_config_dict
+        if self._requested_config is not None:
+            deployed_harness_config(self._requested_config, deployment)
+        if config.allow_unsafe_resume:
+            return
+        output = resolve_rollout_path(Path(config.output_jsonl_fpath), read_only=True)
+        _, current = self._prepare_run_inputs(config, deployment, _task_selection(config))
+        validate_resume(manifest_path_for(output), current, materialized_path_for(output), read_only=True)
+
     async def _run_locked_from_config(self, config: RolloutCollectionConfig) -> Tuple[List[Dict]]:
         output_fpath = Path(config.output_jsonl_fpath)
         failures_fpath = failures_path_for(output_fpath)
@@ -4712,8 +4781,11 @@ executions → not run again (left to recovery)
         # With --no-serve, local config may contain only collector options.
         # Fingerprint the running servers, as dispatch does, in every route mode.
         identity_client = environment_server_client or self.setup_server_client()
-        if self._on_deployment_config is not None:
-            self._on_deployment_config(identity_client.global_config_dict)
+        snapshot = None
+        if self._requested_config is not None:
+            snapshot = deployed_harness_config(self._requested_config, identity_client.global_config_dict)
+            if not config.resume_from_cache:
+                write_resolved_config(snapshot, output_fpath)
         global_config = (
             environment_server_client.global_config_dict
             if environment_server_client is not None
@@ -4765,27 +4837,14 @@ executions → not run again (left to recovery)
                     validate_batch([orjson.loads(line) for line in materialized_file if line.strip()])
 
         def prepare_inputs(selection: Optional[TaskSelection]) -> tuple[list[dict], RunManifest]:
-            input_rows = self._preprocess_rows_from_config(config, selection)
-            # Materialized inputs must contain resolved agent routing for custom
-            # drivers and for reproducible identity checks on resume.
-            direct_source_rows = [row for row in input_rows if NG_ENVIRONMENT_SERVER_KEY not in row]
-            if any(
-                (row.get(AGENT_REF_KEY_NAME) or {}).get("name") is None and row.get(TASK_SOURCE_KEY_NAME) is not None
-                for row in direct_source_rows
-            ):
-                self.resolve_task_sources(direct_source_rows, identity_client.global_config_dict)
-            if environment_server_client is not None:
-                self._stamp_environment_server_agent_refs(input_rows, environment_server_client.global_config_dict)
+            input_rows, manifest = self._prepare_run_inputs(config, identity_client.global_config_dict, selection)
             validate_batch(input_rows)
-            manifest = RunManifest.create(
-                _resolve_under_cwd_or_install(config.input_jsonl_fpath),
-                input_rows,
-                config.model_dump(),
-                identity_client.global_config_dict,
-            )
             return input_rows, manifest
 
         store = _start_or_resume_store(output_fpath, config, prepare_inputs)
+        # A refused resume must not attribute the saved outcomes to the deployment it just rejected.
+        if snapshot is not None and config.resume_from_cache:
+            write_resolved_config(snapshot, output_fpath)
         if store.started_fresh and agent_complete_dir_for(output_fpath).exists():
             # A fresh run must not inherit completion files from an older run that used the same output path.
             shutil.rmtree(agent_complete_dir_for(output_fpath))
@@ -5164,7 +5223,9 @@ executions → not run again (left to recovery)
                 output_files.push_async_callback(dispatches.aclose)
             elif hasattr(dispatches, "close"):
                 output_files.callback(dispatches.close)
-            for future in dispatches:
+            pending_results = iter(dispatches)
+            unrecorded_stop: IncompleteEvaluationError | None = None
+            while (future := next(pending_results, None)) is not None:
                 completed = await future
                 row, result, rollout_latency_ms = completed.row, completed.result, completed.rollout_latency_ms
                 if _materialized_taskset(row) is not None and _is_episode_response(result):
@@ -5299,6 +5360,10 @@ executions → not run again (left to recovery)
                         f"of {len(input_rows)} dispatched rollouts have no result; saved evidence governs resume admission.",
                         flush=True,
                     )
+                    if unrecorded_stop is not None:
+                        continue
+                    if _sandbox_creates_unrecorded(result, completed.reply_failure_id):
+                        raise _sandbox_creates_unrecorded_stop() from completed.run_error
                     raise completed.run_error
                 if not sources_dropped:
                     # The rows this run adds are not the merged ones an aggregation's shard list names. Every outcome
@@ -5380,11 +5445,17 @@ executions → not run again (left to recovery)
                 server_violations[dispatch_name] += failure_class == ENVIRONMENT_PROTOCOL_VIOLATION
                 stop_after = min(config.environment_protocol_violation_stop_after, server_requests[dispatch_name])
                 if (
-                    stop_after
+                    unrecorded_stop is None
+                    and stop_after
                     and server_answers[dispatch_name] >= stop_after
                     and server_violations[dispatch_name] == server_answers[dispatch_name]
                 ):
                     raise _protocol_violation_stop(dispatch_name, server_answers[dispatch_name])
+                if unrecorded_stop is None and _sandbox_creates_unrecorded(result, completed.reply_failure_id):
+                    unrecorded_stop = _sandbox_creates_unrecorded_stop()
+                    # Stop admission and keep the outcomes already completed, through the same bookkeeping as the rest.
+                    drained = await dispatches.aclose_and_drain() if hasattr(dispatches, "aclose_and_drain") else ()
+                    pending_results = (task for task in drained if _holds_outcome(task))
 
                 if batch_tracker is not None and getattr(batch_tracker, "enabled", True):
                     batch_tracker.write_status(batch_completed_rows, batch_failure_rows)
@@ -5475,6 +5546,9 @@ executions → not run again (left to recovery)
                     )
                 if health_metrics_enabled or health_span_context is not None:
                     await asyncio.to_thread(record_tool_telemetry, result, health_span_context)
+
+            if unrecorded_stop is not None:
+                raise unrecorded_stop
 
             # Completion files are written before the run-wide aggregate, which they must not race.
             if agent_complete_tasks:
@@ -6661,6 +6735,10 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                             getattr(e, "headers", None) or getattr(res, "headers", None),
                         ),
                         run_error=None if route_failures_to_sidecar else e,
+                        reply_failure_id=(
+                            FailureHeader.decode(getattr(e, "headers", None) or getattr(res, "headers", None))
+                            or FailureReport()
+                        ).failure_id,
                     )
                 finally:
                     # Failed and timed-out tasks inform the adaptive margin too, but only by
@@ -6707,6 +6785,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         run_id: str | None = None,
         max_num_tries: Optional[int] = None,
         connect_grace_s: Optional[float] = None,
+        looping_assessor: LoopingAssessor | None = None,
     ) -> _RowResultIterator:
         """Yield ``(row, completed_dict | RolloutFailureRecord)`` in completion order.
 
@@ -6723,6 +6802,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         ``/run`` whose every connection was refused (so it was never delivered) keeps being resent; ``gym eval run``
         uses 2 and ``dispatch_connect_grace_s``. With a bound, the failure record's ``delivery`` can say ``not_sent``.
 
+        With a caller-owned ``looping_assessor``, the returned row carries ``is_looping``. This keeps the
+        assessment of a saved response available even when the result is a judge failure record.
+
         On early stopping, await the iterator's ``aclose()`` to cancel and join unfinished
         client tasks, or ``aclose_and_drain()`` to also retrieve settled, unconsumed outcomes.
         Both have the same server/agent cleanup limitations documented by ``run_examples``.
@@ -6734,6 +6816,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                 raise ValueError("run_outcomes requires rollout ids; call preprocess_examples first.")
             logical_rollout_id(row)  # Enforce the shared EpisodeId rules before any HTTP dispatch.
 
+        async def keep_assessment(completed: _CompletedRollout) -> None:
+            completed.row["is_looping"] = completed.is_looping
+
         return _RowResultIterator(
             self._run_examples_with_metadata(
                 examples,
@@ -6742,7 +6827,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                 typed_outcomes=True,
                 _max_num_tries=max_num_tries,
                 _connect_grace_s=connect_grace_s,
+                looping_assessor=looping_assessor,
             ),
+            enrich=keep_assessment if looping_assessor is not None else None,
         )
 
     def run_examples(

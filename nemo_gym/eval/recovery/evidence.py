@@ -22,13 +22,14 @@ import hashlib
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
 from nemo_gym.core.failure_kinds import (
+    AGENT_TIMEOUT,
     DRIVER_INSTALL_FAILED,
     ENVIRONMENT_PROTOCOL_VIOLATION,
     JUDGE_SKIPPED,
@@ -37,6 +38,7 @@ from nemo_gym.core.failure_kinds import (
     QUOTA_RESET_REGEX,
 )
 from nemo_gym.data.task_materialization import TASK_ID_FIELDS
+from nemo_gym.data.tasks.harbor.materialize import AGENT_TIMEOUT_METADATA_KEY
 from nemo_gym.eval.recovery.markers import (
     ACCOUNTING_UNKNOWN_PREFIX,
     CANCELLED_FOLLOWUP_MARKER,
@@ -45,6 +47,7 @@ from nemo_gym.eval.recovery.markers import (
     NO_ELIGIBLE_RETRY_REASON,
     PROVISIONAL_MARKER_PREFIX,
 )
+from nemo_gym.rollouts.rollout_recovery import ROLLOUT_STOP_MARKER, WALL_TIME_STOP_REASON
 
 
 # The reason an environment server records when its own episode deadline ends an episode; no kind goes with it.
@@ -107,6 +110,10 @@ COLLECT_SCRIPT = (
     + "TASK_ID_FIELDS = "
     + repr(TASK_ID_FIELDS)
     + "\n"
+    + f"WALL_TIME_STOP_REASON = {WALL_TIME_STOP_REASON!r}\n"
+    + f"ROLLOUT_STOP_MARKER = {ROLLOUT_STOP_MARKER!r}\n"
+    + f"AGENT_TIMEOUT = {AGENT_TIMEOUT!r}\n"
+    + f"AGENT_TIMEOUT_METADATA_KEY = {AGENT_TIMEOUT_METADATA_KEY!r}\n"
     + f"UNOBSERVED_CLAIM_REASON = {UNOBSERVED_CLAIM_REASON!r}\n"
     + f"EPISODE_DEADLINE_REASON = {EPISODE_DEADLINE_REASON!r}\n"
     + f"UNREADABLE_CLAIM_REASON = {UNREADABLE_CLAIM_REASON!r}\n"
@@ -129,7 +136,8 @@ KEEP = ("_ng_task_index", "_ng_rollout_index", "_ng_rollout_id", "_ng_attempt_in
         "_ng_failure_terminal", "_ng_failure_counts_as_zero", "_ng_failure_max_attempts", "_ng_failure_id", "_ng_failure_stage",
         "stage_index", "_ng_failure_events", "_ng_failure_events_omitted", "_ng_omitted_rollout", "_ng_unrouted_run_error", "_ng_dispatch_drained", "_line", "reward",
         "mask_sample", "evaluation_completed", "evaluation_exclusion", "judge_failure_cause", "_ng_failure_http_status", "accepted_stage_omission", "_ng_elapsed_s",
-        "ng_policy_model_server", "_ng_rejudge_operation_id", "failure_outcome_action", "failure_outcome_attribution")
+        "ng_policy_model_server", "_ng_rejudge_operation_id", "failure_outcome_action", "failure_outcome_attribution",
+        "sandbox_lost_mid_run")
 # Only structural response facts leave the run host; response contents stay local.
 # A rollout store's attempt manifest, its attempt journal, or a run-tagged row: only the store can select those
 # attempts. Only their presence leaves the run host, never their content or the run id.
@@ -526,6 +534,7 @@ def kept_paths():
 
 KEPT_PATHS = kept_paths()
 STRUCTURE = re.compile(rb'["{}\[\],:]')
+NUMBER_RUN = re.compile(rb"[-+0-9eE., ]*")
 NESTED = re.compile(rb'["{}\[\]]')
 HEX = frozenset(b"0123456789abcdefABCDEF")
 def unescaped(key):
@@ -688,6 +697,10 @@ class Pruner:
                 if len(self.keys) == 1:
                     self.target = False
                 self.expect_key = self.kinds[-1] == b"{"
+                # Consecutive numbers cannot change which strings to elide. Copy the original bytes
+                # through to json.loads, which validates the numbers and the delimiters.
+                if self.kinds[-1] == b"[":
+                    pos = NUMBER_RUN.match(chunk, pos).end()
         if copy is not None:
             self.out.append(chunk[copy:])
     def result(self, newline):
@@ -841,9 +854,31 @@ def rows(name, skip=0):
                                 and value["failure_kind"] == "model_request_error"
                                 and type(value["status_code"]) is int and 400 <= value["status_code"] <= 599):
                                 outcome = json.dumps(value)
+                            # The agent's own deadline (is_graded_agent_deadline reads it), not an operator's stop;
+                            # AgentOutcome's JSON with or without its unset status_code, and nothing else.
+                            if (value in ({"failure_kind": AGENT_TIMEOUT}, {"failure_kind": AGENT_TIMEOUT, "status_code": None})
+                                    and ROLLOUT_STOP_MARKER not in metadata):
+                                outcome = json.dumps({"failure_kind": AGENT_TIMEOUT})
                         except (TypeError, ValueError, RecursionError):
                             pass
                         selected[key]["metadata"] = {"ng_agent_outcome": outcome}
+                    if (isinstance(metadata, dict) and metadata.get("stop_reason") == WALL_TIME_STOP_REASON
+                            and ROLLOUT_STOP_MARKER not in metadata):
+                        # The agent's own deadline ended the run, not an operator's stop: that fact alone, never the
+                        # rest of the metadata (is_graded_agent_deadline reads it).
+                        selected[key].setdefault("metadata", {})["stop_reason"] = WALL_TIME_STOP_REASON
+                    deadline = selected[key].get("metadata") or {}
+                    if (deadline.get("stop_reason") == WALL_TIME_STOP_REASON
+                            or deadline.get("ng_agent_outcome") == json.dumps({"failure_kind": AGENT_TIMEOUT})):
+                        # Beside the deadline, the agent's own time limit its harness echoed (agent_time_limit_s
+                        # reads it as the window): a positive, finite number of seconds, and nothing else.
+                        limit = metadata.get(AGENT_TIMEOUT_METADATA_KEY)
+                        try:
+                            limit = float(limit) if type(limit) in (str, int, float) else None
+                        except ValueError:
+                            limit = None
+                        if limit is not None and math.isfinite(limit) and limit > 0:
+                            deadline[AGENT_TIMEOUT_METADATA_KEY] = limit
                     if answer.get("error") is not None:
                         selected[key]["error"] = {}  # Presence only; diagnostic messages stay on the run host.
                     if isinstance(output, list):
@@ -857,6 +892,12 @@ def rows(name, skip=0):
                     task_id = next((r[k] for k in TASK_ID_FIELDS if r.get(k) is not None), r.get("_ng_task_index"))
                 # Only the scalar task identity leaves the host; dataset content stays in the saved input.
                 selected["_ng_collected_task_id"] = str(task_id) if type(task_id) in (str, int) else None
+            if name == "rollouts.jsonl" and "_ng_result_type" in r:
+                # The environment server type that produced the row, with or without a trajectory.
+                selected["_ng_result_type"] = r["_ng_result_type"]
+            if name == "rollouts.jsonl" and r.get("turn_reward_strategy") in ("mean", "final"):
+                # A multi-step Harbor episode's roll-up (is_graded_agent_deadline leaves it as graded).
+                selected["turn_reward_strategy"] = r["turn_reward_strategy"]
             # Operation evidence only: prompts, answers, conversations and model payloads stay on the run host.
             trajectory = r.get("ng_trajectory")
             if name == "rollouts.jsonl" and isinstance(trajectory, dict):
@@ -867,6 +908,7 @@ def rows(name, skip=0):
                     "verifier_invocations": [({k: item.get(k) for k in ("invocation_id", "status", "failure_kind")} | {"model_calls": trial_refs(item.get("model_calls")), "grading_operations": trial_grading(item.get("grading_operations")), "grading_record": {k: item["grading_record"].get(k) for k in ("verifier", "score", "verdict", "result_binding_sha256")} if isinstance(item.get("grading_record"), dict) else None, "sandbox_observations": [{k: fact.get(k) for k in ("role", "provider", "sandbox_id", "outcome", "exit_code", "teardown_confirmed", "error_type")} if isinstance(fact, dict) else None for fact in item["sandbox_observations"]] if isinstance(item.get("sandbox_observations"), list) else item.get("sandbox_observations")})
                                             if isinstance(item, dict) else None for item in trajectory.get("verifier_invocations")] if isinstance(trajectory.get("verifier_invocations"), list) else None,
                     "model_calls": [{"model_call_id": item.get("model_call_id"), "started_at": finite(item.get("started_at")), "response_metadata": trial_metadata(item.get("response_metadata")), "repetition_stop": repetition_stop(item),
+                                     "has_response": isinstance(item.get("response"), dict),
                                      "output_items": trial_items(item.get("response"), "output", ("type", "role", "status", "call_id", "name")),
                                      "input_items": trial_items(item.get("request"), "input", ("type", "call_id")),
                                      # A request the row only names (model_call_payloads reference or none) stays in
@@ -879,7 +921,7 @@ def rows(name, skip=0):
                     "tool_call_count": len(trajectory["tool_calls"]) if isinstance(trajectory.get("tool_calls"), list) else None,
                     "gaps": [{"code": gap.get("code")} if isinstance(gap, dict) else None for gap in trajectory.get("gaps")] if isinstance(trajectory.get("gaps"), list) else None,
                 }
-                for key in ("agent_ref", "_ng_environment_server", "_ng_result_type"):
+                for key in ("agent_ref", "_ng_environment_server"):
                     if key in r:
                         selected[key] = r[key]
             out.append(selected)
@@ -978,8 +1020,10 @@ def followup_snapshot():
         return None
 initial_followups = followup_snapshot()
 source_snapshot = {name: sha256(os.path.join(a, name)) for name in source_files}
+# The absence of a benchmark-local config matters too: creating one switches the active pin from the shared file.
 accounting_files = (".gym_infra_retries", ".gym_accumulated_walltime", ".gym_job_chain", ".gym_infra_retry_extension",
-                    ".gym_chain_incomplete", "../resolved-config.yaml", "artifacts/rollouts_resubmit_offset")
+                    ".gym_chain_incomplete", "../resolved-config.yaml", "resolved-config.yaml",
+                    "artifacts/rollouts_resubmit_offset")
 accounting_snapshot = {name: sha256(os.path.join(d, name)) for name in accounting_files}
 try:
     chain = open(os.path.join(d, ".gym_job_chain")).read().split() if os.path.exists(os.path.join(d, ".gym_job_chain")) else []
@@ -1176,10 +1220,8 @@ stable_sources = (not changed_while_reading and source_snapshot == closing_snaps
                   and accounting_snapshot == {name: sha256(os.path.join(d, name)) for name in accounting_files}
                   and initial_followups is not None and initial_followups == followup_snapshot())
 collected["source_digests"] = source_snapshot if stable_sources else None
-# The scheduler accounting a resubmit must find unchanged under its lock: counters, chain, marker and claims.
-collected["accounting_snapshot"] = (
-    accounting_snapshot | initial_followups[1]
-) if stable_sources else None
+# Bind both config paths, counters, chain, marker and claims for the locked resubmit check on the run host.
+collected["accounting_snapshot"] = {**accounting_snapshot, **initial_followups[1]} if stable_sources else None
 # Do not upgrade a stale scheduler-state read into a fresh budget. The executor and generated job
 # recheck the durable unknown marker under the existing submission/admission boundary as well.
 unknown_reason = accounting_unknown_reason()
@@ -1373,6 +1415,7 @@ def _identity(row: Mapping[str, Any]) -> Identity | None:
 
 
 class CollectedEvidence(BaseModel):
+    pending_exports: dict[str, Literal["pending", "failed"]] = Field(default_factory=dict)
     materialized: list[dict[str, Any]] | None
     results: list[dict[str, Any]] | None
     failures: list[dict[str, Any]]

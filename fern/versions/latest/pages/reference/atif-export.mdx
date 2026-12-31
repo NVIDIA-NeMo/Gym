@@ -1,16 +1,20 @@
 ---
 title: "ATIF Export"
-description: "Supported trajectories, preserved evidence, and limitations of strict ATIF export."
+description: "Export complete trajectories or inspect incomplete episodes and read the diagnostic manifest."
 position: 6
 ---
 
 For command options and an example, see [`gym eval export`](/main/reference/cli-commands#gym-eval-export).
 
+## Strict export
+
 `gym eval export atif` converts the supported `ng_trajectory` version `1.0` subset into ATIF v1.7 without loading
 NeMo Relay. The initial converter accepts a completed root invocation with one initial system/user input phase, exactly one
-captured model call per turn, text-only output (including ordered multipart tool results), and unambiguous function-call and
+captured model call per turn, text and image content (including ordered multipart tool results), and unambiguous function-call and
 function-result relationships. Model calls may be joined by `model_call_id` or by a unique `(model_ref, response_id)`
-pair. It rejects later user/system turns and source records when their status, evidence gaps, content type, invocation
+pair. Immediately after a group of tool results, `simple_agent` sends each image as a user message with an optional
+text label. The exporter keeps these messages as observations on that step without assigning them to a specific call.
+It rejects other later user/system turns and source records when their status, evidence gaps, content type, invocation
 structure, tool correlation, or provider completion evidence would require dropping or guessing information. This strict
 boundary means an accepted conversion is complete for the supported source profile; it does not claim that the original
 agent harness observed every action outside Gym.
@@ -18,6 +22,13 @@ agent harness observed every action outside Gym.
 Rows collected with `model_call_payloads: reference` name each turn's question by its capture line instead of copying
 it, and export refuses them. Restore their `ng_trajectory` first with
 `nemo_gym.rollouts.resolve_model_call_payloads(trajectory, model_call_capture_dir)`.
+
+Images in a prompt or a tool result (`input_image` parts) become ATIF image content parts, which name a file by its
+path. Export writes each inline (`data:`) image one time as `images/<sha256>.<ext>` beside the trajectory files. An image
+that occurs in more than one place or row is one file. An `http` or `https` image URL stays the path, and export does not
+fetch it. Its media type comes from its file extension, and export refuses a URL without one. ATIF v1.7 holds PNG, JPEG,
+GIF and WebP images. Export refuses other image types, images given only by `file_id`, and file, audio and video parts.
+The `detail` value of an image is not kept. The strict ATIF reverify path still refuses image parts.
 
 Responses message `phase` values such as `commentary` and `final_answer` are rejected because ATIF v1.7 has no equivalent
 field. Namespaced Responses function calls are also rejected because the standard ATIF tool-call fields cannot retain the
@@ -41,16 +52,55 @@ The strict ATIF reverify path additionally requires complete prompt and completi
 present because one Gym response cannot represent partial standard usage. A partial-metric export remains valid ATIF for
 other consumers, but Gym reverify rejects it instead of dropping the known counts or reporting a false complete aggregate.
 
-The ATIF `agent.name` comes from each rollout row's `agent_ref.name`. The initial batch exporter accepts one agent identity
-per input file because the caller supplies one corresponding agent implementation version. Conversion provenance is kept
-under the ATIF root's `extra.nemo_gym` namespace rather than overloading the agent identity fields:
+The ATIF `agent.name` comes from each rollout row's `agent_ref.name` or environment server stamp. Strict export accepts
+one agent identity per file. Supply `--agent-version` if the saved configuration has no deployed version.
+The ATIF root's `extra.nemo_gym` namespace records conversion provenance.
 
 | Metadata | Value | Purpose |
 | --- | --- | --- |
 | Exporter | NeMo Gym and its package version | Identifies the implementation that created the ATIF file. |
 | Source | Gym rollout and `ng_trajectory` schema version | Records the format that was converted. |
 | Conversion status | `complete` | Confirms that the supported normalized `ng_trajectory` profile was mapped without omission; it does not attest to the contents of opaque provider payloads. |
-| Conversion warnings | Not emitted by strict v1 | Reserved for a future best-effort mode that can describe information it could not represent. |
 
-The initial strict converter does not emit partial files or conversion warnings. Unsupported or lossy inputs fail validation.
-A future best-effort mode would need an explicit `partial` status and structured warnings rather than reusing `complete`.
+## Diagnostic export
+
+Use `--profile diagnostic` to inspect recorded invocations in `ng_trajectory` versions `1.0` and `2.0`, including failed
+episodes. For a submitted run, set `job.export.atif.profile: diagnostic`. Choose a destination that does not exist.
+
+```bash
+gym eval export atif --profile diagnostic \
+    --rollouts results/rollouts_failures.jsonl \
+    --output-dir results/diagnostics --session-id eval-42
+```
+
+With `--agent-version auto` (the default), the exporter looks for the deployed version in the saved configuration
+beside the source file. A failures sidecar with no configuration of its own uses the parent run's
+`rollouts_resolved_config.yaml`. An unavailable version appears as `unknown` and makes the conversion partial.
+
+Read `manifest.jsonl` in input order. For example, if the first row contains a truncated answer and the second
+has no recorded invocations, the first entry points to a trajectory and the second identifies the failed line.
+
+| `conversion.status` | How to interpret the entry |
+| --- | --- |
+| `complete` | The diagnostic conversion detected no gaps. This does not establish that the episode succeeded. |
+| `partial` | Open `trajectory_path` and inspect `conversion.reasons`, such as `incomplete_response`. Unsupported items can leave gaps in the conversation. |
+| `failed` | Inspect the one-based input `line` and `conversion.reasons`. There is no trajectory file for this entry. |
+
+```python
+import json
+from pathlib import Path
+
+root = Path("results/diagnostics")
+for line in (root / "manifest.jsonl").read_text().splitlines():
+    entry = json.loads(line)
+    conversion = entry["conversion"]
+    if conversion["status"] == "failed":
+        print("Skipped input line", entry["line"], conversion["reasons"])
+        continue
+    trajectory = json.loads((root / entry["trajectory_path"]).read_text())
+    print(trajectory["trajectory_id"], conversion["status"], conversion["reasons"])
+```
+
+Exported entries include `_ng_task_index`, `_ng_rollout_index` and `expected_sha256`. The trajectory's
+`extra.nemo_gym` records conversion details, model call metadata, tool attempts, failure events and gaps.
+Use the strict profile for a manifest you intend to pass to ATIF reverify.

@@ -35,11 +35,13 @@ from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     EpisodeId,
     FailureHeader,
+    ModelCallSampling,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NgFailureEvent,
     RequestFailureLog,
     TaskId,
+    encode_model_sampling,
     rebuild_failure,
 )
 from nemo_gym.data.tasks.harbor import load_task, materialize_task
@@ -140,6 +142,9 @@ def staged(sandbox) -> dict:
 
 
 class Sandbox:
+    provider_name = "test"
+    sandbox_id = "resources-owned"
+
     def __init__(self):
         self.files = {}
         self.result = {
@@ -364,10 +369,6 @@ def test_http_sandbox_flow_runs_openclaw_in_borrowed_sandbox(setup, model_timeou
                 "supportsUsageInStreaming": True,
                 "requiresReasoningContentOnAssistantMessages": True,
             }
-            assert (
-                models["models"]["providers"]["nemo"]["baseUrl"]
-                == f"http://model.example:9000/ng-rollout/openclaw-smoke-a2{capture_suffix}/v1"
-            )
             assert models["plugins"] == {
                 "enabled": True,
                 "allow": ["nemo-gym"],
@@ -378,6 +379,13 @@ def test_http_sandbox_flow_runs_openclaw_in_borrowed_sandbox(setup, model_timeou
             assert closed.status_code == 200, closed.text
             observations = closed.json()["agent_observations"]
             assert observations["source"] == "openclaw"
+            instance = observations["records"][0]["agent_instance"]
+            assert instance.startswith("openclaw.")
+            route = capture_suffix or f"/ng-agent-instance/{instance}"
+            assert (
+                models["models"]["providers"]["nemo"]["baseUrl"]
+                == f"http://model.example:9000/ng-rollout/openclaw-smoke-a2{route}/v1"
+            )
             assert "no_sandbox_runtime" not in [gap["code"] for gap in observations["gaps"]]
             # Interrupted auxiliary calls need not persist a compaction event,
             # so a plain transcript cannot establish full usage coverage either.
@@ -437,7 +445,7 @@ def test_direct_run_without_resources_rejected_before_execution(setup):
     agent.server_client.post.assert_not_called()
 
 
-@pytest.mark.parametrize("option", ["no-sandbox", "required-tool", "no-model", "unpinned"])
+@pytest.mark.parametrize("option", ["no-sandbox", "required-tool", "no-model", "latest", "a" * 40, "openclaw_config"])
 def test_unsupported_seed_rejected_before_connection(setup, option):
     agent, sandbox = setup
     body = seed().model_dump(mode="json")
@@ -445,8 +453,11 @@ def test_unsupported_seed_rejected_before_connection(setup, option):
         body["sandbox_access"] = None
     elif option == "no-model":
         agent.config.model_server = None
-    elif option == "unpinned":
-        agent.config.openclaw_version = "latest"
+    elif option in ("latest", "a" * 40):
+        agent.config.openclaw_version = option
+    elif option == "openclaw_config":
+        agent.config.openclaw_version = "2026.11.5"
+        agent.config.openclaw_config = {"agents": {"defaults": {"compaction": {"enabled": False}}}}
     else:
         body["tool_accesses"] = [
             {"kind": "direct_http", "name": "tools", "base_url": "http://resources", "required": True}
@@ -454,6 +465,35 @@ def test_unsupported_seed_rejected_before_connection(setup, option):
     with TestClient(agent.setup_webserver()) as client:
         assert client.post("/v1/agent_sessions", json=body).status_code == 422
     sandbox.exec.assert_not_awaited()
+
+
+def test_unsupported_compaction_rejected_before_connection(setup: tuple[OpenClawAgent, Sandbox]) -> None:
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.7.1"
+    agent.config.compaction_enabled = False
+    with (
+        patch("responses_api_agents.openclaw_agent.app.AsyncSandbox.connect", new_callable=AsyncMock) as connect,
+        TestClient(agent.setup_webserver()) as client,
+    ):
+        response = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+    assert response.status_code == 422
+    assert "2026.8.1" in response.json()["detail"]
+    connect.assert_not_awaited()
+    sandbox.exec.assert_not_awaited()
+
+
+def test_sandbox_compaction_settings_reach_openclaw(setup: tuple[OpenClawAgent, Sandbox]) -> None:
+    agent, sandbox = setup
+    agent.config.openclaw_version = "2026.8.1"
+    agent.config.compaction_mode = "safeguard"
+    agent.config.compaction_enabled = False
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        created.raise_for_status()
+        client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"}).raise_for_status()
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"])).raise_for_status()
+    config = json.loads(sandbox.files[f"{sandbox.directory}/home/.openclaw/openclaw.json"])
+    assert config["agents"]["defaults"]["compaction"] == {"mode": "safeguard", "enabled": False}
 
 
 def test_several_workers_seed_sessions(setup):
@@ -464,6 +504,45 @@ def test_several_workers_seed_sessions(setup):
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
         assert created.status_code == 200, created.text
         assert created.json()["agent_session_id"] in agent._session_records
+
+
+@pytest.mark.parametrize("version", ["2026.6.11", "2026.9.4"])
+def test_unsupported_max_does_not_consume_the_sandbox_activation(setup, version):
+    agent, sandbox = setup
+    agent.config.openclaw_version = version
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    with TestClient(agent.setup_webserver()) as client:
+        assert client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).status_code == 200
+        result = client.post(
+            f"/ng-rollout/openclaw-smoke-a2/ng-sampling/{sampling}/v1/responses", json={"input": "task"}
+        )
+        assert result.status_code == 422
+        assert "2026.9.5" in result.json()["detail"]
+        assert next(iter(agent._session_records.values())).state.task is None
+
+
+@pytest.mark.parametrize("effort", ["low", "none", "medium", "max"])
+def test_row_effort_sets_solver_thinking(setup, effort):
+    agent, sandbox = setup
+    if effort == "max":
+        agent.config.openclaw_version = "2026.9.5"
+    agent.config.thinking = "high"
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort))
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        result = client.post(
+            f"/ng-rollout/openclaw-smoke-a2/ng-sampling/{sampling}/v1/responses", json={"input": "task"}
+        )
+        assert result.status_code == 200, result.text
+    command = staged(sandbox)["command"]
+    assert command[command.index("--thinking") + 1] == ("off" if effort == "none" else effort)
+    config = json.loads(sandbox.files[f"{sandbox.directory}/home/.openclaw/openclaw.json"])
+    model = config["models"]["providers"]["nemo"]["models"][0]
+    assert model.get("thinkingLevelMap") == ({"max": "max"} if effort == "max" else None)
+    if effort == "max":
+        assert model["compat"]["supportsReasoningEffort"] is True
+    assert agent.config.thinking == "high"
 
 
 @pytest.mark.parametrize(("context_window", "max_output_tokens"), [(None, 32768), (32768, 32768)])
@@ -638,6 +717,7 @@ def test_default_config_unseeded_responses_run_local_cli(setup, path: str) -> No
     agent, sandbox = setup
     config = OmegaConf.load(Path(__file__).parents[1] / "configs/openclaw_agent.yaml")
     config.policy_model_name = "local-model"
+    agent.server_client.global_config_dict["policy_model"] = agent.server_client.global_config_dict["policy"]
     agent.config = OpenClawAgentConfig.model_validate(
         OmegaConf.to_container(config.openclaw_agent.responses_api_agents.openclaw_agent, resolve=True)
         | {"host": "localhost", "port": 8001, "name": "openclaw"}
@@ -672,7 +752,12 @@ def test_default_config_unseeded_responses_run_local_cli(setup, path: str) -> No
     assert response.json()["usage"]["total_tokens"] == 5
     local.assert_awaited_once()
     assert local.call_args.args == ("task", "")
-    assert local.call_args.kwargs["rollout_id"] == ("local-smoke" if "ng-rollout" in path else None)
+    if "ng-rollout" in path:
+        instance = response.json()["_ng_agent_observations"]["records"][0]["agent_instance"]
+        url = local.call_args.kwargs["model_base_url"]
+        assert url.endswith(f"/ng-rollout/local-smoke/ng-agent-instance/{instance}/v1")
+    else:
+        assert "_ng_agent_observations" not in response.json()
     provider.assert_not_called()
     sandbox.launch.assert_not_awaited()
 
@@ -1378,11 +1463,15 @@ async def test_two_sessions_keep_workspaces_model_routes_and_observations_separa
     assert result2.output[-1].content[0].text == "Second result"
     assert first.directory != second.directory
     assert created1.agent_session_id != created2.agent_session_id
-    for sandbox, route in [(first, "openclaw-smoke-a2"), (second, "second-a2")]:
+    instances = set()
+    for sandbox, route, session in [(first, "openclaw-smoke-a2", created1), (second, "second-a2", created2)]:
         config = json.loads(sandbox.files[f"{sandbox.directory}/home/.openclaw/openclaw.json"])
         provider = config["models"]["providers"]["nemo"]
-        assert provider["baseUrl"].endswith(f"/ng-rollout/{route}/v1")
+        instance = agent._require_agent_session(session.agent_session_id).observations.records[0].agent_instance
+        instances.add(instance)
+        assert provider["baseUrl"].endswith(f"/ng-rollout/{route}/ng-agent-instance/{instance}/v1")
         assert provider["headers"]["x-session-id"] == sandbox.directory.rsplit("/", 1)[-1]
+    assert len(instances) == 2
     await agent.close_agent_session(request1, AgentCloseSessionRequest(**close_body(created1.agent_session_id)))
     await agent.close_agent_session(
         request2, AgentCloseSessionRequest(agent_session_id=created2.agent_session_id, episode_id=seed2.episode_id)
@@ -2416,7 +2505,7 @@ def test_uploaded_runtime_is_published_then_checked_instead_of_installed_in_the_
         _, created = seed_owned(agent, sandbox, owned_seed_with_search_grant(), failure_reports=True)
 
     upload.assert_awaited_once_with(
-        sandbox, runtime_dir=_UPLOADED_RUNTIME, openclaw_version="2026.6.11", timeout_s=600
+        sandbox, runtime_dir=_UPLOADED_RUNTIME, openclaw_version="2026.6.11", timeout_s=600, harness_build=None
     )
     commands = [call.args[0] for call in sandbox.exec.await_args_list]
     # Nothing is downloaded inside the sandbox.
@@ -3651,6 +3740,7 @@ def test_memory_search_setting_and_tool_search_follow_the_pinned_release(setup, 
         response.raise_for_status()
         client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"])).raise_for_status()
     config = json.loads(sandbox.files[f"{sandbox.directory}/home/.openclaw/openclaw.json"])
+    assert "compaction" not in config["agents"]["defaults"]
     if relocated:
         assert config["memory"] == {"search": {"enabled": False}}
         assert "memorySearch" not in config["agents"]["defaults"]

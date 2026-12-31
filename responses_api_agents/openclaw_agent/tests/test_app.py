@@ -28,15 +28,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import psutil
 import pytest
 import yaml
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    ModelCallSampling,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.trajectory import AgentInvocation, ObservationGap
 from responses_api_agents.openclaw_agent.app import (
@@ -113,6 +119,40 @@ class TestSanity:
     def test_semaphore_initialized(self) -> None:
         agent = _make_agent(concurrency=4)
         assert agent.sem._value == 4
+
+
+def test_source_build_requires_its_own_sandbox_runtime() -> None:
+    repo = "https://github.com/example/openclaw"
+    build = {"repo": repo, "commit": "a" * 40, "version": "2026.6.11", "path": "/tmp/openclaw.tgz", "sha256": "b" * 64}
+    agent = _make_agent(openclaw_repo=repo, openclaw_version=build["commit"], harness_build=build)
+    assert agent.config.openclaw_version == build["version"]
+    assert agent.config.sandbox_runtime_upload
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/run", json={"responses_create_params": {"input": "task"}})
+    assert response.status_code == 422 and "sandbox" in response.json()["detail"]
+    agent.server_client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("version", ["2026.7.1", "latest"])
+def test_local_run_rejects_unsupported_compaction_before_seed(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
+    agent = _make_agent(openclaw_version="2026.11.5", compaction_enabled=False)
+    monkeypatch.setenv("OPENCLAW_VERSION", version)
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post(
+            "/run", json={"responses_create_params": {"input": "task"}, "_ng_task_index": 1, "_ng_rollout_index": 2}
+        )
+    assert response.status_code == 422
+    assert "OpenClaw" in response.json()["detail"]
+    agent.server_client.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_local_compaction_checks_installer_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = _make_agent(openclaw_version="2026.11.5", compaction_enabled=True)
+    monkeypatch.setenv("OPENCLAW_VERSION", "2026.6.11")
+    with pytest.raises(HTTPException, match="2026.8.1") as error:
+        await agent._run_openclaw("task", None)
+    assert error.value.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -371,10 +411,40 @@ class TestParseOpenclawSession:
 
 
 class TestBuildOpenclawConfig:
+    @pytest.mark.parametrize(("enabled", "expected"), [(None, False), (True, True)])
+    def test_local_compaction_enabled_precedence(self, enabled, expected) -> None:
+        local = {"agents": {"defaults": {"compaction": {"enabled": False, "mode": "default"}}}}
+        agent = _make_agent(openclaw_version="2026.11.5", openclaw_config=local, compaction_enabled=enabled)
+        cfg = agent._build_openclaw_config({})
+        assert cfg["agents"]["defaults"]["compaction"] == {"enabled": expected, "mode": "default"}
+
+    def test_compaction_mode_still_works_on_2026_6_11(self) -> None:
+        cfg = _make_agent(openclaw_version="2026.6.11", compaction_mode="safeguard")._build_openclaw_config({})
+        assert cfg["agents"]["defaults"]["compaction"] == {"mode": "safeguard"}
+
+    def test_invalid_compaction_enabled_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="compaction_enabled"):
+            _config(openclaw_version="2026.11.5", compaction_enabled="no")
+
     def test_headless_message_tool_denied(self) -> None:
         agent = _make_agent()
         cfg = agent._build_openclaw_config({})
         assert "message" in cfg["tools"]["deny"]
+
+    def test_a_forced_solver_max_preserves_the_native_summary_effort(self):
+        agent = _make_agent(
+            model_server=ModelServerRef(type="responses_api_models", name="policy"),
+            openclaw_config={"agents": {"defaults": {"compaction": {"thinkingLevel": "medium"}}}},
+        )
+        sampling = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+        with (
+            model_sampling_context(sampling),
+            patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"),
+        ):
+            config = agent._build_openclaw_config({})
+        model = config["models"]["providers"]["nemo"]["models"][0]
+        assert model["thinkingLevelMap"]["max"] == "max"
+        assert config["agents"]["defaults"]["compaction"]["thinkingLevel"] == "medium"
 
     def test_preserves_setup_config(self) -> None:
         agent = _make_agent()
@@ -397,29 +467,30 @@ class TestBuildOpenclawConfig:
         assert cfg["extra"] == {"k": "v"}
         assert cfg["gateway"]["mode"] == "local"
 
-    def test_model_server_replaces_provider_base_url_for_rollout(self) -> None:
+    async def test_local_model_url_matches_each_invocation_on_the_same_rollout(self, tmp_path: Path) -> None:
         agent = _make_agent(
-            model_server=ModelServerRef(type="responses_api_models", name="policy"),
+            model_server=ModelServerRef(type="responses_api_models", name="policy"), workspace_root=str(tmp_path)
         )
-        with patch.object(
-            OpenClawAgent,
-            "resolve_model_base_url",
-            return_value="http://policy/ng-rollout/7-2/v1",
-        ):
-            cfg = agent._build_openclaw_config({}, "7-2")
+        agent.server_client.global_config_dict = {"policy": {"responses_api_models": {"openai_model": {}}}}
+        agent.server_client._build_server_base_url.return_value = "http://policy"
+        urls = []
 
-        assert cfg["models"]["providers"]["nemo"]["baseUrl"] == "http://policy/ng-rollout/7-2/v1"
-
-    def test_responses_propagates_rollout_path(self) -> None:
-        agent = _make_agent()
-
-        async def run_openclaw(*args, **kwargs):
-            assert kwargs["rollout_id"] == "7-2"
-            return [], {"input_tokens": 0, "output_tokens": 0}, "model"
+        async def run_exec(cmd, *, cwd, env, timeout):
+            config = Path(env["HOME"]) / ".openclaw" / "openclaw.json"
+            if "onboard" in cmd:
+                config.parent.mkdir()
+                config.write_text("{}")
+            else:
+                urls.append(json.loads(config.read_text())["models"]["providers"]["nemo"]["baseUrl"])
+            return 0, "", ""
 
         request = MagicMock(path_params={"rollout_id": "7-2"})
-        with patch.object(agent, "_run_openclaw", run_openclaw):
-            response = asyncio.run(agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="solve")))
+        with patch.object(agent, "_run_exec", run_exec):
+            for _ in range(2):
+                response = await agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="solve"))
+                instance = response.model_dump()["_ng_agent_observations"]["records"][0]["agent_instance"]
+                assert urls[-1] == f"http://policy/ng-rollout/7-2/ng-agent-instance/{instance}/v1"
+        assert len(set(urls)) == 2
 
         # No cache reads were reported, so the response does not claim zero.
         assert response.usage.input_tokens_details.cached_tokens is None
@@ -1090,6 +1161,8 @@ def _sqlite_era_transcript(
             "message": {
                 "role": "assistant",
                 "responseId": "resp-2",
+                "api": "openai-completions",
+                "stopReason": "stop",
                 "usage": usage(reasoning[1]),
                 "content": [{"type": "text", "text": answer}],
             },
@@ -1272,6 +1345,26 @@ def test_local_reasoning_only_transcript_keeps_any_envelope_answer(tmp_path: Pat
         assert output[1].content[0].text == envelope_answer
 
 
+@pytest.mark.parametrize("exit_code", [0, 1, None])
+def test_local_sqlite_terminal_id_requires_successful_run(tmp_path: Path, exit_code):
+    run = _SQLiteHostRun(tmp_path)
+    terminal_ids = []
+    cli_result = (exit_code, "", "") if exit_code is not None else TimeoutError("openclaw timed out")
+    with run.stub(agent_result=cli_result):
+        output, _, _ = run.run(terminal_id_collector=terminal_ids.append)
+    assert output[-1].content[0].text == "42"
+    assert terminal_ids == (["resp-2"] if exit_code == 0 else [])
+
+
+def test_local_session_discovered_by_mtime_cannot_supply_terminal_id(tmp_path: Path):
+    run = _SQLiteHostRun(tmp_path, extra_args=["--session-key", "agent:main:main"])
+    terminal_ids = []
+    with run.stub(agent_result=(0, "", ""), exported_id="root", also_exported=["child"]):
+        output, _, _ = run.run(terminal_id_collector=terminal_ids.append)
+    assert output[-1].content[0].text == "child"
+    assert not terminal_ids
+
+
 def test_timed_out_run_reads_partial_sqlite_history_by_forced_session_id(tmp_path: Path) -> None:
     run = _SQLiteHostRun(tmp_path)
     with run.stub(agent_result=TimeoutError("openclaw timed out")):
@@ -1304,6 +1397,56 @@ def test_failed_sqlite_export_keeps_the_envelope_answer(tmp_path: Path, export_r
     assert response.usage.input_tokens == 3 and response.usage.output_tokens == 2
     assert "OpenClaw transcript export failed" in caplog.text
     assert not run.work_dir.exists()
+
+
+@pytest.mark.parametrize("version", ["2026.6.11", "2026.9.5-beta.1", "latest"])
+def test_local_max_checks_the_installer_override_before_seeding(monkeypatch, version):
+    agent = _make_agent(openclaw_version="2026.11.5")
+    monkeypatch.setenv("OPENCLAW_VERSION", version)
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post(
+            "/run",
+            json={
+                "responses_create_params": {"input": "task"},
+                "_ng_task_index": 1,
+                "_ng_rollout_index": 2,
+                "_ng_model_sampling": {"reasoning_effort": "max"},
+            },
+        )
+    assert response.status_code == 422
+    assert "max" in response.json()["detail"]
+    agent.server_client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("override", [{"command": "/other/openclaw"}, {"env": {"PATH": "/other"}}])
+def test_max_checks_the_actual_launcher_before_onboarding(tmp_path, override, monkeypatch):
+    monkeypatch.delenv("OPENCLAW_VERSION", raising=False)
+    run = _SQLiteHostRun(tmp_path, openclaw_version="2026.11.5", **override)
+    execute = AsyncMock(return_value=(0, "OpenClaw 2026.9.4 (3a9d69d)", ""))
+    with (
+        model_sampling_context(encode_model_sampling(ModelCallSampling(reasoning_effort="max"))),
+        patch.object(run.agent, "_run_exec", execute),
+        pytest.raises(HTTPException, match="2026.9.4") as error,
+    ):
+        run.run()
+    assert error.value.status_code == 422
+    execute.assert_awaited_once()
+    assert execute.await_args.args[0] == [*run.agent.config.command_parts, "--version"]
+
+
+@pytest.mark.parametrize("effort", ["low", "none", "max", None])
+@pytest.mark.parametrize("flag", [["--thinking", "medium"], ["--thinking=medium"]])
+def test_host_solver_effort_respects_positional_separator(tmp_path, effort, flag):
+    extra_args = [*flag, "--", "--thinking", "low"]
+    run = _SQLiteHostRun(tmp_path, openclaw_version="2026.11.5", thinking="high", extra_args=extra_args)
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort=effort)) if effort else None
+    with model_sampling_context(sampling), run.stub(agent_result=(0, '{"payloads":[{"text":"42"}]}', "")):
+        run.run()
+    options = run.agent_cmd[: run.agent_cmd.index("--")]
+    expected = ["--thinking", "off" if effort == "none" else effort] if effort else flag
+    assert options[-len(expected) :] == expected
+    assert run.agent_cmd[run.agent_cmd.index("--") :] == ["--", "--thinking", "low"]
+    assert run.agent.config.extra_args == extra_args
 
 
 @pytest.mark.parametrize(

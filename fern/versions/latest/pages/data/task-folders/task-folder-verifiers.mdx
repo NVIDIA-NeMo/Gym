@@ -19,7 +19,8 @@ In the default shared mode, the server does this in the agent's sandbox:
    image's `/tests`.
 3. Uploads `tests/` to `/tests` and makes `test.sh` executable.
 4. Writes the agent's transcript to `/logs/agent/trajectory.json` in
-   [ATIF v1.7](/main/reference/atif-export), the format Harbor's verifiers read. The oracle gets one too, though
+   [ATIF v1.7](/main/reference/atif-export), the format Harbor's verifiers read. The images in the transcript are
+   files in `/logs/agent/trajectory-images/`, and its image parts name them. The oracle gets a transcript too, though
    Harbor's oracle writes none, so a verifier that reads it works when the oracle validates the task. Beside it,
    the oracle leaves `oracle.txt`, the output of `solve.sh`, and, when `solve.sh` exits non-zero, `exit-code.txt`
    with the exit code.
@@ -54,7 +55,10 @@ Two tasks of one dataset may write different keys. Gym pads no missing key and r
 | An empty or malformed file, a value that is not a finite number, or components with no finite sum | 0 | `harbor:invalid_reward` |
 | `test.sh` runs past `timeout_sec` (times the dataset's `timeout_multiplier`) without writing a reward | 0 | `harbor:verifier_timeout` |
 
-These rows count in the score, and a valid reward written before a timeout still stands. The first two rows have
+These rows count in the score, and a valid reward written before a timeout still stands. A single-turn task's
+`harbor:verifier_timeout` row also records `failure_outcome_action: count_as_zero` with the shared classification of a
+verification-stage failure (`failure_outcome_attribution: evaluation`), so `gym eval inspect` counts it toward the
+evaluation-side failure rate rather than as a failure of unknown cause. The first two rows have
 one exception: a separately run `test.sh` that exits 75 without a valid reward is masked, see below. Other
 failures, such as a lost sandbox or a reward that could not be copied out, set `mask_sample`: the rollout stays in
 `rollouts.jsonl` but is left out of the score.

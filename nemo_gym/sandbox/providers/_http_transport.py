@@ -4,6 +4,7 @@
 
 import asyncio
 import logging
+import ssl
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
@@ -78,7 +79,7 @@ class GymAiohttpTransport(httpx.AsyncBaseTransport):
     def __init__(
         self,
         *,
-        verify: bool = True,
+        verify: bool | ssl.SSLContext = True,
         proxy: httpx.Proxy | None = None,
         raise_on_rate_limit: bool = False,
     ) -> None:

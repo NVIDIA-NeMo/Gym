@@ -3,7 +3,7 @@
 """The in-sandbox runner: how a run ends, the supervisor's stop, and task MCP servers.
 
 The runner needs only the standard library to start; mini-SWE itself is imported from the sandbox runtime. Tests that
-run real mini-SWE 2.4.6 need that runtime's interpreter in ``MINI_SWE_RUNTIME_PYTHON``, a venv built from
+run real mini-SWE 3.1.0 need that runtime's interpreter in ``MINI_SWE_RUNTIME_PYTHON``, a venv built from
 ``runtime/requirements.in`` with ``-c runtime/requirements.txt --override runtime/overrides.txt``; conftest.py builds
 one when ``uv`` is on PATH.
 """
@@ -21,14 +21,16 @@ from pathlib import Path
 
 import pytest
 
+from nemo_gym.config import ModelServerRef
+from nemo_gym.trajectory import AgentInvocation, ContextCompactionObservation
 from responses_api_agents.mini_swe_agent import sandbox_runner
-from responses_api_agents.mini_swe_agent.trajectory import project
+from responses_api_agents.mini_swe_agent.trajectory import observation_records, project
 
 
 RUNNER = Path(sandbox_runner.__file__)
 RUNTIME_PYTHON = os.environ.get("MINI_SWE_RUNTIME_PYTHON")
 needs_runtime = pytest.mark.skipif(
-    not RUNTIME_PYTHON, reason="set MINI_SWE_RUNTIME_PYTHON to a mini-SWE 2.4.6 runtime"
+    not RUNTIME_PYTHON, reason="set MINI_SWE_RUNTIME_PYTHON to a mini-SWE 3.1.0 runtime"
 )
 HARNESS_VARIABLES = (
     "MSWEA_GLOBAL_CONFIG_DIR",
@@ -227,21 +229,23 @@ def test_main_removes_the_staged_input_before_the_run(tmp_path, monkeypatch) -> 
     assert seen == [False]
 
 
-# -- real mini-SWE 2.4.6 ---------------------------------------------------------------------------------------------
+# -- real mini-SWE 3.1.0 ---------------------------------------------------------------------------------------------
 
 
 class ScriptedModel(ThreadingHTTPServer):
     """A Responses API endpoint that answers with scripted bash calls and records each request."""
 
-    def __init__(self, commands: list[str], *, hang_after: int | None = None):
+    def __init__(self, commands: list[str], *, hang_after: int | None = None, token_capture: bool = False):
         self.commands = list(commands)
         self.requests: list[dict] = []
         self.hang_after = hang_after
+        self.token_capture = token_capture
         super().__init__(("127.0.0.1", 0), _ScriptedHandler)
 
     @property
     def base_url(self) -> str:
-        return f"http://127.0.0.1:{self.server_address[1]}/ng-rollout/rollout-7/v1"
+        capture = "/training-token-capture" if self.token_capture else ""
+        return f"http://127.0.0.1:{self.server_address[1]}/ng-rollout/rollout-7{capture}/v1"
 
 
 class _ScriptedHandler(BaseHTTPRequestHandler):
@@ -283,6 +287,16 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
                 "total_tokens": 5,
             },
         }
+        if body.get("tool_choice") == "none":
+            response["output"] = [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "id": f"msg_{index}",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": command, "annotations": []}],
+                }
+            ]
         data = json.dumps(response).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
@@ -306,7 +320,9 @@ def scripted_model():
         server.shutdown()
 
 
-def stage_run(tmp_path: Path, model: ScriptedModel, *, command_timeout: int = 30) -> tuple[Path, Path, Path]:
+def stage_run(
+    tmp_path: Path, model: ScriptedModel, *, command_timeout: int = 30, context_window: int = 8192
+) -> tuple[Path, Path, Path]:
     session_dir, workdir, home = tmp_path / "session", tmp_path / "task", tmp_path / "home"
     for directory in (session_dir, workdir, home):
         directory.mkdir()
@@ -319,6 +335,7 @@ def stage_run(tmp_path: Path, model: ScriptedModel, *, command_timeout: int = 30
             "model": {
                 "model_class": "litellm_response",
                 "model_name": "openai/served-model",
+                "context_window": context_window,
                 "cost_tracking": "ignore_errors",
                 "model_kwargs": {
                     "api_base": model.base_url,
@@ -326,6 +343,7 @@ def stage_run(tmp_path: Path, model: ScriptedModel, *, command_timeout: int = 30
                     "timeout": 60,
                     "max_retries": 0,
                     "temperature": 0.3,
+                    "tool_choice": "required",
                     "extra_headers": {"x-session-id": "rollout-7"},
                     "extra_body": {"max_output_tokens": 8},
                 },
@@ -387,6 +405,84 @@ def test_real_mini_swe_runs_the_task_through_the_rollout_url_and_submits(tmp_pat
     saved = (session_dir / "trajectory.json").read_text()
     assert model.base_url not in saved and "rollout-7" not in saved
     assert {"api_base", "api_key", "extra_headers"}.isdisjoint(trajectory["info"]["config"]["model"]["model_kwargs"])
+
+
+@needs_runtime
+def test_real_mini_swe_runs_commands_in_the_root_directory(tmp_path, scripted_model) -> None:
+    model = scripted_model(["pwd", "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"])
+    session_dir, workdir, home = stage_run(tmp_path, model)
+    staged = json.loads((session_dir / "input.json").read_text())
+    staged["config"]["environment"]["cwd"] = "/"
+    (session_dir / "input.json").write_text(json.dumps(staged))
+
+    process = launch(session_dir, workdir, home)
+    log, _ = process.communicate(timeout=120)
+
+    assert process.returncode == 0, log.decode()
+    trajectory = json.loads((session_dir / "trajectory.json").read_text())
+    assert trajectory["info"]["exit_status"] == "Submitted"
+    observation = next(m for m in trajectory["messages"] if m.get("type") == "function_call_output")
+    assert observation["extra"]["raw_output"] == "/\n"
+
+
+@needs_runtime
+@pytest.mark.parametrize("text", ["progress so far", ""])
+def test_compaction_routes_and_accounts_for_the_summary(tmp_path, scripted_model, text: str) -> None:
+    model = scripted_model(
+        ["printf '%03600d' 1", text, "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"], token_capture=True
+    )
+    # The command observation adds about 900 estimated tokens to the reported five.
+    session_dir, workdir, home = stage_run(tmp_path, model, context_window=1000)
+
+    process = launch(session_dir, workdir, home)
+    log, _ = process.communicate(timeout=120)
+    assert process.returncode == 0, log.decode(errors="replace")
+    trajectory = json.loads((session_dir / "trajectory.json").read_text())
+    assert trajectory["info"]["mini_version"] == "3.1.0"
+    assert trajectory["info"]["context"]["n_compactions"] == int(bool(text))
+    assert trajectory["info"]["exit_status"] == "Submitted"
+    assert all(r["path"] == "/ng-rollout/rollout-7/training-token-capture/v1/responses" for r in model.requests)
+    assert all(r["headers"]["x-session-id"] == "rollout-7" for r in model.requests)
+    first, summary, resumed = [r["body"] for r in model.requests]
+    assert [r["tool_choice"] for r in (first, summary, resumed)] == ["required", "none", "required"]
+    assert all("context_window" not in r and r["max_output_tokens"] == 8 for r in (first, summary, resumed))
+    assert summary["input"][-2]["call_id"] == "call_0"
+    assert resumed["input"][:2] == first["input"]
+    if text:
+        assert len(resumed["input"]) == 3 and text in resumed["input"][-1]["content"]
+    else:
+        assert resumed["input"] == summary["input"][:-1]
+
+    projection = project(trajectory, [])
+    assert projection.usage.total_tokens == 15
+    assert [entry["input"] for entry in projection.history] == [r["body"]["input"] for r in model.requests]
+    assert [item.call_id for item in projection.output()] == ["call_0", "call_0", "call_2", "call_2"]
+    invocation = AgentInvocation(invocation_id="rollout-7")
+    records, gaps = observation_records(
+        projection,
+        invocation=invocation,
+        model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+        sandbox_id="task",
+        stopped=None,
+    )
+    assert not gaps
+    assert [ref.response_id for ref in invocation.model_calls] == ["resp_0", "resp_1", "resp_2"]
+    [event] = [r for r in records if isinstance(r, ContextCompactionObservation)]
+    assert (event.trigger, event.outcome, event.summary) == (
+        "automatic",
+        "completed" if text else "failed",
+        text or None,
+    )
+    assert event.before_model_call == invocation.model_calls[0]
+    assert event.model_calls == [invocation.model_calls[1]]
+    assert event.after_model_call == invocation.model_calls[2]
+    tools = [r for r in records if r.kind == "tool_call"]
+    assert [tool.tool_call_id for tool in tools] == ["call_0", "call_2"]
+    assert [tool.model_call_ref for tool in tools] == invocation.model_calls[::2]
+    assert [item.call_id for item in invocation.conversation if item.type == "function_call_output"] == [
+        "call_0",
+        "call_2",
+    ]
 
 
 @needs_runtime

@@ -6,7 +6,8 @@ description: "Run NOOA with GDPval's existing sandbox sessions, task tools, and 
 The [NOOA recipe](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/gdpval/nooa.yaml)
 uses GDPval's existing environment server, collection driver, resources server, and grading configuration.
 It selects `benchmarks/gdpval/prompts/nooa.yaml`, the harness-neutral prompt plus one sentence that tells the
-model to submit with `await self.finish(...)` before `return_result`, and runs NOOA inside the resources-owned sandbox.
+model to submit with `await self.task_tools.finish(...)` before `return_result`, and runs NOOA inside the
+resources-owned sandbox.
 
 Use GDPval's existing prerequisites: an image built from
 [the GDPval Dockerfile](https://github.com/NVIDIA-NeMo/Gym/blob/main/resources_servers/gdpval/containers/Dockerfile),
@@ -39,6 +40,7 @@ gym eval run \
 ```
 
 The existing direct task tools are available to NOOA: `finish(reason, paths)`, `abandon_task_finish`,
-`web_search`, and `fetch_web_page`. `finish` validates and records a submission but does not terminate
+`web_search`, and `fetch_web_page`. NOOA calls each from its Python cell as
+`await self.task_tools.<tool>(...)`. `finish` validates and records a submission but does not terminate
 NOOA; the agent must still return its native `TaskResult`. GDPval's existing missing-finish fallback and
 grading behavior remain in effect.

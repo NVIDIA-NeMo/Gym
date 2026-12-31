@@ -11,12 +11,15 @@ config_paths:
 
 environment_routing_mode: taskset
 environment_server_routes:
-  "swebench:multimodal": swebench_multimodal_pi
+  "swebench/multimodal": swebench_multimodal_pi
 
 swebench_multimodal_pi_resources_server:
   _inherit_from: swebench_resources_server
   resources_servers:
     swebench:
+      # Some test suites download files while they run (p5.js, react-pdf, Chart.js, Carbon), as the upstream harness
+      # allows; the agent's sandbox stays on the provider's rule.
+      verification_network_mode: public
       allowed_agents: [pi_agent]
       num_workers: 1
       sandbox_config:
@@ -26,7 +29,7 @@ swebench_multimodal_pi_resources_server:
       datasets:
         - name: swebench_multimodal
           type: benchmark
-          taskset: "swebench:multimodal"
+          taskset: "swebench/multimodal"
           jsonl_fpath: benchmarks/swebench/data/swebench_multimodal_benchmark.jsonl
           prepare_script: benchmarks/swebench/multimodal/prepare.py
           num_repeats: 3

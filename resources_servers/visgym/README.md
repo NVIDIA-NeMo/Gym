@@ -272,13 +272,17 @@ image processing and gprof2dot for provider imports through the existing
 `scripts/component-lock-policy.json` exception mechanism.
 
 The dependency points to
-[the packaging fork](https://github.com/aroshanghias-nvd/VisGym/commit/33f996cda320db5f127b1e2a858c5653bebc90fc),
-commit `33f996cda320db5f127b1e2a858c5653bebc90fc`, based on upstream VisGym
-`927271d107ad0196ad6aa597095ca57d01c6ddbb`. Its only change removes three
+[the VisGym fork](https://github.com/aroshanghias-nvd/VisGym/commit/ec7d7461fac435f24fec3f094974ffa1b3466ba7),
+commit `ec7d7461fac435f24fec3f094974ffa1b3466ba7`, based on upstream VisGym
+`927271d107ad0196ad6aa597095ca57d01c6ddbb`. The fork removes three
 redundant extra aliases from `pyproject.toml`: `classic_control`, `mujoco_py`,
 and `toy_text`. Their normalized names and dependency arrays already exist
-under hyphenated keys. This fixes uv's duplicate-extra parser error without
-changing provider Python code, assets, sampling or scoring.
+under hyphenated keys. This fixes uv's duplicate-extra parser error.
+
+The fork also fixes the 3D cube reference solver. It emits actions the parser
+can read and applies rotations in the order required by the object or world
+frame. The agent does not call this helper during gameplay. Assets, sampling
+and scoring are unchanged.
 
 No VisGym wheel is bundled in Gym. A clean installation fetches the pinned Git
 commit and builds it through uv; it requires GitHub and package-index access or
@@ -289,7 +293,7 @@ lacks VisGym's environments.
 
 The fork preserves upstream LICENSE, NOTICE and package license declarations
 unchanged. The MIT metadata versus Apache-2.0 root-license discrepancy remains
-an upstream clarification item; this packaging repair does not choose or
+an upstream clarification item. The fork does not choose or
 rewrite licensing terms. Gym's `ATTRIBUTIONS.md` records the external dependency,
 and the original Gymnasium v1.1.1 MIT notice remains in
 `vendor_licenses/gymnasium-v1.1.1-LICENSE` for attribution.

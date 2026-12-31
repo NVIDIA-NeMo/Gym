@@ -33,6 +33,7 @@ from nemo_gym.config.global_config import GlobalConfigDictParser
 from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.environment.assets import asset_config_path
 from nemo_gym.sandbox.access import SandboxAccess
+from nemo_gym.sandbox.borrowing import BorrowedSandbox
 from nemo_gym.sandbox.providers.base import (
     SandboxCapabilities,
     SandboxExecResult,
@@ -42,7 +43,6 @@ from nemo_gym.sandbox.providers.base import (
 )
 from nemo_gym.server_runtime.base_resources_server import NG_SANDBOX_ACCESS_KEY
 from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes
-from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox
 from nemo_gym.server_runtime.tool_access import DirectHTTPToolAccess
 from nemo_gym.server_runtime.tool_sidecar import TOOL_HOST_READY_PATH, TOOL_STATE_IMPORTED_HEADER
 from responses_api_agents.simple_agent.app import SimpleAgent, SimpleAgentConfig

@@ -4,15 +4,18 @@
 profile derived from the run's saved submission config: the run's own judge and verifier servers, no policy service,
 one node of a CPU partition, a bounded walltime."""
 
+import re
 from pathlib import Path
 
 import pytest
+from omegaconf import OmegaConf
 
 from nemo_gym.orchestration.api import SubmitConfig
 from nemo_gym.orchestration.executors.slurm.judge_profile import (
     CPU_PLACEMENT_UNUSED,
     CPU_PROFILE,
     DEFAULT_JUDGE_WALLTIME,
+    DROPPED_POOL_HOST,
     JUDGE_POOL_NAME,
     SERVED_JUDGE_PROFILE,
     JudgeProfileUnsupported,
@@ -24,7 +27,10 @@ from nemo_gym.orchestration.executors.slurm.judge_profile import (
     served_judge_placement,
     served_judge_profile,
 )
-from nemo_gym.orchestration.executors.slurm.script import build_sbatch_script
+from nemo_gym.orchestration.executors.slurm.script import (
+    build_sbatch_script,
+    exported_pool_node_vars,
+)
 
 
 def model_served(
@@ -219,6 +225,15 @@ def test_the_served_judge_job_starts_the_judge_service_and_never_the_policy(tmp_
     assert "gym eval run" not in script
 
 
+def test_the_served_judge_job_gives_only_the_dropped_policy_pool_a_placeholder_host(tmp_path) -> None:
+    config = served_judge(tmp_path)
+    profile = served_judge_profile(config, "cluster", {"max_time_s": None})
+    command = "gym eval reverify +policy_base_url=http://${oc.env:GYM_POOL_POLICY_NODE_0}:8000/v1 +j=${oc.env:GYM_POOL_JUDGE_NODES}"
+    job = judge_job_config(config, "cluster", "bench", profile, command)
+    # The judge pool is allocated and exported by the script; only the policy pool is dropped.
+    assert job.driver.env == {"GYM_POOL_POLICY_NODE_0": DROPPED_POOL_HOST, **config.driver.env}
+
+
 @pytest.mark.parametrize(
     "wildguard",
     [
@@ -301,6 +316,69 @@ def test_the_judge_job_runs_the_reverify_command_on_one_cpu_node_without_any_ser
     assert "--qos" not in script and "--gres" not in script
     assert "vllm serve" not in script and "gym eval run" not in script and "afternotok" not in script
     assert command in script
+
+
+def test_run_arguments_that_name_the_dropped_policy_pool_still_compose_on_the_cpu_node(tmp_path, monkeypatch) -> None:
+    config = model_served(tmp_path, pools={"gpu": {"partition": "gpu", "nodes": 2, "gpus_per_node": 8}})
+    profile = judge_execution_profile(
+        config, "cluster", "cpu", "--judge-partition", {"max_time": "8:00:00", "max_time_s": 28800, "error": None}
+    )
+    urls = "[http://${oc.env:GYM_POOL_GPU_NODE_0}:8000/v1,http://${oc.env:GYM_POOL_GPU_NODE_1}:8000/v1]"
+    command = (
+        f"gym eval reverify '+policy_model.responses_api_models.vllm_model.base_url={urls}' "
+        f"'+policy_base_url={urls}' '+hosts=${{oc.env:GYM_POOL_GPU_NODES}}'"
+    )
+    job = judge_job_config(config, "cluster", "bench", profile, command)
+    assert job.driver.env == {
+        "GYM_POOL_GPU_NODE_0": DROPPED_POOL_HOST,
+        "GYM_POOL_GPU_NODE_1": DROPPED_POOL_HOST,
+        "GYM_POOL_GPU_NODES": DROPPED_POOL_HOST,
+        **config.driver.env,
+    }
+    # The driver's step env carries the placeholders, like the run's other driver env.
+    script = build_sbatch_script(job, "bench", job.driver.benchmarks["bench"], job.compute["cluster"], Path("/j/b"))
+    assert f"GYM_POOL_GPU_NODE_0={DROPPED_POOL_HOST}" in script
+    assert f"GYM_POOL_GPU_NODE_1={DROPPED_POOL_HOST}" in script
+    # With the driver's env, the policy base_url resolves to the placeholder host instead of raising on an unset name.
+    for name, value in job.driver.env.items():
+        monkeypatch.setenv(name, value)
+    resolved = OmegaConf.to_container(OmegaConf.create({"base_url": urls.strip("[]").split(",")}), resolve=True)
+    assert resolved == {"base_url": [f"http://{DROPPED_POOL_HOST}:8000/v1"] * 2}
+
+
+def test_an_explicit_driver_env_value_wins_over_the_dropped_pool_host(tmp_path) -> None:
+    config = model_served(tmp_path)
+    config = config.model_copy(
+        update={"driver": config.driver.model_copy(update={"env": {"GYM_POOL_GPU_NODE_0": "kept-host"}})}
+    )
+    profile = judge_execution_profile(config, "cluster", "cpu", "--judge-partition", {"max_time_s": None})
+    job = judge_job_config(config, "cluster", "bench", profile, "gym eval reverify +u=${oc.env:GYM_POOL_GPU_NODE_0}")
+    assert job.driver.env == {"GYM_POOL_GPU_NODE_0": "kept-host"}
+
+
+def test_a_policy_pool_named_like_the_cpu_judge_pool_is_still_bound(tmp_path) -> None:
+    # What decides is what the judge job's own script exports, not the pool names: the CPU profile exports none.
+    config = model_served(
+        tmp_path,
+        pools={JUDGE_POOL_NAME: {"partition": "gpu", "nodes": 1, "gpus_per_node": 8}},
+        services={"policy": {"type": "vllm", "container": "v", "model": "org/model", "node_pool": JUDGE_POOL_NAME}},
+    )
+    profile = judge_execution_profile(config, "cluster", "cpu", "--judge-partition", {"max_time_s": None})
+    job = judge_job_config(config, "cluster", "bench", profile, "gym eval reverify +u=${oc.env:GYM_POOL_JUDGE_NODES}")
+    assert job.driver.env["GYM_POOL_JUDGE_NODES"] == DROPPED_POOL_HOST
+    assert "export GYM_POOL_JUDGE_NODES" not in build_sbatch_script(
+        job, "bench", job.driver.benchmarks["bench"], job.compute["cluster"], Path("/jobs/bench")
+    )
+
+
+def test_the_exported_pool_variables_are_the_ones_the_batch_script_exports(tmp_path) -> None:
+    config = model_served(tmp_path, pools={"gpu": {"partition": "gpu", "nodes": 2, "gpus_per_node": 8}})
+    config.services["policy"].server_per_node = True
+    compute = config.compute["cluster"]
+    script = build_sbatch_script(config, "bench", config.driver.benchmarks["bench"], compute, Path("/jobs/bench"))
+    exported = set(re.findall(r"^export (GYM_POOL_\w+)=", script, flags=re.MULTILINE))
+    assert exported_pool_node_vars(config, compute) == exported
+    assert exported == {"GYM_POOL_GPU_NODES", "GYM_POOL_GPU_NODE_0", "GYM_POOL_GPU_NODE_1"}
 
 
 def test_a_repinned_judge_job_runs_the_launcher_revision(tmp_path) -> None:

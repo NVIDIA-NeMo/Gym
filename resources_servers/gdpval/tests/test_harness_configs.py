@@ -10,6 +10,7 @@ from omegaconf import OmegaConf
 from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.environment import BenchmarkConfig
 from responses_api_agents.codex_agent.app import CodexAgentConfig
+from responses_api_agents.hermes_agent.app import HermesAgentConfig
 from responses_api_agents.openclaw_agent.app import OpenClawAgentConfig
 from responses_api_agents.opencode_agent.app import OpenCodeAgentConfig
 from responses_api_agents.pi_agent.app import PiAgentConfig
@@ -22,6 +23,37 @@ _HARNESS_CONFIGS = {
     "codex": CodexAgentConfig,
     "opencode": OpenCodeAgentConfig,
     "openclaw": OpenClawAgentConfig,
+    "hermes": HermesAgentConfig,
+}
+# GDPVal's time limit per task, in seconds.
+_TIME_LIMIT_SECONDS = 12600
+# The setting that stops each preset's run (<preset>.yaml): agent instance, agent type and field.
+_TIME_LIMIT_FIELDS = {
+    "config": ("gdpval_stirrup_agent", "stirrup_agent", "sandbox_runner_timeout_seconds"),
+    # atom.yaml loads nooa.yaml and swaps only the agent class, so it keeps NOOA's limit.
+    "atom": ("gdpval_nooa_agent", "nooa_agent", "timeout"),
+    "codex": ("gdpval_codex_agent", "codex_agent", "timeout"),
+    "hermes": ("gdpval_hermes_agent", "hermes_agent", "sandbox_runner_timeout_seconds"),
+    "nooa": ("gdpval_nooa_agent", "nooa_agent", "timeout"),
+    "openclaw": ("gdpval_openclaw_agent", "openclaw_agent", "timeout"),
+    "opencode": ("gdpval_opencode_agent", "opencode_agent", "timeout"),
+    "openhands": ("gdpval_openhands_agent", "openhands_agent", "timeout"),
+    "pi": ("gdpval_pi_agent", "pi_agent", "timeout"),
+}
+# The policy model a NOOA run declares (nooa.yaml leaves it unset), so that nooa.yaml and atom.yaml resolve.
+_NOOA_POLICY = {
+    "gdpval_nooa_agent": {
+        "responses_api_agents": {
+            "nooa_agent": {
+                "context_window": 262144,
+                "max_output_tokens": 32768,
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "reasoning_effort": "high",
+                "media_inputs": [],
+            }
+        }
+    }
 }
 
 
@@ -31,8 +63,10 @@ def _opensandbox_env(monkeypatch):
     monkeypatch.setenv("OPENSANDBOX_API_KEY", "test-key")
 
 
-def _resolve(path: Path) -> dict:
-    initial = OmegaConf.merge(OmegaConf.load(path), GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT)
+def _resolve(path: Path, overrides: dict | None = None) -> dict:
+    initial = OmegaConf.merge(
+        OmegaConf.load(path), GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT, overrides or {}
+    )
     config = GlobalConfigDictParser().parse_no_environment(initial_global_config_dict=initial)
     return OmegaConf.to_container(config, resolve=True)
 
@@ -53,7 +87,8 @@ def test_harness_replaces_stirrup_and_reaches_the_task_tools_over_mcp(harness):
     assert agents == [benchmark.agent_name]
     # gym env start and gym env prefetch read the first key of every top-level mapping.
     assert all(value for value in config.values() if isinstance(value, dict))
-    assert agent["timeout"] < environment["default_episode_timeout_seconds"]
+    _, _, timeout_field = _TIME_LIMIT_FIELDS[harness]
+    assert agent[timeout_field] < environment["default_episode_timeout_seconds"]
     # Every session is rejected when one model call may use more tokens than the window holds.
     if "max_output_tokens" in agent and "context_window" in agent:
         assert agent["max_output_tokens"] <= agent["context_window"]
@@ -86,3 +121,16 @@ def test_harness_replaces_stirrup_and_reaches_the_task_tools_over_mcp(harness):
             }
         }
     }
+
+
+def test_every_preset_gives_a_task_the_same_time_limit():
+    # Every preset runs the `gdpval` taskset, and only the harness may differ between them, so each stops a task at
+    # the same limit and their scores stay comparable.
+    presets = {path.stem for path in _BENCHMARK_DIR.glob("*.yaml")} - {"manifest"}
+    assert presets == _TIME_LIMIT_FIELDS.keys()
+    for preset, (instance, agent_type, field) in _TIME_LIMIT_FIELDS.items():
+        config = _resolve(_BENCHMARK_DIR / f"{preset}.yaml", _NOOA_POLICY if preset in ("nooa", "atom") else None)
+        assert config[instance]["responses_api_agents"][agent_type][field] == _TIME_LIMIT_SECONDS, preset
+        # The episode bound also covers the install before the run and the judging after it.
+        environment = config["gdpval_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
+        assert environment["default_episode_timeout_seconds"] == 18000, preset

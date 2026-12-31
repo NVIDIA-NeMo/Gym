@@ -81,12 +81,22 @@ gym eval run --no-serve --agent prefix_pass_k_agent_deepswe \
 | `prefix_pass_k_agent_deepswe` | DeepSWE | `policy_model_deepswe` (`deepswe.yaml`) | function calling |
 | `prefix_pass_k_agent_pro` | Pro | `policy_model_pro` (`pro.yaml`) | backticks |
 
+Each arm's agent runs in agent sessions behind its own Environment Server,
+`<agent>_environment_server` (`single_agent_turn_legacy`): the resources server
+starts the task sandbox at seed and the Environment Server lends it to the agent
+with the row's prefix, then verifies and closes the episode. `gym eval run
+--agent <agent>` reaches the agent through it. The row builders write each row's
+prefix (its replayed steps) to its own file beside the rows,
+`data/prefix_pass_k_<benchmark>_benchmark_prefixes/row-<n>.json`, and name it in
+the row's `agent_context`; the row keeps the rest of its `prefix_pass_k` block.
+
 To compare several checkpoints on one stack, add an arm per checkpoint in your
 own overlay config and pass it as another `--config`: a model server that
-copies the generic one with a different endpoint, and an agent bound to it.
-Define the agent with `_inherit_from: prefix_pass_k_agent` and the same
-settings as the generic agent -- `_copy` of an agent that itself inherits does
-not re-apply the inheritance.
+copies the generic one with a different endpoint, an agent bound to it, and an
+Environment Server for that agent (the arm's `<agent>_environment_server` block
+with `agent_server.name` set to your agent). Define the agent with
+`_inherit_from: prefix_pass_k_agent` and the same settings as the generic agent
+-- `_copy` of an agent that itself inherits does not re-apply the inheritance.
 
 ```yaml
 policy_model_mine:
@@ -121,18 +131,18 @@ gym env start ... +prefix_pass_k_agent_verified.responses_api_agents.prefix_pass
 | DeepSWE | **119/119** | **0/119** |
 | AutomationBench | **100/100** (replay 1..N) | **0/100** |
 
-Each rollout also reports:
+Each rollout also reports, in `response.metadata.prefix_pass_k` (one JSON string):
 
 - `prefix_observations_identical / prefix_observations_compared` (function
   calling): the fraction of replayed prefix observations byte-identical to the
   captured ones. Timings, dates and file ordering differ legitimately; a low
   rate means the replay environment is off.
 - `exec_errors`: commands the sandbox failed to run at all (e.g. a connection
-  reset). Not program output, and not retryable -- the command may already
-  have run -- so the first one aborts the attempt, and the sample comes back
-  with `mask_sample: true`, `reward: 0` and a `failure_kind`
-  (`transport_peer_drop` for a reset): excluded from pass@k, not scored as a
-  failure. Re-run masked samples to fill the row back up to K.
+  reset). Not program output, and not resent -- the command may already have
+  run -- so the first one fails the turn with its `failure_kind`
+  (`transport_peer_drop` for a reset), and the Environment Server dispatches the
+  episode again instead of scoring it: the row still reaches K, and no sample is
+  scored on a state the candidate did not make.
 - `unparsed_forwards`, `truncated_forwards`, `context_overflow`, `submitted`.
 
 ## Fidelity to the reference harness
@@ -470,9 +480,33 @@ K=8 and K=32; do not compare arms run at different K.
 ## Data
 
 Rows are not committed (`benchmarks/.gitignore` excludes `*.jsonl`) -- rebuild
-them with the prepare scripts. Each row carries its benchmark's schema plus the
-block below; an AutomationBench row names a file that holds it instead
-(`agent_context`, under `data/automationbench_prefixes/`, also not committed):
+them with the prepare scripts. Rows built before the SWE arms moved to agent
+sessions carry their prefix inline and must be rebuilt. The full
+`prefix_pass_k` block below lives in a prefix file, one per row, that the row
+names in its `agent_context` (prefixes run to over 1 MB, past agent_context's
+inline limit); the agent reads it at seed from its `agent_context_root`. None of
+these files are committed.
+
+- **SWE rows** (Verified, DeepSWE, Pro) keep the block without its replayed
+  steps (`prefix`, `target`, `suffix`), so a row still names its trial and
+  decisive turn. The prefix file sits in a directory per output, named relative
+  to the rows' directory, which is every SWE arm's `agent_context_root`
+  (`benchmarks/prefix_pass_k/data`):
+
+  ```
+  prefix_pass_k: {batch, trial, task_id, target_turn, n_prefix_turns, ...}
+  agent_context:
+    agent:
+      artifacts:
+        prefix_pass_k:
+          path: prefix_pass_k_deepswe_benchmark_prefixes/row-0000.json
+  ```
+
+- **AutomationBench rows** carry no `prefix_pass_k` block at all, and name
+  `task-<task_idx>.json` under `data/automationbench_prefixes/`, that arm's
+  `agent_context_root`.
+
+The prefix file's block:
 
 ```
 prefix_pass_k:

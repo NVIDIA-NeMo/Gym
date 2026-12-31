@@ -239,7 +239,10 @@ async def test_seed_observation_failure_closes_without_publishing_state(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_partial_seed_close_failure_stays_reserved_for_abort_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("close_flags", [{"discard_reward": True}, {"horizon_terminated": True}, {}])
+async def test_partial_seed_close_failure_stays_reserved_for_retry(
+    monkeypatch: pytest.MonkeyPatch, close_flags
+) -> None:
     class FailOnceCloseEnv(StubGymVEnv):
         def __init__(self) -> None:
             super().__init__()
@@ -272,7 +275,7 @@ async def test_partial_seed_close_failure_stays_reserved_for_abort_retry(monkeyp
 
     closed = await server.close(
         _request(),
-        GymVCloseRequest(env_id=env_id, discard_reward=True),
+        GymVCloseRequest(env_id=env_id, **close_flags),
     )
 
     assert closed.success is True

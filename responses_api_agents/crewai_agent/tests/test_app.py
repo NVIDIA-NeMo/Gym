@@ -24,7 +24,6 @@ from nemo_gym.agents import (
     AgentCloseSessionRequest,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
-    SandboxPythonRuntime,
 )
 from nemo_gym.agents.utils.supervisor_client import EXPIRE_REQUEST_FILE
 from nemo_gym.client import ServerClient
@@ -34,6 +33,7 @@ from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
     SandboxAccess,
+    SandboxPythonRuntime,
     SandboxSpec,
 )
 from nemo_gym.server_runtime import BaseRunRequest, DirectHTTPToolAccess

@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import shutil
 import sqlite3
 import subprocess
@@ -27,7 +28,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
@@ -39,11 +40,12 @@ from nemo_gym.agents import (
     HarnessFixture,
     HarnessPauseResult,
     LaunchFinished,
+    RolloutStopRequest,
     SandboxSession,
     check_harness_checkpointing,
 )
 from nemo_gym.client import ServerClient
-from nemo_gym.config import ModelServerRef
+from nemo_gym.config import HarnessBuild, ModelServerRef
 from nemo_gym.core import (
     EpisodeId,
     NeMoGymResponse,
@@ -817,7 +819,7 @@ async def _relaunch_after_a_stop(monkeypatch: pytest.MonkeyPatch, conversation: 
     async def execute(payload: dict, **_: Any) -> None:
         launched.append(payload)
 
-    session = SimpleNamespace(cleanup=None, session_dir="/s/launch-2")
+    session = SimpleNamespace(cleanup=None, session_dir="/s/launch-2", expire_reason=None, expire_completed=False)
     state = SimpleNamespace(
         launch_count=1,
         harness_session_id="ses_old",
@@ -829,6 +831,7 @@ async def _relaunch_after_a_stop(monkeypatch: pytest.MonkeyPatch, conversation: 
         interrupted_tool_call_ids=[],
         reprompted_conversation=False,
         adoption=None,
+        rollout_stop=None,
         session=session,
         persistent_directory="/s",
         runtime="/rt",
@@ -1455,6 +1458,84 @@ async def _restore(agent: OpenCodeAgent, saved: dict, *, attempt: int = 2) -> Op
     return agent._session_records["s"].state
 
 
+@pytest.fixture
+def source_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> OpenCodeFixture:
+    if platform.machine() != "x86_64" or platform.libc_ver()[0] != "glibc":
+        pytest.skip("OpenCode source build target")
+    return OpenCodeFixture(tmp_path, monkeypatch)
+
+
+def _source_agent(fixture: OpenCodeFixture, revision: str) -> OpenCodeAgent:
+    """The builds report the same version but answer the task differently."""
+    binary = fixture.tmp_path / f"build-{revision}"
+    binary.write_text(_fake_opencode(fixture.control).replace('"done"', f'"done-{revision}"'))
+    build = HarnessBuild(
+        repo="https://github.com/example/opencode",
+        commit=revision * 40,
+        version=OPENCODE_VERSION,
+        path=str(binary),
+        sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+    )
+    agent = fixture.make_agent({})
+    agent.config = OpenCodeAgentConfig.model_validate(
+        agent.config.model_dump(exclude={"sandbox_executable_path", "sandbox_executable_sha256"})
+        | {"opencode_repo": build.repo, "opencode_version": build.commit, "harness_build": build}
+    )
+    return agent
+
+
+async def test_same_version_commits_run_their_own_executables_in_one_sandbox(source_fixture: OpenCodeFixture) -> None:
+    source_fixture.finish()
+    body = AgentSeedSessionRequest.model_validate(source_fixture.seed("s", 1))
+    close = AgentCloseSessionRequest(agent_session_id="s", episode_id=body.episode_id)
+    for index, revision in enumerate(("a", "b", "a")):
+        agent = _source_agent(source_fixture, revision)
+        if index == 2:
+            # A warm sandbox can serve the checked executable without another upload.
+            Path(agent.config.harness_build.path).unlink()
+        request = Request(
+            {"type": "http", "session": {}, "headers": [], "path_params": {"rollout_id": body.episode_id.capture_key}}
+        )
+        await agent.seed_agent_session(request, body)
+        try:
+            reply = await agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task"))
+            assert reply.output[-1].content[0].text == f"done-{revision}"
+            assert reply.metadata["harness_commit"] == revision * 40
+            assert reply.metadata["harness_sha256"] == agent.config.harness_build.sha256
+        finally:
+            await agent.close_agent_session(request, close)
+
+
+async def test_seed_and_restore_refuse_a_swapped_same_version_executable(source_fixture: OpenCodeFixture) -> None:
+    agent = _source_agent(source_fixture, "a")
+    agent._checkpoint_participant = _Participant()
+    body = AgentSeedSessionRequest.model_validate(source_fixture.seed("s", 1))
+    state = await agent._seed_agent_session_state(body)
+    try:
+        agent._install_restored_session("s", state)
+        saved = await _checkpoint(agent)
+        other = _source_agent(source_fixture, "b")
+        with pytest.raises(AgentSeedRejectedError, match="different build"):
+            await _restore(other, saved)
+        shutil.copyfile(other.config.harness_build.path, Path(state.runtime) / "opencode")
+        restored = _source_agent(source_fixture, "a")
+        rebound = await _restore(restored, saved)
+        with pytest.raises(AgentSeedRejectedError, match="digest mismatch"):
+            await restored._rebind_restored_agent_session_state(rebound, rebound.request)
+        with pytest.raises(AgentSeedRejectedError, match="digest mismatch"):
+            await agent._seed_agent_session_state(body)
+    finally:
+        await state.close(30)
+
+
+async def test_commit_never_runs_a_local_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = _source_agent(OpenCodeFixture(tmp_path, monkeypatch), "a")
+    request = Request({"type": "http", "session": {}, "headers": []})
+    with pytest.raises(HTTPException, match="requires a sandbox agent session") as error:
+        await agent.responses(request, _body())
+    assert error.value.status_code == 422
+
+
 async def _check_the_reply_is_given_again_to_its_request_only(
     agent: OpenCodeAgent, state: OpenCodeSandboxSession, reply_id: str, change: dict
 ) -> None:
@@ -1623,7 +1704,7 @@ async def test_a_session_that_finished_before_its_checkpoint_closes_with_its_tra
     if rebound:
         connect = SimpleNamespace(connect=AsyncMock(return_value=sandbox))
         monkeypatch.setattr("responses_api_agents.opencode_agent.app.AsyncSandbox", connect)
-        session = SimpleNamespace(root_dir="/sessions/s")
+        session = SandboxSession(sandbox=sandbox, session_dir="/sessions/s", workdir="/app", harness="opencode")
         monkeypatch.setattr(SandboxSession, "rebind", staticmethod(lambda *_, **__: session))
         await restored_agent._rebind_restored_agent_session_state(restored, _borrowed_seed(attempt=2))
         assert restored.session is session
@@ -1668,7 +1749,7 @@ def test_sessions_the_agent_cannot_capture_restart() -> None:
     owned = borrowed.model_copy(update={"sandbox_access": None})
     continued = AgentSeedSessionRequest.model_validate(borrowed.model_dump() | {"continuation": {}})
     restarts = OpenCodeAgent._seed_restarts
-    agent = SimpleNamespace(config=SimpleNamespace(session_import_path=None), _opencode2=False)
+    agent = SimpleNamespace(config=SimpleNamespace(session_import_path=None, model_sidecar=None), _opencode2=False)
     importing = SimpleNamespace(config=SimpleNamespace(session_import_path="/imports/session.json"), _opencode2=False)
     opencode2 = SimpleNamespace(config=SimpleNamespace(session_import_path=None), _opencode2=True)
 
@@ -1752,7 +1833,12 @@ def _agent_and_stopped_launch(**state: Any) -> tuple[OpenCodeAgent, SimpleNamesp
         )
     )
     session = SimpleNamespace(
-        cleanup=dict(_STOPPED_RECEIPT), artifacts='{"messages": []}', session_dir="/s/launch-1", launch_started=True
+        cleanup=dict(_STOPPED_RECEIPT),
+        artifacts='{"messages": []}',
+        session_dir="/s/launch-1",
+        launch_started=True,
+        expire_reason=None,
+        expire_completed=False,
     )
 
     async def prepare_launch(launch: int, *, timeout: float) -> None:
@@ -1770,6 +1856,10 @@ def _agent_and_stopped_launch(**state: Any) -> tuple[OpenCodeAgent, SimpleNamesp
         "inspect_conversation": AsyncMock(return_value=None),
         "set_conversation_aside": AsyncMock(),
         "execute": AsyncMock(),
+        # No rollout stop was answered, and no stop's marker is in the stopped launch's directory.
+        "rollout_stop": None,
+        "rollout_stop_requested": AsyncMock(return_value=False),
+        "keep_rollout_stop": AsyncMock(),
         "require_session": lambda: session,
         "reprompted_conversation": True,
         "harness_session_id": "ses_1",
@@ -1894,3 +1984,216 @@ async def test_a_preparation_that_fails_within_the_budget_still_fails_the_activa
             state, MagicMock(), _fresh_payload, prompt="fix the bug", timeout=10, deadline=time.monotonic() + 60
         )
     state.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [{"expire_reason": "task_ended", "expire_completed": True}, {"expire_reason": "budget"}, {"marker": True}],
+    ids=["task-ended", "with-reason", "marker-only"],
+)
+async def test_a_launch_a_checkpoint_stopped_is_not_relaunched_after_a_rollout_stop(stop: dict) -> None:
+    # A rollout stop (POST /rollouts/{rollout_id}/stop) that reached the launch a checkpoint stopped: a relaunch would
+    # rearm the session and forget it, so the run ends with that launch, as at its time limit.
+    named = {key: value for key, value in stop.items() if key != "marker"}
+    agent, state, session = _agent_and_stopped_launch(
+        rollout_stop_requested=AsyncMock(return_value=stop.get("marker", False))
+    )
+    vars(session).update(named)
+
+    await agent._run_launches(state, MagicMock(), _fresh_payload, prompt="fix the bug", timeout=10, deadline=None)
+
+    state.prepare_launch.assert_not_awaited()
+    state.inspect_conversation.assert_not_awaited()
+    _assert_reported_as_a_timeout_of_the_stopped_launch(state, session)
+    # A stop that names its reason is known without looking for its marker.
+    assert state.rollout_stop_requested.await_count == (0 if named else 1)
+    # The sandbox session holds the stop for the reply.
+    expected = RolloutStopRequest(reason=named.get("expire_reason"), completed=named.get("expire_completed", False))
+    state.keep_rollout_stop.assert_awaited_once_with(expected, timeout=1)
+
+
+async def test_a_rollout_stop_while_a_checkpoint_stopped_a_launch_before_its_harness_started_fails_it() -> None:
+    agent, state, session = _agent_and_stopped_launch()
+    vars(session).update(cleanup=None, expire_reason="task_ended", expire_completed=True)
+
+    with pytest.raises(RuntimeError, match="not relaunched past the stop"):
+        await agent._run_launches(state, MagicMock(), _fresh_payload, prompt="fix the bug", timeout=10, deadline=None)
+    state.prepare_launch.assert_not_awaited()
+    state.execute.assert_not_awaited()
+
+
+# -- rollout stops after a checkpoint stopped the launch -----------------------------------------------------------
+
+_STOP_TOKEN = "rollout-stop-token"
+_TASK_ENDED = {"reason": "task_ended", "completed": True}
+
+
+async def _until(condition: Callable[[], object], timeout: float = 60) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition not reached in time"
+        await asyncio.sleep(0.05)
+
+
+@asynccontextmanager
+async def _a_launch_stopped_by_a_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Session ``s`` of rollout ``r``, whose first launch a checkpoint stopped because its pause was not confirmed.
+
+    The checkpoint is prepared and still holds the activation, parked with the stopped launch's receipt, until
+    ``resume()``. Yields the fixture, the agent, an HTTP client, the activation's request and ``resume``. Nothing the
+    session started is left running on exit.
+    """
+    import httpx
+
+    fixture = OpenCodeFixture(tmp_path, monkeypatch)
+    fixture.hold()
+    agent = fixture.make_agent(
+        {"checkpoint": {"enabled": True, "control_auth_token": _STOP_TOKEN, "state_dir": str(tmp_path / "state")}}
+    )
+    transport = httpx.ASGITransport(app=agent.setup_webserver())
+    async with httpx.AsyncClient(transport=transport, base_url="http://agent", timeout=120) as http:
+
+        async def control(operation: str) -> dict[str, Any]:
+            reply = await http.post(
+                f"/ng-control/v1/checkpoint/{operation}",
+                json={"checkpoint_id": "c1", "deadline_ts": time.time() + 120},
+                headers={"Authorization": f"Bearer {_STOP_TOKEN}"},
+            )
+            assert reply.status_code == 200, f"{operation}: {reply.text}"
+            return reply.json()
+
+        seeded = await http.post("/v1/agent_sessions", json=fixture.seed("s", 0))
+        assert seeded.status_code == 200, seeded.text
+        running = asyncio.create_task(
+            http.post("/ng-rollout/r/v1/responses", json=fixture.activation(), headers={AGENT_ACTIVATION_HEADER: "1"})
+        )
+        try:
+            await _until(lambda: fixture.started() == 1 and fixture.harness_pids())
+            fixture.break_next_pause(agent)
+            assert (await control("prepare"))["phase"] == "prepared"
+            await _until(lambda: not fixture.harness_pids())
+            yield SimpleNamespace(
+                fixture=fixture, agent=agent, http=http, running=running, resume=lambda: control("resume")
+            )
+        finally:
+            running.cancel()
+            await asyncio.wait({running}, timeout=10)
+            fixture.finish()
+            for supervisor in (tmp_path / "sessions").rglob("process_supervisor.sh"):
+                (supervisor.parent / "stop.request").touch()
+            for pid in {*fixture.provider.processes(), *fixture.harness_pids()}:
+                try:
+                    os.kill(pid, 9)
+                except ProcessLookupError:
+                    pass
+
+
+async def _close_status(http: Any) -> str:
+    """Close session ``s``; the status of its root invocation."""
+    closed = await http.post(
+        "/v1/agent_sessions/close", json={"agent_session_id": "s", "episode_id": {"rollout_id": "r"}}
+    )
+    assert closed.status_code == 200, closed.text
+    [invocation] = [
+        record
+        for record in closed.json()["agent_observations"]["records"]
+        if record["kind"] == "agent_invocation" and record.get("parent_invocation_id") is None
+    ]
+    return invocation["status"]
+
+
+def _assert_the_reply_of_the_stopped_launch(reply: Any, status: str, marker: dict[str, Any]) -> None:
+    """The stopped launch's output is the reply, as at its time limit, with the stop's marker."""
+    assert reply.status_code == 200, reply.text
+    body = reply.json()
+    assert (body["status"], body["error"]) == (status, None)
+    assert json.loads(body["metadata"]["ng_rollout_stop"]) == marker
+    assert body["metadata"]["harness_launches"] == "1"
+    texts = [
+        part["text"]
+        for item in body["output"]
+        if item["type"] == "message"
+        for part in item["content"]
+        if part["type"] == "output_text"
+    ]
+    assert texts == ["working"]
+
+
+@pytest.mark.parametrize(
+    "stop,status,marker",
+    [
+        (_TASK_ENDED, "completed", _TASK_ENDED),
+        ({"reason": "budget"}, "incomplete", {"reason": "budget"}),
+        (None, "incomplete", {"reason": None}),
+    ],
+    ids=["task-ended", "reason-only", "empty-body"],
+)
+async def test_a_rollout_stop_while_a_checkpoint_holds_the_launch_it_stopped_ends_the_run_with_that_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: dict | None, status: str, marker: dict
+) -> None:
+    async with _a_launch_stopped_by_a_checkpoint(tmp_path, monkeypatch) as held:
+        # The stopped launch's receipt is in, so the sandbox session by itself refuses a stop.
+        assert held.agent._session_records["s"].state.session.cleanup["stopped"] is True
+        answer = await held.http.post("/rollouts/r/stop", **({} if stop is None else {"json": stop}))
+        assert (answer.status_code, answer.json()) == (200, {"rollout_id": "r", "stopped": True})
+        await held.resume()
+        reply = await asyncio.wait_for(held.running, 60)
+        # A stop after the run ended changes nothing.
+        late = await held.http.post("/rollouts/r/stop", json={"reason": "late"})
+        assert late.json()["stopped"] is False
+        status_at_close = await _close_status(held.http)
+        launches = held.fixture.started()
+    # Not relaunched.
+    assert launches == 1
+    _assert_the_reply_of_the_stopped_launch(reply, status, marker)
+    assert status_at_close == status
+
+
+@pytest.mark.parametrize("when", ["before-rearm", "after-rearm", "while-staging"])
+async def test_a_rollout_stop_while_the_stopped_launch_is_relaunched_ends_the_run_with_that_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    async with _a_launch_stopped_by_a_checkpoint(tmp_path, monkeypatch) as held:
+        answers: list[bool] = []
+        executed: list[dict] = []
+        prepare = OpenCodeSandboxSession.prepare_launch
+        stage = OpenCodeSandboxSession.stage_activation
+        execute = OpenCodeSandboxSession.execute
+
+        async def stop() -> None:
+            answer = await held.agent.stop_rollout("r", RolloutStopRequest(**_TASK_ENDED))
+            answers.append(answer.stopped)
+            # A stop left untaken would let the relaunch run until it times out.
+            assert answer.stopped
+
+        async def prepare_launch(self: OpenCodeSandboxSession, launch: int, *, timeout: float) -> None:
+            # The relaunch is prepared once the checkpoint released the activation; preparing it rearms the session.
+            if when == "before-rearm":
+                await stop()
+            await prepare(self, launch, timeout=timeout)
+            if when == "after-rearm":
+                await stop()
+
+        async def stage_activation(self: OpenCodeSandboxSession, payload: dict, **kwargs: Any) -> Any:
+            if when == "while-staging":
+                await stop()
+            return await stage(self, payload, **kwargs)
+
+        async def counted_execute(self: OpenCodeSandboxSession, payload: dict, **kwargs: Any) -> str:
+            executed.append(payload)
+            return await execute(self, payload, **kwargs)
+
+        monkeypatch.setattr(OpenCodeSandboxSession, "prepare_launch", prepare_launch)
+        monkeypatch.setattr(OpenCodeSandboxSession, "stage_activation", stage_activation)
+        monkeypatch.setattr(OpenCodeSandboxSession, "execute", counted_execute)
+        await held.resume()
+        reply = await asyncio.wait_for(held.running, 60)
+        status_at_close = await _close_status(held.http)
+        launches = held.fixture.started()
+    assert answers == [True]
+    # OpenCode never started again. A stop that came while the relaunch staged its files kept its harness from
+    # starting; one that came before left nothing to stage.
+    assert launches == 1
+    assert len(executed) == (1 if when == "while-staging" else 0)
+    _assert_the_reply_of_the_stopped_launch(reply, "completed", _TASK_ENDED)
+    assert status_at_close == "completed"

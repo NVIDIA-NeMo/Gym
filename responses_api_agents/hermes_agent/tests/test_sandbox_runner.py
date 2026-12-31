@@ -27,8 +27,11 @@ from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     MODEL_CONTEXT_LIMIT,
     MODEL_OUTPUT_LIMIT,
+    ModelCallSampling,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponseCreateParamsNonStreaming,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.server_runtime import TOKEN_HEADER, maybe_auto_expose
 from nemo_gym.trajectory import AgentInvocation
@@ -315,6 +318,7 @@ raise SystemExit(status)
         "model": "policy_model",
         "provider": "auto",
         "tools": {"tool_search": {"enabled": "off"}},
+        "plugins": {"enabled": ["gym-observer"]},
         "auxiliary": {
             "compression": {
                 "provider": "custom",
@@ -915,6 +919,27 @@ def _hermes(**overrides) -> HermesAgent:
     )
 
 
+@pytest.mark.parametrize("effort", ["low", "none"])
+def test_row_effort_on_the_hermes_provider_request(tmp_path, effort):
+    with _ModelServer([_completion({"content": "solved"})]) as model:
+        _run(_payload(model.base_url, reasoning_effort=effort), tmp_path)
+    assert model.requests[0].get("reasoning_effort") == effort
+
+
+def test_row_effort_reaches_solver_but_hermes_can_disable_thinking_for_one_continuation(tmp_path):
+    agent = _hermes()
+    sampling = encode_model_sampling(ModelCallSampling(reasoning_effort="max"))
+    request = NeMoGymResponseCreateParamsNonStreaming(input="task")
+    with model_sampling_context(sampling):
+        params = agent._conversation_params(request)
+    assert agent._conversation_params(request)["reasoning_effort"] is None
+    answers = [_length_cut(1, content=None, reasoning_content="partial thinking"), _completion({"content": "solved"})]
+    with _ModelServer(answers) as model:
+        result = _run(_payload(model.base_url, max_turns=8, **params), tmp_path)
+    assert result["result"]["final_response"] == "solved"
+    assert [body.get("reasoning_effort") for body in model.requests] == ["max", "none"]
+
+
 def test_continuation_ceiling_keeps_every_sampled_fragment_for_training(tmp_path) -> None:
     """At its continuation ceiling Hermes stitches the fragments into one row without token IDs; Gym keeps them."""
     with _ModelServer([_length_cut(i, content=f"part-{i} ") for i in range(6)]) as model:
@@ -995,6 +1020,7 @@ def test_delegated_child_records_the_delegate_task_call_that_spawned_it(tmp_path
         if invocation.get("parent_invocation_id") == "root"
     ]
     assert [child["spawned_by_tool_call_id"] for child in children] == ["call-delegate"]
+    assert output["observations"]["tools"][0].get("response_id") == "chatcmpl-parent-1"
 
 
 def test_worker_sends_gzip_to_model_server(tmp_path):

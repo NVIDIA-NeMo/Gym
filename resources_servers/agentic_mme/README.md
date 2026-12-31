@@ -56,7 +56,8 @@ reasoning blocks are excluded.
 
 With the Agentic-MME agent, the result includes tool_trace, counts, overthink and process_scores_available=false,
 on /run and under an agent session alike. The agent reports the trace in response.metrics, which the model never
-sees, and verify moves it into the result.
+sees, and verify copies it into the result. The response itself is returned as it came, so that an answer whose judge
+failed can be judged again and settled.
 Overthink counts successful observable interactions relative to reference_tool_calls;
 failed requests are counted separately. It never changes the reward.
 Full S/V, V-tool and V-true checkpoint judging and published-score reproduction
@@ -199,10 +200,11 @@ With `sandbox_provider` set, each episode's seed lends the harness a sandbox, an
 whether it holds the task images. Two configs run OpenCode this way:
 
 - `benchmarks/agentic_mme/opencode.yaml`: the sandbox holds the task images under `images/`, and OpenCode works on
-  them with its own shell, Python (OpenCV, NumPy and Pillow) and read tool. Its scores are a separate track.
+  them with its own shell, Python (OpenCV, NumPy and Pillow) and read tool. Its scores are a separate track, so it is
+  its own catalog entry and taskset, `agentic_mme/code_execution`.
 - `benchmarks/agentic_mme/opencode_server_tools.yaml`: the sandbox is empty (`task_images_in_sandbox: false`), this
   server serves the 14 image tools over MCP, and OpenCode's own shell, file and web tools are off. The prompt and
-  tools match the Agentic-MME agent's, so its scores compare with `config.yaml`.
+  tools match the Agentic-MME agent's, so its scores compare with `config.yaml` and share its `agentic_mme` taskset.
 
 `sandbox_network_access` sets the lent sandbox's network. `opencode.yaml` uses `model_only`: the sandbox reaches only
 the policy model (`sandbox_model_server`), so OpenCode cannot install tools or look answers up on the internet, and it

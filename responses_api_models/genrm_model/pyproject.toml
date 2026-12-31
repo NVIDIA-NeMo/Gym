@@ -24,6 +24,12 @@ dependencies = [
     "vllm==0.11.0; sys_platform == 'darwin'",
     "vllm==0.33.0; sys_platform != 'darwin'",
     "flashinfer-python==0.7.2.post1; sys_platform != 'darwin'",
+    # flashinfer compiles kernels at runtime with the first nvcc it finds.
+    # An nvcc installed in the venv must match the CUDA headers that torch installs.
+    # vLLM's dependencies accept any nvcc version, so a relock can pick one newer than torch's CUDA release.
+    # nvcc 13.5.79 installs .venv/bin/nvcc, and flashinfer's build then fails on torch's older headers.
+    # cuda-toolkit's nvcc extra pins nvcc to the toolkit release that torch pins.
+    "cuda-toolkit[nvcc]; sys_platform != 'darwin'",
 ]
 
 [build-system]
@@ -48,6 +54,7 @@ override-dependencies = [
     "pathspec",
 ]
 exclude-dependencies = [
+    "orjson",
     "fasttext-wheel",
     "alembic",
     "blinker",

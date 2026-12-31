@@ -1,20 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Convert mini-SWE 2.4.6's native trajectory into Gym response output and agent observations.
+"""Convert mini-SWE 3.1.0's native trajectory into Gym response output and agent observations.
 
 mini-SWE saves each model response (``object: response``) with its parsed bash actions, then one
 ``function_call_output`` per action. A submission saves no output: its exit message carries the command's timing.
 A response rejected for its format is kept in the next message's ``extra.response``; it counts as a model call but
 mini-SWE does not replay it, and its function calls, which never ran, are left out of the response output. MCP calls
 that a bash command made through the task-local CLI come from ``mcp_calls.jsonl`` and are placed after the bash call
-that made them.
+that made them. A replacement user message stores its summary request and reply under ``extra.compaction``.
+The summary is a billed model call, but only the replacement message enters the next policy request.
 """
 
 import base64
 import binascii
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 from pydantic import TypeAdapter
@@ -27,7 +28,13 @@ from nemo_gym.core import (
     NeMoGymResponseInputItem,
     NeMoGymResponseUsage,
 )
-from nemo_gym.trajectory import AgentInvocation, ModelCallRef, ObservationGap, ToolCallObservation
+from nemo_gym.trajectory import (
+    AgentInvocation,
+    ContextCompactionObservation,
+    ModelCallRef,
+    ObservationGap,
+    ToolCallObservation,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -70,7 +77,11 @@ class Projection:
     """The model calls and tool calls a saved trajectory records, in order."""
 
     history: list[dict] = field(default_factory=list)
+    # Keep the whole transcript for close, even across changes to the model's active context.
+    conversation: list[dict] = field(default_factory=list)
     responses: list[NeMoGymResponse] = field(default_factory=list)
+    # Summary text keyed by the 1-based position of its model call in responses.
+    compactions: dict[int, str | None] = field(default_factory=dict)
     tools: list[NativeToolCall] = field(default_factory=list)
     mcp_calls: list[dict] = field(default_factory=list)
     # The 1-based positions in ``responses`` of responses mini-SWE rejected for their format; their calls never ran.
@@ -101,6 +112,8 @@ class Projection:
         owners = {tool.tool_call_id for tool in self.tools}
         items = []
         for index, response in enumerate(self.responses, start=1):
+            if index in self.compactions:
+                continue
             if index in self.rejected:
                 items.extend(item for item in response.output if item.type != "function_call")
                 continue
@@ -145,32 +158,58 @@ def mcp_call_id(number: int, call: dict) -> str:
     return f"{call.get('tool_call_id') or 'mcp'}-mcp-{number}"
 
 
+def _messages(messages: list[dict]) -> Iterator[dict]:
+    """Include summary attempts that mini-SWE billed without inserting a replacement user message."""
+    for message in messages:
+        yield message
+        if empty := (message.get("extra") or {}).get("empty_compaction"):
+            yield {"extra": {"compaction": empty}}
+
+
 def project(trajectory: dict | None, mcp_calls: list[dict]) -> Projection:
     """Project saved decisions and observations without inventing timings."""
     model_calls = (((trajectory or {}).get("info") or {}).get("model_stats") or {}).get("api_calls")
     projection = Projection(
         mcp_calls=list(mcp_calls), model_calls=model_calls if isinstance(model_calls, int) else None
     )
-    conversation: list[dict] = []
-    for message in (trajectory or {}).get("messages", []):
-        extra = message.get("extra", {})
+    conversation = projection.conversation
+    # CompactContext always retains the system and task messages. Its replacement range uses
+    # mini-SWE message indices, whereas one Responses API reply can expand to several items here.
+    active_start = 2
+    last_request_end = 0
+    for message in _messages((trajectory or {}).get("messages", [])):
+        extra = message.get("extra") or {}
+        compaction = extra.get("compaction")
         response = message if message.get("object") == "response" else extra.get("response")
-        if isinstance(response, dict) and response.get("object") == "response":
-            response = dict(response, id=original_response_id(response.get("id", "")))
+        if compaction is not None or (isinstance(response, dict) and response.get("object") == "response"):
+            last_request_end = len(conversation)
+            request = conversation[:2] + conversation[active_start:]
+            timestamp = extra.get("timestamp")
             try:
+                if compaction is not None:
+                    reply = compaction["response"]
+                    summary = reply["content"].strip() or None
+                    response = reply["extra"]["response"]
+                    timestamp = reply["extra"].get("timestamp")
+                    request.append({k: v for k, v in compaction["request"].items() if k != "extra"})
+                response = dict(response, id=original_response_id(response.get("id", "")))
                 validated = NeMoGymResponse.model_validate({k: v for k, v in response.items() if k != "extra"})
-            except Exception:
+            except (AttributeError, KeyError, TypeError, ValueError):
                 LOG.exception("Unable to project a malformed mini-SWE model response")
                 projection.invalid_response = True
                 break
             projection.responses.append(validated)
-            if message.get("object") != "response":
-                projection.rejected.add(len(projection.responses))
             projection.history.append(
-                {"input": list(conversation), "timestamp": extra.get("timestamp", response.get("created_at", 0))}
+                {"input": request, "timestamp": timestamp if timestamp is not None else validated.created_at}
             )
-            # A rejected response is evidence of a model call, but mini-SWE does not replay it in the next request.
-            if message.get("object") == "response":
+            if compaction is not None:
+                projection.compactions[len(projection.responses)] = summary
+                if summary:
+                    active_start = len(conversation)
+            elif message.get("object") != "response":
+                # Format errors are billed, but their output is never replayed.
+                projection.rejected.add(len(projection.responses))
+            else:
                 conversation.extend(response.get("output", []))
                 for action in extra.get("actions", []):
                     projection.tools.append(
@@ -202,6 +241,13 @@ def project(trajectory: dict | None, mcp_calls: list[dict]) -> Projection:
                 tool.completed_at = extra.get("completed_at")
                 tool.duration_ms = extra.get("duration_ms")
                 tool.status = "completed"
+                if tool.output is not None:
+                    conversation.append(
+                        {"type": "function_call_output", "call_id": tool.tool_call_id, "output": tool.output}
+                    )
+    if len(projection.responses) in projection.rejected:
+        # Preserve the final reply instead of a correction prompt that was never sent.
+        conversation[last_request_end:] = [item.model_dump() for item in projection.responses[-1].output]
     return projection
 
 
@@ -225,12 +271,12 @@ def observation_records(
     """
     gaps: list[ObservationGap] = []
     if projection.responses:
-        # Each request extends the one before it, so the last request and its response hold the whole conversation.
-        invocation.conversation = _INPUT_ITEMS.validate_python(projection.history[-1]["input"])
-        invocation.conversation.extend(projection.responses[-1].output)
+        invocation.conversation = _INPUT_ITEMS.validate_python(projection.conversation)
+    refs: dict[int, ModelCallRef] = {}
     for index, response in enumerate(projection.responses, start=1):
         if response.id:
-            invocation.model_calls.append(ModelCallRef(model_ref=model_server, response_id=response.id))
+            refs[index] = ModelCallRef(model_ref=model_server, response_id=response.id)
+            invocation.model_calls.append(refs[index])
         else:
             gaps.append(
                 ObservationGap(
@@ -239,13 +285,19 @@ def observation_records(
                     detail=f"turn:{index}",
                 )
             )
-    last = len(projection.responses)
-    for tool in projection.tools:
-        if tool.model_index == last and tool.output is not None:
-            invocation.conversation.append(
-                NeMoGymFunctionCallOutput(type="function_call_output", call_id=tool.tool_call_id, output=tool.output)
-            )
-    records: list = []
+    records: list[ContextCompactionObservation | ToolCallObservation] = [
+        ContextCompactionObservation(
+            invocation_id=invocation.invocation_id,
+            trigger="automatic",
+            outcome="completed" if summary else "failed",
+            summary=summary,
+            observed_at=projection.history[index - 1]["timestamp"],
+            before_model_call=refs.get(index - 1),
+            model_calls=[refs[index]] if index in refs else [],
+            after_model_call=refs.get(index + 1),
+        )
+        for index, summary in projection.compactions.items()
+    ]
     for tool in projection.tools:
         status, error_type = tool.status, tool.error_type
         if status == "incomplete" and stopped is not None:
@@ -260,6 +312,7 @@ def observation_records(
             ToolCallObservation(
                 invocation_id=invocation.invocation_id,
                 tool_call_id=tool.tool_call_id,
+                model_call_ref=refs.get(tool.model_index),
                 sandbox_id=sandbox_id,
                 tool_name="bash",
                 started_at=tool.started_at,

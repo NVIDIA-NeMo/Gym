@@ -20,23 +20,30 @@ import subprocess
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 
+import pytest
 from pytest import MonkeyPatch
 
 from nemo_gym.utils.gym_commit import installed_gym_commit
 
 
 class _Distribution:
-    def __init__(self, direct_url: dict | None) -> None:
+    def __init__(self, direct_url: object, site_packages: Path) -> None:
         self.direct_url = direct_url
+        self.site_packages = site_packages
 
     def read_text(self, filename: str) -> str | None:
         assert filename == "direct_url.json"
         return None if self.direct_url is None else json.dumps(self.direct_url)
 
+    def locate_file(self, path: str) -> Path:
+        return self.site_packages / path
 
-def _install(monkeypatch: MonkeyPatch, direct_url: dict | None) -> None:
-    """What the distribution metadata says about the install; None for an index wheel."""
-    monkeypatch.setattr("nemo_gym.utils.gym_commit.distribution", lambda name: _Distribution(direct_url))
+
+def _install(monkeypatch: MonkeyPatch, direct_url: object, package_dir: Path) -> None:
+    """The install Python finds: its package directory and what its metadata says; None for an index wheel."""
+    monkeypatch.setattr(
+        "nemo_gym.utils.gym_commit.distribution", lambda name: _Distribution(direct_url, package_dir.parent)
+    )
 
 
 def _not_installed(monkeypatch: MonkeyPatch) -> None:
@@ -83,15 +90,53 @@ def test_installed_gym_commit_reads_a_git_install(tmp_path: Path, monkeypatch: M
             "url": "https://github.com/NVIDIA-NeMo/gym.git",
             "vcs_info": {"vcs": "git", "commit_id": "c" * 40, "requested_revision": "main"},
         },
+        tmp_path / "site-packages" / "nemo_gym",
     )
     _running_from(monkeypatch, tmp_path / "site-packages" / "nemo_gym")
     assert installed_gym_commit() == "c" * 40
 
 
+_OTHER_GIT_INSTALL = {
+    "url": "https://github.com/NVIDIA-NeMo/gym.git",
+    "vcs_info": {"vcs": "git", "commit_id": "c" * 40, "requested_revision": "main"},
+}
+
+
+def test_installed_gym_commit_ignores_another_installs_commit(tmp_path: Path, monkeypatch: MonkeyPatch):
+    """A checkout ahead of a git install on sys.path runs its own code, so it reports its own HEAD."""
+    package_dir, head = _checkout(tmp_path / "checkout")
+    _install(monkeypatch, _OTHER_GIT_INSTALL, tmp_path / "site-packages" / "nemo_gym")
+    _running_from(monkeypatch, package_dir)
+    assert installed_gym_commit() == head
+
+
+def test_installed_gym_commit_is_none_for_an_untracked_tree_beside_a_git_install(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+):
+    """Running code whose commit is unknown must not borrow the commit of another install."""
+    source = tmp_path / "source" / "nemo_gym"
+    source.mkdir(parents=True)
+    (source / "__init__.py").write_text("")
+    _install(monkeypatch, _OTHER_GIT_INSTALL, tmp_path / "site-packages" / "nemo_gym")
+    _running_from(monkeypatch, source)
+    assert installed_gym_commit() is None
+
+
+@pytest.mark.parametrize("direct_url", [{"vcs_info": "git"}, {"vcs_info": ["git"]}, ["vcs_info"], "git", 7])
+def test_installed_gym_commit_reads_no_commit_from_malformed_metadata(
+    direct_url: object, tmp_path: Path, monkeypatch: MonkeyPatch
+):
+    """Metadata of the wrong shape names no commit; the running package's checkout is asked instead."""
+    package_dir, head = _checkout(tmp_path)
+    _install(monkeypatch, direct_url, package_dir)
+    _running_from(monkeypatch, package_dir)
+    assert installed_gym_commit() == head
+
+
 def test_installed_gym_commit_reads_a_clean_checkouts_head(tmp_path: Path, monkeypatch: MonkeyPatch):
     """An editable install records no commit; the running package's checkout is asked instead."""
     package_dir, head = _checkout(tmp_path)
-    _install(monkeypatch, {"url": tmp_path.as_uri(), "dir_info": {"editable": True}})
+    _install(monkeypatch, {"url": tmp_path.as_uri(), "dir_info": {"editable": True}}, package_dir)
     _running_from(monkeypatch, package_dir)
     assert installed_gym_commit() == head
 
@@ -100,7 +145,7 @@ def test_installed_gym_commit_marks_a_dirty_checkout(tmp_path: Path, monkeypatch
     """Uncommitted edits ran too, so the HEAD alone must not read as the Gym that ran."""
     package_dir, head = _checkout(tmp_path)
     (package_dir / "__init__.py").write_text("edited")
-    _install(monkeypatch, {"url": tmp_path.as_uri(), "dir_info": {"editable": True}})
+    _install(monkeypatch, {"url": tmp_path.as_uri(), "dir_info": {"editable": True}}, package_dir)
     _running_from(monkeypatch, package_dir)
     assert installed_gym_commit() == f"{head}-dirty"
 
@@ -118,7 +163,7 @@ def test_installed_gym_commit_is_none_for_an_index_wheel(tmp_path: Path, monkeyp
     site = tmp_path / "site-packages" / "nemo_gym"
     site.mkdir(parents=True)
     (site / "__init__.py").write_text("")
-    _install(monkeypatch, None)
+    _install(monkeypatch, None, site)
     _running_from(monkeypatch, site)
     with caplog.at_level(logging.WARNING, logger="nemo_gym.utils.gym_commit"):
         assert installed_gym_commit() is None
@@ -131,7 +176,7 @@ def test_installed_gym_commit_ignores_a_checkout_the_venv_merely_sits_in(tmp_pat
     site = tmp_path / ".venv" / "site-packages" / "nemo_gym"
     site.mkdir(parents=True)
     (site / "__init__.py").write_text("")
-    _install(monkeypatch, None)
+    _install(monkeypatch, None, site)
     _running_from(monkeypatch, site)
     assert installed_gym_commit() is None
 
@@ -141,7 +186,7 @@ def test_installed_gym_commit_is_none_without_git(tmp_path: Path, monkeypatch: M
         raise FileNotFoundError("git")
 
     monkeypatch.setattr("nemo_gym.utils.gym_commit.subprocess.run", no_git)
-    _install(monkeypatch, None)
+    _install(monkeypatch, None, tmp_path)
     _running_from(monkeypatch, tmp_path)
     with caplog.at_level(logging.WARNING, logger="nemo_gym.utils.gym_commit"):
         assert installed_gym_commit() is None

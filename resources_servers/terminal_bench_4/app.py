@@ -94,6 +94,13 @@ class TerminalBench4Config(BaseResourcesServerConfig):
     # Top-level sandbox provider block equivalent to environment.sandbox_provider. Agents that
     # borrow the task sandbox through SandboxAccess (episode sessions) reconnect with it.
     sandbox_provider_ref: str | None = None
+    retry_lost_sandbox: bool = Field(
+        default=False,
+        description=(
+            "Run a rollout again when its sandbox stopped answering while the agent was working, instead of grading "
+            "what the agent left. The agent's own code can cause that, so a retry can favor it."
+        ),
+    )
     session_close_retry_window_seconds: float = Field(
         default=300,
         gt=0,
@@ -724,6 +731,11 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
             if counts.num_tests_total and counts.num_tests_passed is not None:
                 fraction = counts.num_tests_passed / counts.num_tests_total
             partial_credit = max(float(rewards["reward"]), fraction)
+        # The sandbox stopped answering while the agent was working. The official grade of what it left stands, like the
+        # grade of an agent that used up its time, unless the run asks for a retry.
+        lost_mid_run = extra.get("sandbox_lost_mid_run") is True
+        retry = lost_mid_run and self.config.retry_lost_sandbox
+        graded_as_left = lost_mid_run and "reward" in rewards and not retry
         failure = None
         failure_type = None
         verifier_failure = None
@@ -735,10 +747,10 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
             if verifier_failure is None:
                 failure = (result.get("exception_info") or {}).get("exception_type", "MissingOfficialReward")
                 failure_type = failure
-        elif agent_infrastructure_failed and not result.get("sandbox_resource_limit"):
+        elif agent_infrastructure_failed and not result.get("sandbox_resource_limit") and not graded_as_left:
             failure = session.termination.detail or "Agent infrastructure failure"
-        if result.get("sandbox_resource_limit") or verifier_timed_out:
-            # These protocol zeros are graded results. Failure events remain as observations, with none selected
+        if result.get("sandbox_resource_limit") or verifier_timed_out or graded_as_left:
+            # These are graded results. Failure events remain as observations, with none selected
             # as the row's failure; the native verifier deadline and sandbox limit evidence remain in diagnostics.
             extra = {key: value for key, value in extra.items() if key != FailureReportRow.FAILURE_ID}
         if verifier_timed_out:
@@ -749,6 +761,12 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
             # caller sees of it.
             failure_reason = session.termination.detail[:_MAX_FAILURE_REASON]
         legacy = getattr(session, "resources_request", None) is None
+        cut_off = bool(failure) and retry
+        response = session.verify_body.response
+        if cut_off:
+            # Kept as evidence, not as the answer, so recovery runs the rollout again.
+            response = response.model_copy(update={"status": "failed"})
+            failure_reason = f"The sandbox failed while the agent was working: {failure_reason}"[:_MAX_FAILURE_REASON]
         ungraded_verifier = bool(failure) and not completed and not agent_infrastructure_failed
         legacy_failure = {}
         if legacy and failure and not ungraded_verifier:
@@ -757,19 +775,21 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
                 legacy_failure["_ng_failure_type"] = failure_type
             if failure_type in _DETERMINISTIC_SETUP:
                 legacy_failure[NG_TERMINAL_KEY] = True
+            if cut_off:
+                legacy_failure["_ng_failure_stage"] = "agent"
         return SandboxedVerifyResponse(
             **(
                 session.verify_body.model_dump(
                     exclude={"termination", "agent_started", "agent_timings", "harness_metadata"}
                 )
                 | extra
-                | {"task_id": session.request.task_name}
+                | {"task_id": session.request.task_name, "response": response}
                 | counts.model_dump()
                 | {"sandbox_resource_limit": result.get("sandbox_resource_limit")}
             ),
             reward=float(rewards.get("reward", 0)),
             partial_credit=partial_credit,
-            evaluation_completed=completed,
+            evaluation_completed=completed and not cut_off,
             termination=session.termination,
             infrastructure_error=failure,
             failure_reason=failure_reason,

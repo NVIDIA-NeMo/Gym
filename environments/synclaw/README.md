@@ -145,7 +145,7 @@ representation), so it would have to be set per-environment rather than on the a
 ## Collecting rollouts
 
 To evaluate a model on the ChEMBL-1000 test set, follow
-[`benchmarks/synclaw_chembl_1k`](../../benchmarks/synclaw_chembl_1k/README.md).
+[Litmus-Bench Tier 7](../../benchmarks/litmus-bench/README.md#tier-7-retrosynthesis).
 
 Rollouts can be collected using the example dataset as follows:
 
@@ -176,8 +176,8 @@ To use your own targets, generate a task set with `synclaw make-taskset` (see th
 main `README.md` in the [BioNeMo-SynClaw](https://github.com/NVIDIA-BioNeMo/SynClaw) repository); its
 `--budget-set` option sets the tasks' budgets. Then convert each task with
 `resources_servers.synclaw.dataset.dataset_row(task, agent_name="synclaw_agent")` in the Resources Server's
-environment, as `benchmarks/synclaw_chembl_1k/prepare.py` does. It gives a budget the task leaves unset
-BioNeMo-SynClaw's default, renders the prompt, and adds `agent_ref` and `agent_context`.
+environment. This fills unset budgets with BioNeMo-SynClaw defaults, renders the prompt, and adds
+`agent_ref` and `agent_context`.
 
 ## Sessions
 

@@ -410,6 +410,11 @@ def make_assignment_repair(
     for tasks it cannot repair; see the module docstring.
     """
     _, gdpval = _find_gdpval_config(global_config)
+    if gdpval.get("persist_deliverables_dir") is None and global_config.get("output_jsonl_fpath"):
+        gdpval = {
+            **gdpval,
+            "persist_deliverables_dir": persisted_layout.default_root(global_config["output_jsonl_fpath"]),
+        }
     candidate_root = _candidate_deliverables_root(gdpval)
     all_references = {
         str(reference_id): Path(str(reference_config["deliverables_dir"]))

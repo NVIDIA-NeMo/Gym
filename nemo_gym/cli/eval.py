@@ -430,7 +430,9 @@ def e2e_rollout_collection():  # pragma: no cover
         {**OmegaConf.to_container(requested_config), "input_jsonl_fpath": str(input_jsonl_fpath)}
     )
 
-    write_resolved_config(requested_config, output_fpath)
+    resume = rollout_collection_config.resume_from_cache
+    if not resume and not output_fpath.exists():
+        write_resolved_config(requested_config, output_fpath)
 
     supervisor = ServerSupervisor()
     supervisor.start(None)
@@ -464,15 +466,20 @@ def e2e_rollout_collection():  # pragma: no cover
     collection_completed = False
     interrupted = False
     try:
-        record_deployed_harness_versions(requested_config, global_config_dict, output_fpath)
         if driver_path:
+            if not resume:
+                record_deployed_harness_versions(requested_config, global_config_dict, output_fpath)
             module_name, _, fn_name = driver_path.partition(":")
             if not module_name or not fn_name:
                 raise ConfigError(f"rollout_collection_driver must be 'module.path:function' (got {driver_path!r}).")
             driver_fn = getattr(importlib.import_module(module_name), fn_name)
             resolved_config = OmegaConf.to_container(global_config_dict, resolve=True)
             asyncio.run(driver_fn(rollout_collection_config, resolved_config))
+            if resume:
+                # A custom driver owns resume validation. A failed driver must leave the saved run's identity intact.
+                record_deployed_harness_versions(requested_config, global_config_dict, output_fpath)
         else:
+            rch._requested_config = requested_config
             _collect_and_rejudge(rch, rollout_collection_config, global_config_dict, output_fpath)
         collection_completed = True
     except KeyboardInterrupt:
@@ -883,21 +890,23 @@ def _collect_and_rejudge(
     With ``require_complete``, ``run_from_config`` raises ``IncompleteEvaluationError`` when completed is below
     expected, and a masked judge failure is not completed: the pass runs first, and the rejection stands unless the
     saved run is complete afterwards, by the rule ``check_completion`` applies. Whether a rejected run is retried is
-    then read from the settled run (``_settled_rejection``). A non-strict run and a terminated run keep the error as
-    raised. A custom ``rollout_collection_driver`` runs neither this pass nor this check.
+    then read from the settled run (``_settled_rejection``). A non-strict run, a terminated run and a run stopped
+    because its sandbox deployment takes no creates up (``provider_create_unrecorded``: the pass cannot complete it)
+    keep the error as raised. A custom ``rollout_collection_driver`` runs neither this pass nor this check.
 
-    A resumed run grades its saved answers again first, while its servers are up, and only then runs its policy
-    work: a recovery that resumes a run with both re-verifies the saved answers before the missing and retryable
-    rollouts run.
+    A resumed run checks the saved identity before grading saved answers again, then runs missing and retryable
+    rollouts. The collector checks the identity again under its own lock after the re-judgment pass.
     """
+    from nemo_gym.core.failure_kinds import PROVIDER_CREATE_UNRECORDED
     from nemo_gym.rollouts import IncompleteEvaluationError, manifest_path_for
 
     if getattr(config, "resume_from_cache", False) and manifest_path_for(output).exists():
+        rch.validate_resume_for_rejudge(config)
         _rejudge_saved_judge_failures(global_config_dict, output, config, aggregate=False)
     try:
         asyncio.run(rch.run_from_config(config))
     except IncompleteEvaluationError as rejected:
-        if not config.require_complete or _terminated:
+        if not config.require_complete or _terminated or rejected.failure_kind == PROVIDER_CREATE_UNRECORDED:
             raise
         if not _rejudge_saved_judge_failures(global_config_dict, output, config, complete_only=True):
             raise _settled_rejection(output, rejected) from None
@@ -1223,8 +1232,8 @@ def _reverify_with_receipt(global_config_dict: DictConfig | Mapping[str, Any], c
     from nemo_gym.eval.rollout_reverification import RolloutReverificationHelper, write_settle_receipt
 
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    helper = RolloutReverificationHelper()
     receipt = Path(config.settle_receipt_fpath) if config.settle_receipt_fpath else None
+    helper = RolloutReverificationHelper(retain_results_in_memory=receipt is None)
     source = str(config.rollouts_jsonl_fpath) if config.rollouts_jsonl_fpath else None
     job_id = os.environ.get("SLURM_JOB_ID")
     try:
@@ -1262,7 +1271,7 @@ def _reverify_with_receipt(global_config_dict: DictConfig | Mapping[str, Any], c
 
 @exit_cleanly_on_config_error
 def collect_rollouts():  # pragma: no cover
-    from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions, write_resolved_config
+    from nemo_gym.artifacts.resolved_config import write_resolved_config
     from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper
     from nemo_gym.telemetry.setup import (
         configure_telemetry_env,
@@ -1274,19 +1283,18 @@ def collect_rollouts():  # pragma: no cover
     global_config_dict = get_global_config_dict()
     config = RolloutCollectionConfig.model_validate(global_config_dict)
     output_fpath = Path(config.output_jsonl_fpath)
-    write_resolved_config(global_config_dict, output_fpath)
+    if not config.resume_from_cache and not output_fpath.exists():
+        write_resolved_config(global_config_dict, output_fpath)
     rch = RolloutCollectionHelper()
     rch._termination_requested = lambda: _terminated
-    rch._on_deployment_config = lambda deployed: record_deployed_harness_versions(
-        global_config_dict, deployed, output_fpath
-    )
+    rch._requested_config = global_config_dict
 
     # A standalone driver starts no supervisor, so it sets up its own telemetry for the `gym.job` span and driver metrics.
     configure_telemetry_env(telemetry_config_from_global_config(global_config_dict))
     init_telemetry(server_name="driver", server_type="driver")
     _interrupt_on_sigterm()
     try:
-        _collect_and_rejudge(rch, config, global_config_dict, Path(config.output_jsonl_fpath))
+        _collect_and_rejudge(rch, config, global_config_dict, output_fpath)
         _check_collection_completion(
             Path(config.output_jsonl_fpath), require_complete=config.require_complete, completed=True
         )

@@ -95,6 +95,68 @@ def test_lifecycle_report_requires_current_unambiguous_control_plane_evidence(
         assert "lifecycle status confirms" in evidence.message
 
 
+# A cell router adds its cell to each sandbox ID. The server behind it names the pod after its own ID, a UUID.
+SERVER_ID = "5ea6105b-8bc3-4df5-8cc9-728785dea458"
+ROUTED_ID = f"c5-{SERVER_ID}"
+OTHER_SERVER_ID = "0f3c2a1e-7d6b-4c5a-9e8f-1a2b3c4d5e6f"
+
+
+def routed_report(sample_pod, detail_pod=None):
+    # The form a cell-routed deployment returned for a real OOM kill.
+    return (
+        f"1/1 observed pods failed; primary reason=ContainerFailed; sample pod={sample_pod}; "
+        f"sample detail=Pod {detail_pod or sample_pod} container sandbox exited with code 137 (OOMKilled)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("handle_id", "info_id", "report", "confirmed"),
+    [
+        (ROUTED_ID, ROUTED_ID, routed_report(f"{SERVER_ID}-0"), True),
+        (ROUTED_ID, ROUTED_ID, routed_report(f"{ROUTED_ID}-0"), True),
+        (ROUTED_ID, ROUTED_ID, routed_report(f"{OTHER_SERVER_ID}-0"), False),
+        (ROUTED_ID, ROUTED_ID, routed_report(f"{SERVER_ID}-0", f"{ROUTED_ID}-0"), False),
+        (ROUTED_ID, SERVER_ID, routed_report(f"{SERVER_ID}-0"), False),
+        (f"c5-x-{SERVER_ID}", f"c5-x-{SERVER_ID}", routed_report(f"{SERVER_ID}-0"), False),
+        (SERVER_ID, SERVER_ID, routed_report(f"{SERVER_ID[9:]}-0"), False),
+    ],
+    ids=[
+        "server-id-pod",
+        "routed-id-pod",
+        "other-server-pod",
+        "two-pod-names",
+        "record-of-another-id",
+        "two-token-cell",
+        "no-cell-id-suffix",
+    ],
+)
+def test_lifecycle_report_names_the_pod_by_the_server_id_behind_a_cell_router(handle_id, info_id, report, confirmed):
+    info = SimpleNamespace(id=info_id, status=SimpleNamespace(state="Failed", reason="FAILED", message=report))
+    evidence = _lifecycle_oom_evidence(info, sandbox_id=handle_id)
+    assert (evidence is not None) == confirmed
+    if evidence is not None:
+        assert evidence.failure_kind == PROVIDER_OOM_KILLED
+        assert evidence.message == f"Sandbox was OOM-killed; lifecycle status confirms {report}"
+
+
+@pytest.mark.asyncio
+async def test_exec_confirms_an_oom_kill_behind_a_cell_router():
+    provider = OpenSandboxProvider(operations={"background_exec": False, "retries": 0})
+    info = SimpleNamespace(
+        id=ROUTED_ID,
+        status=SimpleNamespace(state="Failed", reason="FAILED", message=routed_report(f"{SERVER_ID}-0")),
+    )
+    raw = SimpleNamespace(
+        commands=SimpleNamespace(run=AsyncMock(side_effect=ConnectionError("exec daemon unavailable"))),
+        get_info=AsyncMock(return_value=info),
+    )
+    with pytest.raises(NgFailureEvent) as caught:
+        await provider.exec(SandboxHandle(ROUTED_ID, "opensandbox", raw), "allocate memory", timeout_s=30)
+    assert caught.value.failure_kind == PROVIDER_OOM_KILLED
+    assert caught.value.details.sandbox_id == ROUTED_ID
+    assert "container sandbox exited with code 137" in caught.value.failure_reason
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status_action", ["fail", "retry"])
 @pytest.mark.parametrize("body", ["oom", "sidecar", "oversized", "direct", "spoofed", "wrong-id", "delayed"])

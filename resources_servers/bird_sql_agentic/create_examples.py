@@ -20,8 +20,7 @@ SYSTEM_PROMPT = (
     "You can call the execute_sql tool to run read-only SQL against the database for this question, "
     "for example to look at table columns (PRAGMA table_info(table_name)), check actual values, or test "
     "a draft query. Only one SELECT, WITH, or PRAGMA table_info statement per call; results show at most "
-    'the first 20 rows. When you are confident, give your final answer within the tags "```sql" and "```". '
-    "If there is more than one set of tags, the last one will be taken as your final answer."
+    'the first 20 rows. When you are confident, give your final answer within the tags "```sql" and "```".'
 )
 
 EXECUTE_SQL_TOOL = {

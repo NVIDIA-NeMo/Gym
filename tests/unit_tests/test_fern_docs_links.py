@@ -224,12 +224,15 @@ class TestFernDocsLinks(unittest.TestCase):
 
         workflows = (
             ".github/workflows/fern-docs-ci.yml",
-            ".github/workflows/fern-docs-preview.yml",
             ".github/workflows/publish-fern-docs.yml",
         )
         for workflow in workflows:
             with self.subTest(workflow=workflow):
                 self.assertIn("node-version: '22'", read(workflow))
+
+        preview = read(".github/workflows/fern-docs-preview.yml")
+        self.assertNotIn("fern-api", preview)
+        self.assertNotIn("FERN_TOKEN", preview)
 
     def test_prerequisites_disclose_default_quickstart_credentials(self):
         prerequisites = read("fern/versions/latest/pages/get-started/prerequisites.mdx")
@@ -290,6 +293,17 @@ class TestFernDocsLinks(unittest.TestCase):
 
         self.assertEqual([], versionless_links)
         self.assertEqual(5, versioned_links)
+
+    def test_v071_links_stay_in_the_frozen_version(self):
+        pages = REPO_ROOT / "fern/versions/v0.7.1/pages"
+        moving_links = []
+
+        for page in sorted(pages.rglob("*.mdx")):
+            for line_number, line in enumerate(page.read_text().splitlines(), start=1):
+                if re.search(r'(?:\]\(|href=")/main/|NVIDIA-NeMo/Gym/(?:blob|tree)/main/', line):
+                    moving_links.append(f"{page.relative_to(REPO_ROOT)}:{line_number}")
+
+        self.assertEqual([], moving_links)
 
     def test_reward_profile_cards_use_the_generated_heading_anchor(self):
         for version in ("latest", "v0.4.0"):

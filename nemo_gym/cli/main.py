@@ -94,6 +94,7 @@ def _value_flag(
     *,
     aliases: tuple[str, ...] = (),
     choices: tuple[str, ...] | None = None,
+    metavar: str | None = None,
     quote: bool = False,
 ) -> Flag:
     """A `--name VALUE` flag that maps to the Hydra override `+<hydra_key>=VALUE` (omitted when unset).
@@ -102,7 +103,9 @@ def _value_flag(
     """
     dest = name.replace("-", "_")
     return Flag(
-        register=lambda p: p.add_argument(f"--{name}", *aliases, dest=dest, choices=choices, help=flag_help),
+        register=lambda p: p.add_argument(
+            f"--{name}", *aliases, dest=dest, choices=choices, metavar=metavar, help=flag_help
+        ),
         translate_to_hydra=lambda args: (
             [f"+{hydra_key}={_hydra_quote(getattr(args, dest)) if quote else getattr(args, dest)}"]
             if getattr(args, dest) is not None
@@ -172,6 +175,32 @@ def _comma_list_flag(name: str, hydra_key: str, flag_help: str, *, metavar: str)
 
     return Flag(
         register=lambda p: p.add_argument(f"--{name}", dest=dest, metavar=metavar, help=flag_help),
+        translate_to_hydra=to_hydra,
+    )
+
+
+def _compare_candidates_flag() -> Flag:
+    def to_hydra(args: argparse.Namespace) -> list[str]:
+        if args.candidates is None:
+            return []
+
+        paths = args.candidates.strip()
+        # [a] is a literal path. Leave lists such as [a,b] and [[a]] intact for ComparisonConfig.
+        bracketed = paths.startswith("[") and paths.endswith("]")
+        if bracketed and ("," in paths or paths[1:].lstrip().startswith("[")):
+            value = _hydra_quote(paths)
+        else:
+            items = [_hydra_quote(path.strip()) for path in paths.split(",") if path.strip()]
+            value = f"[{','.join(items)}]"
+        return [f"+candidate_rollouts_jsonl_fpaths={value}"]
+
+    return Flag(
+        register=lambda p: p.add_argument(
+            "--candidates",
+            metavar="PATHS",
+            help="Candidate rollout paths in checkpoint order. Use 'a,b' for two checkpoints or '[a,[b1,b2]]' to pool "
+            "two runs of the second checkpoint. Multiple checkpoints are ranked by highest mean/reward by default.",
+        ),
         translate_to_hydra=to_hydra,
     )
 
@@ -499,6 +528,7 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
 
     from nemo_gym.config.config_types import ConfigError
     from nemo_gym.orchestration.api import HOST_ENV_REFS, SubmitConfig
+    from nemo_gym.orchestration.executors.slurm.scheduler import is_sbatch_unanswered
     from nemo_gym.orchestration.submit import is_inspectable, submit
 
     _reject_scratch_namespace_additions(overrides)
@@ -568,6 +598,8 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
     if record is None:
         return
 
+    # Slurm can queue a job and still time out answering, so "failed" would invite a second one.
+    unanswered = [b.benchmark for b in record.failed if is_sbatch_unanswered(b.error or "")]
     if args.json:
         # The record alone, so the output parses.
         print(record.model_dump_json(indent=2))
@@ -578,7 +610,8 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
                 # sbatch's message is not ours to format: `escape` disables markup
                 # for it, so an error carrying square brackets is printed as
                 # written instead of being swallowed or raising MarkupError.
-                rich.print(f"[red]failed[/red] {benchmark.benchmark}: {escape(benchmark.error or '')}")
+                outcome = "[yellow]unknown[/yellow]" if benchmark.benchmark in unanswered else "[red]failed[/red]"
+                rich.print(f"{outcome} {benchmark.benchmark}: {escape(benchmark.error or '')}")
             else:
                 executor_label = {"slurm": "Slurm job", "kubernetes": "Kubernetes Job"}.get(
                     record.executor, f"{record.executor} job"
@@ -592,8 +625,15 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
             print("\n".join(_next_steps(record.gym_job_id)))
 
     if record.failed:
-        names = ", ".join(b.benchmark for b in record.failed)
-        print(f"Error: {len(record.failed)} benchmark(s) failed to submit: {names}", file=sys.stderr)
+        failed = [b.benchmark for b in record.failed if b.benchmark not in unanswered]
+        if failed:
+            print(f"Error: {len(failed)} benchmark(s) failed to submit: {', '.join(failed)}", file=sys.stderr)
+        if unanswered:
+            print(
+                f"Error: Slurm did not say whether it queued {', '.join(unanswered)}. Before submitting again, check "
+                f"`gym job status {record.gym_job_id}`.",
+                file=sys.stderr,
+            )
         sys.exit(1)
 
 
@@ -1847,6 +1887,7 @@ COMMANDS = {
             ),
             _value_flag("rollouts", "rollouts_jsonl_fpath", "Gym rollouts JSONL to export.", quote=True),
             _value_flag("output-dir", "output_dirpath", "New directory for exported trajectories.", quote=True),
+            _value_flag("profile", "profile", "ATIF conversion profile (strict or diagnostic).", quote=True),
             _value_flag("session-id", "session_id", "Stable identifier for the source evaluation run.", quote=True),
             _value_flag(
                 "agent-version", "agent_version", "Version of the agent that produced the rollouts.", quote=True
@@ -2252,19 +2293,49 @@ COMMANDS = {
     ),
     "eval compare": Command(
         target="nemo_gym.cli.eval:compare",
-        summary="Compare baseline and candidate runs, optionally pooling independent repeats.",
+        summary="Compare a checkpoint with a baseline, or select the best of several checkpoints.",
         flags=(
             _value_flag(
                 "baseline",
                 "baseline_rollouts_jsonl_fpath",
-                "Baseline run's rollouts JSONL (its *_aggregate_metrics.json sibling is what gets read today).",
+                "Baseline rollout path, or a quoted list such as '[b1.jsonl,b2.jsonl]' to pool independent runs.",
                 quote=True,
             ),
-            _comma_list_flag(
-                "candidates",
-                "candidate_rollouts_jsonl_fpaths",
-                "Candidate run's rollouts JSONL. Comma-separated list; one candidate is supported today.",
-                metavar="PATH[,PATH...]",
+            _compare_candidates_flag(),
+            _bool_flag(
+                "all-candidates",
+                "all_candidates",
+                "Report each supplied checkpoint against the baseline in input order. "
+                "Mark the selected checkpoint when ranking succeeds.",
+            ),
+            _value_flag(
+                "candidates-without-runs",
+                "candidates_without_runs",
+                "Number of additional screened checkpoints with no supplied results (default: 0). "
+                "Their imputed standard error is the median standard error of the supplied competitors.",
+                metavar="N",
+            ),
+            _value_flag(
+                "maximize",
+                "maximize",
+                "Select the checkpoint with the highest score on this metric.",
+                metavar="METRIC",
+                quote=True,
+            ),
+            _value_flag(
+                "minimize",
+                "minimize",
+                "Select the checkpoint with the lowest score on this metric.",
+                metavar="METRIC",
+                quote=True,
+            ),
+            _value_flag(
+                "screening-report",
+                "screening_report",
+                "Screening comparison JSON. Confirm the selection metric with fresh runs of the selected checkpoint "
+                "and either the complete screening baseline or fresh baseline runs.",
+                metavar="PATH",
+                quote=True,
             ),
             _comma_list_flag(
                 "baseline-runs",
@@ -2287,16 +2358,21 @@ COMMANDS = {
             _comma_list_flag(
                 "baseline-runs-agg-metrics",
                 "baseline_aggregate_metrics_fpaths",
-                "Aggregate-metrics overrides, one per --baseline-runs source in the same order.",
+                "Aggregate-metrics overrides, one per pooled baseline source in the same order.",
                 metavar="PATH[,PATH...]",
             ),
             _comma_list_flag(
                 "candidates-agg-metrics",
                 "candidate_aggregate_metrics_fpaths",
-                "Candidate aggregate-metrics overrides, in --candidates or --candidate-runs order.",
+                "Aggregate-metrics overrides, one per candidate rollout path in input order.",
                 metavar="PATH[,PATH...]",
             ),
-            _value_flag("agent", "agent_name", "Agent to compare on both sides (default: all shared agents)."),
+            _value_flag(
+                "agent",
+                "agent_name",
+                "Agent to compare on both sides. When comparing several checkpoints or selecting the best, "
+                "you can also use the environment server name.",
+            ),
             _value_flag(
                 "confidence-level",
                 "confidence_level",
@@ -2307,13 +2383,15 @@ COMMANDS = {
             _comma_list_flag(
                 "baseline-agents",
                 "baseline_agent_names",
-                "Agent to read from each pooled baseline source, in --baseline-runs order.",
+                "Agent names in pooled baseline source order. When comparing several checkpoints or selecting the "
+                "best, you can name just the ambiguous files.",
                 metavar="NAME[,NAME...]",
             ),
             _comma_list_flag(
                 "candidate-agents",
                 "candidate_agent_names",
-                "Agent to read from each candidate source, in --candidates or --candidate-runs order.",
+                "Agent names in candidate source order. When comparing several checkpoints or selecting the "
+                "best, you can name just the ambiguous files.",
                 metavar="NAME[,NAME...]",
             ),
             _value_flag(

@@ -4,7 +4,7 @@ A NeMo Gym responses API agent that integrates the [Mini-SWE-Agent](https://gith
 
 The agent has two independent paths:
 
-- **Agent sessions** run mini-SWE 2.4.6 inside a benchmark's task sandbox through an Environment Server. See
+- **Agent sessions** run mini-SWE 3.1.0 inside a benchmark's task sandbox through an Environment Server. See
   [Agent sessions](#agent-sessions).
 - **`/run`** runs the SWE-Gym pipeline of an NVIDIA mini-swe-agent fork on this server, in Docker or Singularity, and
   grades the result itself. The rest of this README after [Agent sessions](#agent-sessions) describes it.
@@ -30,7 +30,7 @@ The agent has two independent paths:
 ## Agent sessions
 
 [`configs/mini_swe_agent_sandboxed.yaml`](configs/mini_swe_agent_sandboxed.yaml) runs pinned
-[mini-SWE 2.4.6](https://github.com/SWE-agent/mini-swe-agent/tree/v2.4.6) through Gym's agent sessions: its
+[mini-SWE 3.1.0](https://github.com/SWE-agent/mini-swe-agent/tree/v3.1.0) through Gym's agent sessions: its
 `DefaultAgent` with the package's `mini.yaml` prompts, its local environment, and its `litellm_response` model, which
 calls Gym's Model Server with the Responses API. An Environment Server seeds the session, sends the task as one
 `/v1/responses` call behind the session cookie, closes the session, and then verifies. Pair it with a benchmark by
@@ -38,7 +38,7 @@ configuration alone, for example a Harbor task folder:
 
 ```bash
 gym eval run terminal_bench_4 --agent mini_swe_agent/mini_swe_agent_sandboxed --sandbox docker \
-  --model-type vllm_model --model <model> --model-url <url>
+  --model-type vllm_model --model <model> --model-url <url> ++miniswe_context_window=<tokens>
 ```
 
 The config starts [`sessions_app.py`](sessions_app.py), which serves agent sessions without Ray and refuses `/run`.
@@ -60,7 +60,7 @@ response output are rebuilt from the CLI's records; the model emitted only the b
 
 ### mini-SWE adapters
 
-[`miniswe_sandboxed_agent`](../miniswe_sandboxed_agent/README.md) is deprecated but remains available. It also runs mini-SWE 2.4.6 through agent sessions, and
+[`miniswe_sandboxed_agent`](../miniswe_sandboxed_agent/README.md) is deprecated but remains available. It runs mini-SWE 2.4.6 through agent sessions, and
 the deprecated `terminal_bench_4/miniswe_legacy_agent` and `terminal_bench_science/miniswe_legacy_agent` presets use it.
 Both benchmarks' default `miniswe` presets run `mini_swe_agent` through the Harbor environment server.
 `miniswe_sandboxed_agent` installs mini-SWE in the sandbox at setup, as the
@@ -75,13 +75,15 @@ must keep the older adapter until they have a supported migration path.
 - Terminal Bench 4 Harbor task folders (after `gym dataset pull terminal_bench_4`), in the sandbox the Harbor
   environment server lends.
 - Terminal-Bench-Science v0.1 Harbor task folders (after `gym dataset pull terminal_bench_science`), in the sandbox
-  the Harbor environment server lends. Its two tasks whose working directory is `/` are refused (see that
-  benchmark's README). Its three Compose tasks this route does not support must be excluded from the run.
+  the Harbor environment server lends. Its three Compose tasks this route does not support must be excluded from the
+  run.
+- Terminal-Bench-Science v0.1 on the `terminal_bench_4` resources server
+  (`benchmarks/terminal_bench_science/miniswe_lent.yaml`), which lends the sandbox of all 70 tasks.
 - `example_single_tool_call` behind `single_agent_turn_legacy` with `resources_tool_transports: [mcp]`, in a sandbox
   the agent starts.
 
 No Resources Server lists `mini_swe_agent` in `allowed_agents`, and it has not been evaluated on Terminal Bench 2.1.
-Tasks that set a `SandboxAccess.user` (Harbor tasks with `[agent].user`) or whose workdir is `/` or `/tmp` are
+Tasks that set a `SandboxAccess.user` (Harbor tasks with `[agent].user`) or whose workdir is `/tmp` are
 refused. The sandbox needs glibc 2.28 or newer, or musl, and about 450 MB under `/tmp` (see
 [Installation](#installation)).
 
@@ -95,20 +97,28 @@ refused. The sandbox needs glibc 2.28 or newer, or musl, and about 450 MB under 
 
 There is no host path: `/v1/responses` without an agent session answers HTTP 422. The seed is refused with HTTP 422
 for a required `direct_http` grant, a `SandboxAccess.user` (mini-SWE runs as the sandbox's default user), a relative
-`workdir` or one that is not disjoint from the session directory (such as `/` or `/tmp`), a loopback Model Server URL
-that a remote sandbox cannot reach, a task context that is not a JSON object or declares an MCP server without a
-name, a sandbox with glibc older than 2.28 (no attempt can change the image), and a `network_access` other than
+`workdir` or one other than `/` that is not disjoint from the session directory (such as `/tmp`), a loopback Model
+Server URL that a remote sandbox cannot reach, a task context that is not a JSON object or declares an MCP server
+without a name, a sandbox with glibc older than 2.28 (no attempt can change the image), and a `network_access` other than
 `inherit` for a borrowed sandbox, whose network belongs to its owner. `SandboxAccess.env` is applied to every bash
 command. The seed is also refused when an entry's name begins with `NEMO_GYM_` or is not a shell variable name, or
 when its value holds a NUL character: see
 [Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
 
+### Model server sidecar
+
+For an agent session that borrows a Harbor task sandbox, `model_sidecar` serves the policy model from a sidecar of
+that sandbox. Set it on the Harbor server and on the agent to the same mapping. Mini-SWE calls the model at the
+provider's task-local address and waits for the model listener before activation.
+[Sandboxes](../../fern/versions/latest/pages/infrastructure/sandbox/index.mdx#model-server-sidecar) has the
+requirements and an owner and agent example.
+
 ### Installation
 
 The runtime is installed at seed, before the activation, with
-[`SandboxPythonRuntime`](../../nemo_gym/agents/utils/sandbox_python.py):
+[`SandboxPythonRuntime`](../../nemo_gym/sandbox/python_runtime.py):
 
-- The agent server builds it from [`runtime/requirements.in`](runtime/requirements.in) (mini-SWE 2.4.6, LiteLLM
+- The agent server builds it from [`runtime/requirements.in`](runtime/requirements.in) (mini-SWE 3.1.0, LiteLLM
   1.106.0 with its MCP extra, MCP 2.2.0), constrained to the full lock in
   [`runtime/requirements.txt`](runtime/requirements.txt), and uploads it with a pinned CPython 3.13. The sandbox needs
   no network, no `uv` and no Python of its own: x86_64 or aarch64 Linux with glibc 2.28 or newer (LiteLLM's wheels) or
@@ -119,7 +129,7 @@ The runtime is installed at seed, before the activation, with
 - [`runtime/overrides.txt`](runtime/overrides.txt) leaves out `datasets`, which mini-SWE declares for its batch
   benchmark runners. Agent sessions never import it; without it the runtime is about half the size.
 - A runtime already in the sandbox (`/tmp/nemo-gym-mini-swe-runtime-<key>`, keyed by every pin) is reused only after
-  it imports mini-SWE at version 2.4.6 and its LiteLLM and MCP clients. A new one is checked the same way before it is
+  it imports mini-SWE at version 3.1.0 and its LiteLLM and MCP clients. A new one is checked the same way before it is
   published by an atomic rename, so concurrent or interrupted seeds never expose a partial runtime.
 
 The runner ([`sandbox_runner.py`](sandbox_runner.py)) runs with the runtime's interpreter and `-E -s`, so the task's
@@ -132,14 +142,32 @@ repository and `HOME`. Gym's process supervisor runs the runner and stops it, it
 deadline and on close. The MCP CLI closes its server sessions when it is stopped, which also stops the stdio servers a
 task declares.
 
+### Context compaction
+
+Set `++miniswe_context_window=<tokens>` to the served context limit (vLLM's `--max-model-len`). Without an
+override, mini-SWE looks up `max_input_tokens` in LiteLLM's registry. An unknown window stops the run before the
+first model call with HTTP 422. Use `++miniswe_context_class=full` to reproduce the full-history behavior of 2.4.6.
+
+By [upstream default](https://github.com/SWE-agent/mini-swe-agent/pull/1125), mini-SWE asks the same model for a
+summary when it estimates the next input has reached 90% of the window. The estimate uses the last reply's
+`usage.total_tokens` plus an estimate for later messages. Without reported usage, the check skips that step.
+The next request keeps the system prompt, task and summary. An empty summary leaves the history unchanged.
+Summary calls count toward the step limit. The limit is checked at the start of a step, so a final step with
+a summary can exceed it by one call.
+
+The close bundle retains the full conversation and tool records. Each `context_compaction` observation links
+the summary call to the policy calls on either side when available. Summary calls contribute to usage and
+model-call capture and stay out of the policy turns and verifier output.
+
 ### Model calls
 
 Every model call goes to the rollout-prefixed Model Server URL as `openai/<model>`, with `x-session-id` set to the
 episode's capture key, which is also the reported invocation ID. LiteLLM's and mini-SWE's own retries are off; the
 Model Server keeps its retry policy. Request fields are handled as follows:
 
-- Forwarded to every model call: `instructions`, `temperature`, `top_p`, `max_output_tokens`, `reasoning`, `parallel_tool_calls`, and
-  `tool_choice` when it is `auto` or `required`. Any other `tool_choice` is refused with HTTP 422: the model is offered
+- Forwarded to every model call: `instructions`, `temperature`, `top_p`, `max_output_tokens`, `reasoning`, and `parallel_tool_calls`.
+  Policy calls forward `tool_choice` when it is `auto` or `required`. Summary calls use `none`.
+  Any other request `tool_choice` is refused with HTTP 422: the model is offered
   only the bash tool, so it can neither name another tool nor call none. LiteLLM drops a field that an OpenAI model in
   its cost map does not support (`mini.yaml` sets `drop_params`).
 - Read by the adapter: the text of every `input` message in order is the task; `metadata.agent_timeout_sec` and the

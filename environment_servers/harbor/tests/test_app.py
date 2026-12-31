@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import base64
 import errno
+import hashlib
 import inspect
 import io
 import json
@@ -21,6 +23,7 @@ from aiohttp import ClientResponseError, RequestInfo
 from fastapi.testclient import TestClient
 from multidict import CIMultiDict, CIMultiDictProxy
 from omegaconf import OmegaConf
+from pydantic import ValidationError
 from yarl import URL
 
 import environment_servers.harbor.overlay as overlay
@@ -31,6 +34,7 @@ from environment_servers.harbor.app import (
     HarborEnvironmentServerConfig,
     HarborEpisodeRequest,
     _split_request_sampling,
+    counted_verifier_deadline,
 )
 from environment_servers.harbor.sandboxes import SEED_CREATE_GRACE_S, _is_image_pull_failure
 from environment_servers.harbor.tests.conftest import (
@@ -63,6 +67,7 @@ from environment_servers.harbor.verifier import (
     COLLECT_HOOK_GRACE_S,
     EXIT_RECORD_NAME,
     TIMEOUT_WRAPPER_GUARD,
+    ExportedTrajectory,
     _verifier_image,
     _verifier_runs_task_image,
     _verifier_start,
@@ -73,10 +78,18 @@ from environment_servers.harbor.verifier import (
     summing_components,
     verifier_command,
 )
-from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcomePolicyConfig, OutcomeAction
+from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcomePolicyConfig, ModelSidecarConfig, OutcomeAction
 from nemo_gym.client import ServerClient
 from nemo_gym.config import AggregateMetricsRequest
-from nemo_gym.core import ModelCallSampling, NgFailureEvent, RequestFailureLog, encode_model_sampling, failure_kinds
+from nemo_gym.core import (
+    ModelCallSampling,
+    NgFailureEvent,
+    RequestFailureLog,
+    encode_model_sampling,
+    failure_kinds,
+    is_policy_counted_zero,
+)
+from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION
 from nemo_gym.data.tasks.harbor import (
     BUILT_IMAGES_FILE,
     DIGEST_KEY,
@@ -614,6 +627,15 @@ class TestEpisode:
         spec = server._sandbox_spec(task, "/app")
 
         assert spec.image == pinned and spec.workdir == "/app"
+
+    def test_the_task_budget_counts_the_model_sidecar_start(self, tmp_path, monkeypatch):
+        sidecar = ModelSidecarConfig(
+            image="test/gym:sidecar", upstream_base_url="https://upstream.invalid/v1", start_timeout_s=60
+        )
+        server, task, _, _ = make_server(tmp_path, monkeypatch, model_sidecar=sidecar)
+
+        # The harness starts the sidecar during its setup, so the setup allowance grows by the sidecar's start window.
+        assert server._task_budget_s(task) == 900 + 300 + 60 + 300 + 120 + 30
 
     def test_sandbox_spec_from_task(self, tmp_path, monkeypatch):
         server, task, _, _ = make_server(tmp_path, monkeypatch)
@@ -1264,11 +1286,25 @@ class TestSeedWorkdirAndResources:
         assert api.env == {} and api.resources.cpu is None
 
 
+# The declarations no grant covers: an SSE or stdio MCP server, a streamable-http one the tool-access schema rejects
+# (Harbor takes any name and any URL string) and a skills directory reach a harness only through
+# /tmp/.nemo-gym/task.json.
 TASK_TOOL_CONTEXT_DECLARATIONS = {
     "mcp_servers": '[[environment.mcp_servers]]\nname = "playwright"\ntransport = "sse"\nurl = "http://api:3080/sse"\n',
+    "stdio_mcp_server": (
+        '[[environment.mcp_servers]]\nname = "hello-tools"\ntransport = "stdio"\ncommand = "python"\n'
+        'args = ["/opt/hello-tools/server.py"]\n'
+    ),
+    "mcp_server_name_with_a_space": (
+        '[[environment.mcp_servers]]\nname = "user server"\ntransport = "streamable-http"\n'
+        'url = "http://user-server:8000/mcp"\n'
+    ),
+    "mcp_server_url_without_a_scheme": (
+        '[[environment.mcp_servers]]\nname = "tools"\ntransport = "streamable-http"\nurl = "tools:8000/mcp"\n'
+    ),
     "skills_dir": 'skills_dir = "/app/.skills"\n',
 }
-# A Compose sidecar's MCP server, the kind `task_mcp_grants` can grant (SWE-Interact's simulated user).
+# A Compose sidecar's MCP server, the kind the server grants to the agent (SWE-Interact's simulated user).
 GRANTABLE_MCP_SERVER = (
     '[[environment.mcp_servers]]\nname = "user-server"\ntransport = "streamable-http"\n'
     'url = "http://user-server:8000/mcp"\n'
@@ -1347,56 +1383,77 @@ class TestAgentStage:
         assert response.result.reward == 1.0
         assert any("test.sh" in call["command"] for call in sandbox.execs)
 
-    async def test_a_task_whose_mcp_servers_are_all_granted_as_required_runs_on_a_harness_without_task_json(
-        self, tmp_path, monkeypatch
+    @pytest.mark.parametrize("supports_task_tool_context", [True, False])
+    async def test_a_streamable_http_mcp_server_is_granted_to_every_harness_as_required(
+        self, tmp_path, monkeypatch, supports_task_tool_context
     ):
-        """Hermes or Pi read no task.json, but take required MCP grants, or fail their seed when they cannot."""
-        server, task, sandbox, _ = make_server(
-            tmp_path, monkeypatch, toml=TASK_TOML + GRANTABLE_MCP_SERVER, task_mcp_grants="required"
-        )
-        server.server_client.supports_task_tool_context = False
+        """The grant does not depend on the harness reading task.json or on any server setting: a task that declares
+        an MCP server hands it to the agent, and an agent that cannot connect fails instead of running without it.
+        Hermes or Pi read no task.json, so they take such a task through the grant alone."""
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=TASK_TOML + GRANTABLE_MCP_SERVER)
+        server.server_client.supports_task_tool_context = supports_task_tool_context
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert response.result.reward == 1.0
+        assert any("test.sh" in call["command"] for call in sandbox.execs)
+        (seed,) = server.server_client.seed_bodies()
+        assert seed["tool_accesses"] == [
+            {
+                "kind": "mcp",
+                "name": "user-server",
+                "required": True,
+                "connection": {"transport": "streamable_http", "url": "http://user-server:8000/mcp", "headers": {}},
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        ("declaration", "problem"),
+        [
+            ("mcp_server_name_with_a_space", "name: String should match pattern"),
+            ("mcp_server_url_without_a_scheme", "url: URL scheme should be 'http' or 'https'"),
+        ],
+    )
+    async def test_a_streamable_http_entry_the_grant_schema_rejects_is_left_ungranted_with_a_warning(
+        self, tmp_path, monkeypatch, caplog, declaration, problem
+    ):
+        """HarborMCPServer takes any name and any URL string; the grant schema does not. Such an entry is not granted
+        and not an error of its own: it is warned about with the schema's reason and stays in task.json, so a harness
+        that reads it takes the task as it did before grants were always handed out."""
+        caplog.set_level("WARNING", logger="environment_servers.harbor.app")
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=task_tool_context_toml(declaration))
+        assert server.server_client.supports_task_tool_context is True
 
         response = await run_episode(server, task)
 
         assert response.failure is None, response.failure
         assert response.result.reward == 1.0
         (seed,) = server.server_client.seed_bodies()
-        assert [(access["name"], access["required"]) for access in seed["tool_accesses"]] == [("user-server", True)]
-        assert any("test.sh" in call["command"] for call in sandbox.execs)
-
-    async def test_a_grant_the_tool_access_schema_rejects_is_a_staged_terminal_failure(self, tmp_path, monkeypatch):
-        """The grant lookup runs inside the seed's try: a declaration the grant schema refuses (a name the session
-        contract does not accept) fails the episode at stage agent, terminal, instead of escaping as a 500."""
-        bad = GRANTABLE_MCP_SERVER.replace('name = "user-server"', 'name = "user server"')
-        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=TASK_TOML + bad, task_mcp_grants="required")
-        server.server_client.supports_task_tool_context = False
-
-        response = await run_episode(server, task)
-
-        failure = response.failure
-        assert response.result is None and failure.stage == "agent" and failure.terminal
-        assert not server.server_client.seed_bodies()
-        assert not any("test.sh" in call["command"] for call in sandbox.execs)
+        assert seed["tool_accesses"] == []
+        (warning,) = [r.getMessage() for r in caplog.records if "cannot be granted" in r.getMessage()]
+        assert "(streamable-http) cannot be granted; the tool grant schema rejects it (" in warning
+        assert problem in warning
+        (context_write,) = [c["command"] for c in sandbox.execs if "/tmp/.nemo-gym/task.json" in c["command"]]
+        assert "streamable-http" in context_write
 
     @pytest.mark.parametrize(
-        ("grants", "declaration", "unreached"),
+        ("declaration", "unreached"),
         [
-            ("off", None, "MCP server 'user-server'"),
-            # An optional grant may be skipped by the harness without failing its seed.
-            ("optional", None, "MCP server 'user-server'"),
-            # Only streamable-http entries can be granted; an SSE server still needs task.json.
-            ("required", "mcp_servers", "MCP server 'playwright'"),
+            # Only streamable-http entries can be granted; an SSE or stdio server still needs task.json.
+            ("mcp_servers", "MCP server 'playwright'"),
+            ("stdio_mcp_server", "MCP server 'hello-tools'"),
+            # A streamable-http entry the tool-access schema rejects cannot be granted either.
+            ("mcp_server_name_with_a_space", "MCP server 'user server'"),
+            ("mcp_server_url_without_a_scheme", "MCP server 'tools'"),
             # A skills directory has no grant at all.
-            ("required", "skills_dir", "skills_dir"),
+            ("skills_dir", "skills_dir"),
         ],
     )
-    async def test_task_tools_no_required_grant_covers_are_still_refused(
-        self, tmp_path, monkeypatch, grants, declaration, unreached
-    ):
-        extra = TASK_TOOL_CONTEXT_DECLARATIONS[declaration] if declaration else ""
+    async def test_task_tools_no_grant_covers_are_still_refused(self, tmp_path, monkeypatch, declaration, unreached):
         # `skills_dir` belongs to the [environment] table, so it goes before the array-of-tables entry.
-        toml = TASK_TOML + extra + GRANTABLE_MCP_SERVER
-        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=toml, task_mcp_grants=grants)
+        toml = TASK_TOML + TASK_TOOL_CONTEXT_DECLARATIONS[declaration] + GRANTABLE_MCP_SERVER
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=toml)
         server.server_client.supports_task_tool_context = False
 
         response = await run_episode(server, task)
@@ -1404,10 +1461,14 @@ class TestAgentStage:
         failure = response.failure
         assert response.result is None and failure.stage == "agent" and failure.terminal
         assert unreached in failure.failure_reason
-        assert ("MCP server 'user-server'" in failure.failure_reason) is (grants != "required")
-        # The grant hint is offered only when it would help: an ungranted streamable-http server and grants not
-        # already required. An SSE server or a skills_dir under required grants gets no such advice.
-        assert ("task_mcp_grants: required" in failure.failure_reason) is (grants != "required")
+        # The streamable-http server beside it is granted, so the refusal does not name it, and there is no setting
+        # to advise: the entry that cannot be granted is what the harness must be able to read from task.json.
+        assert "MCP server 'user-server'" not in failure.failure_reason
+        assert "task_mcp_grants" not in failure.failure_reason
+        assert failure.failure_reason.endswith("harness that declares supports_task_tool_context in its seed response")
+        # The harness was seeded with the grant before the refusal, and nothing was verified.
+        (seed,) = server.server_client.seed_bodies()
+        assert [(access["name"], access["required"]) for access in seed["tool_accesses"]] == [("user-server", True)]
         assert not any("test.sh" in call["command"] for call in sandbox.execs)
 
     async def test_a_task_without_tool_declarations_runs_on_any_harness(self, tmp_path, monkeypatch):
@@ -1742,7 +1803,7 @@ class TestVerify:
         commands = [call["command"] for call in sandbox.execs]
         prepare = next(command for command in commands if "-mindepth 1 -delete" in command)
         steps = prepare.split(" && ")
-        clear = steps.index("rm -rf -- /logs/agent/trajectory.json")
+        clear = steps.index("rm -rf -- /logs/agent/trajectory.json /logs/agent/trajectory-images")
         # After the roots exist as directories (a linked /logs/agent was unlinked and remade just before), and
         # before the wipe of the verifier's folders; nothing else under /logs/agent is deleted.
         assert steps[clear - 1] == "mkdir -p /tests /logs/verifier /logs/agent"
@@ -1768,16 +1829,24 @@ class TestVerify:
         (root / "logs" / "verifier" / "reward.json").write_text('{"reward": 1}')
         (root / "logs" / "verifier" / "actions.jsonl").write_text("{}\n")  # an undeclared sidecar input: removed
         (agent_logs / "agent.log").write_text("kept")
+        (root / "elsewhere").mkdir()
+        (root / "elsewhere" / "kept.png").write_bytes(b"png")
         if planted == "dangling_symlink":
             (agent_logs / "trajectory.json").symlink_to(root / "nowhere")
+            # The images folder as a link to a folder elsewhere: the upload would unpack through it.
+            (agent_logs / "trajectory-images").symlink_to(root / "elsewhere", target_is_directory=True)
         else:
             (agent_logs / "trajectory.json" / "sub").mkdir(parents=True)
+            (agent_logs / "trajectory-images").mkdir()
+            (agent_logs / "trajectory-images" / "planted.png").write_bytes(b"planted")
         command = prepare.replace("/tests", str(root / "tests")).replace("/logs", str(root / "logs"))
 
         subprocess.run(["sh", "-c", command], check=True)
 
-        planted_path = agent_logs / "trajectory.json"
-        assert not planted_path.exists() and not planted_path.is_symlink()
+        for name in ("trajectory.json", "trajectory-images"):
+            planted_path = agent_logs / name
+            assert not planted_path.exists() and not planted_path.is_symlink()
+        assert (root / "elsewhere" / "kept.png").read_bytes() == b"png"
         assert (agent_logs / "agent.log").read_text() == "kept"
         assert list((root / "tests").iterdir()) == []
         assert list((root / "logs" / "verifier").iterdir()) == []
@@ -2033,11 +2102,27 @@ class TestVerify:
             test_result=SandboxExecResult(stdout="", stderr="", return_code=137),
             test_elapsed=120,
         )
-        _, _, _, response = await self.verified(tmp_path, monkeypatch, sandbox)
+        with RequestFailureLog.capture() as log:
+            _, _, _, response = await self.verified(tmp_path, monkeypatch, sandbox)
         result = response.result
         assert result.reward == 0.0 and result.mask_sample is False
         assert result.failure_kind == "harbor:verifier_timeout"
         assert "still running" in result.failure_reason
+        [event] = log.report.events.values()
+        assert event.operation == SCORED_DESPITE_FAILURE_OPERATION
+        assert event.failure_kind == result.failure_kind
+        assert event.failure_reason == result.failure_reason
+        # The measured zero is recorded as the row's decision, classified as a verification-stage failure.
+        row = result.model_dump(mode="json")
+        assert (row["failure_outcome_action"], row["failure_outcome_attribution"]) == ("count_as_zero", "evaluation")
+        assert is_policy_counted_zero(row)
+
+    def test_only_an_unmasked_verifier_deadline_carries_the_counted_zero(self):
+        assert counted_verifier_deadline(
+            {"reward": 0.0, "mask_sample": False, "failure_kind": "harbor:missing_reward"}
+        ) == {"reward": 0.0, "mask_sample": False, "failure_kind": "harbor:missing_reward"}
+        masked = {"reward": 0.0, "mask_sample": True, "failure_kind": "harbor:verifier_timeout"}
+        assert counted_verifier_deadline(masked) == masked
 
     async def test_reward_written_before_the_kill_still_counts(self, tmp_path, monkeypatch):
         sandbox = FakeSandbox(
@@ -2223,7 +2308,7 @@ class TestSeparateVerification:
 
     CLEAR_TRAJECTORY = (
         "if test -L /logs/agent; then rm -- /logs/agent; fi && mkdir -p /logs/agent "
-        "&& rm -rf -- /logs/agent/trajectory.json"
+        "&& rm -rf -- /logs/agent/trajectory.json /logs/agent/trajectory-images"
     )
 
     def with_artifacts(self, *sources: str) -> str:
@@ -2330,7 +2415,7 @@ class TestSeparateVerification:
         logs_dir = tmp_path / "logs"
         logs_dir.mkdir()
 
-        await server._upload_trajectory(verifier, b"{}", logs_dir, restored=restored)
+        await server._upload_trajectory(verifier, ExportedTrajectory(b"{}"), logs_dir, restored=restored)
 
         commands = [c["command"] for c in verifier.execs]
         assert (self.CLEAR_TRAJECTORY in commands) is cleared
@@ -4347,6 +4432,7 @@ def test_server_config_holds_only_deployment_settings():
         "agent_outcome_policy",
         "tasksets",
         "sandbox_provider",
+        "model_sidecar",
         "sandbox_ready_timeout_s",
         "sandbox_ttl_slack_s",
         "sandbox_provider_options",
@@ -4362,7 +4448,6 @@ def test_server_config_holds_only_deployment_settings():
         "step_setup_timeout_s",
         "image_pull_retries",
         "separate_verifier_for_artifacts",
-        "task_mcp_grants",
         "turn_sessions",
         "request_sampling_to_model_calls",
         "compose_variables",
@@ -4370,6 +4455,13 @@ def test_server_config_holds_only_deployment_settings():
     }
     source = inspect.getsource(HarborEnvironmentServerConfig).lower()
     assert not any(word in source for word in ("terminal", "tb4", "tb2", "swe", "nextjs", "hello-world"))
+
+
+def test_the_removed_task_mcp_grants_setting_is_refused_instead_of_ignored(tmp_path, monkeypatch):
+    """A task's MCP servers always reach the agent, so a config that still sets `task_mcp_grants` fails to load: the
+    server config forbids unknown keys, and no value of the old setting would mean what it did."""
+    with pytest.raises(ValidationError, match="task_mcp_grants"):
+        make_server(tmp_path, monkeypatch, task_mcp_grants="required")
 
 
 class TestTaskSkills:
@@ -5051,20 +5143,27 @@ class TestGeneralization:
         assert verifier_exec["env"] == {"JUDGE": "sk-judge", "MODE": "strict"}
         assert "sk-from-the-process" not in str(sandbox.execs)
 
-    async def test_failed_trajectory_export_masks_the_turn_before_test_sh(self, tmp_path, monkeypatch):
-        from nemo_gym.trajectory import AtifExportError
-
+    @pytest.mark.parametrize("url", ["https://[bad/crop.png", "https:///crop.png", "https://example.com:bad/crop.png"])
+    async def test_failed_trajectory_export_masks_the_turn_before_test_sh(self, tmp_path, monkeypatch, url):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        turn = agent_response().model_dump(mode="json")
+        turn["output"] = [
+            {"type": "function_call", "call_id": "call-1", "name": "crop", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "call-1",
+                "output": [{"type": "input_image", "image_url": url, "detail": "auto"}],
+            },
+            *turn["output"],
+        ]
+        server.server_client.turn_response = turn
 
-        def broken_export(request, agent_response):
-            raise AtifExportError("transcript[3]: unsupported transcript item")
-
-        monkeypatch.setattr(server, "_export_trajectory", broken_export)
         response = await run_episode(server, task)
 
         result = response.result
+        assert result is not None, response.failure
         assert result.mask_sample is True and result.failure_kind == "harbor:trajectory_export_failed"
-        assert "unsupported transcript item" in result.failure_reason
+        assert "output[0].image_url" in result.failure_reason
         assert result.verifier_mode is None and result.response.id == "response"
         assert not any("test.sh" in call["command"] for call in sandbox.execs)
         assert sandbox.stopped and not server._sandboxes
@@ -5096,6 +5195,49 @@ class TestGeneralization:
         assert steps[1]["observation"]["results"][0]["content"] == "(terminal unchanged)"
         assert steps[2]["message"] == "echo hello > hello.txt"
         assert trajectory["extra"]["nemo_gym"]["conversion"]["reasons"] == ["refusal"]
+
+    async def test_a_transcript_with_images_reaches_test_sh_with_its_image_files(self, tmp_path, monkeypatch):
+        """An image a tool returned (a crop, a screenshot) failed the export, and the turn was masked as
+        harbor:trajectory_export_failed before test.sh. Now each image is a file under /logs/agent/trajectory-images
+        that its image part names, uploaded with trajectory.json, and the episode is graded."""
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        png = b"\x89PNG\r\n\x1a\n a crop"
+        url = "data:image/png;base64," + base64.b64encode(png).decode()
+        image = {"type": "input_image", "image_url": url, "detail": "auto"}
+        turn = agent_response().model_dump(mode="json")
+        answer = turn["output"][0]
+        turn["output"] = [
+            {"type": "function_call", "id": "fc-1", "call_id": "call-1", "name": "crop", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "call-1",
+                "output": [{"type": "input_text", "text": "x"}, image],
+            },
+            {**answer, "id": "message-1", "content": [{**answer["content"][0], "text": "Look again."}]},
+            {"type": "message", "role": "user", "content": [image]},
+            answer,
+        ]
+        server.server_client.turn_response = turn
+
+        response = await run_episode(server, task)
+
+        result = response.result
+        assert result is not None, response.failure
+        assert result.mask_sample is False and result.failure_kind is None and result.reward == 1.0
+        name = f"trajectory-images/{hashlib.sha256(png).hexdigest()}.png"
+        part = {"type": "image", "source": {"media_type": "image/png", "path": name}}
+        logs = Path(result.verifier_logs_dir)
+        steps = json.loads((logs / "trajectory.json").read_text())["steps"]
+        assert steps[1]["observation"]["results"][0]["content"] == [{"type": "text", "text": "x"}, part]
+        assert steps[2]["observation"]["results"][0]["content"] == [part]
+        # One file for the image both parts name: kept on the host and uploaded before test.sh, opened to every reader.
+        assert (logs / name).read_bytes() == png
+        assert uploaded_file(sandbox, posixpath.basename(name)) == [png]
+        commands = [call["command"] for call in sandbox.execs]
+        readable = commands.index(
+            "chmod a+r /logs/agent/trajectory.json && chmod -R a+rX /logs/agent/trajectory-images"
+        )
+        assert readable < next(i for i, c in enumerate(commands) if "test.sh" in c and "timeout" in c)
 
     async def test_terminus_shaped_transcript_exports_user_turns_as_observations(self, tmp_path, monkeypatch):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)

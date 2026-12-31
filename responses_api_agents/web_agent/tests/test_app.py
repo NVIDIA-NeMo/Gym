@@ -1424,7 +1424,7 @@ async def test_seed_session_uses_independent_long_poll_timeout():
     agent = _agent(
         resources_request_timeout_secs=0.01,
         seed_request_timeout_secs=0.2,
-        run_timeout_secs=1.0,
+        run_timeout_secs=30.0,
     )
 
     async def post(server_name, url_path, json=None, cookies=None, **kwargs):
