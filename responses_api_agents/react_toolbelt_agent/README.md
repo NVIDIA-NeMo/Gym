@@ -9,7 +9,8 @@ stops the process and disconnects from the sandbox.
 ## Session contract
 
 - Seed with direct sandbox access and streamable HTTP MCP grants. Each grant carries its own
-  headers. Same-origin redirects are allowed. A missing required server fails the run before
+  headers. A required grant over `sse` or `stdio` is rejected at seed, and an optional one is
+  left out. Same-origin redirects are allowed. A missing required server fails the run before
   inference. A missing optional server leaves an observation gap. MCP names must have unambiguous
   prefixes and tools cannot shadow the built-in Toolbelt functions. The runner accepts no
   task-supplied process environment, extra request tools or prompt override.

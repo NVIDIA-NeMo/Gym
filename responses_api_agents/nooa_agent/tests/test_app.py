@@ -652,6 +652,93 @@ def test_seed_refuses_mcp_servers_the_agent_could_not_name(seeding, names, messa
     assert sandbox.commands == [] and not sandbox.disconnected  # refused before the sandbox is touched
 
 
+def _stdio_and_sse_grants(
+    *, required: bool = True, env: dict[str, str] | None = None, headers: dict[str, str] | None = None
+):
+    """The grants the `harbor` environment server gives for a task's own stdio and SSE servers, which carry no
+    environment and no headers."""
+    from nemo_gym.server_runtime import MCPSSEConnection, MCPStdioConnection, MCPToolAccess
+
+    stdio = MCPStdioConnection(command="npx", args=["@playwright/mcp"], env=env or {})
+    sse = MCPSSEConnection(url="http://docs:8000/sse", headers=headers or {})
+    return [
+        MCPToolAccess(name="playwright", required=required, connection=stdio),
+        MCPToolAccess(name="docs", required=required, connection=sse),
+    ]
+
+
+def test_seed_writes_a_stdio_or_sse_grant_as_a_tasks_own_server_of_that_transport(seeding):
+    agent, provider, sandbox, _, monkeypatch = seeding
+    monkeypatch.setattr(app_module, "stage_runtime", _python)
+    monkeypatch.setattr(NOOAAgent, "effective_tool_accesses", lambda self, body: _stdio_and_sse_grants())
+    state = asyncio.run(agent._seed_agent_session_state(_seed_request()))
+    declared = [
+        {"name": "playwright", "transport": "stdio", "command": "npx", "args": ["@playwright/mcp"]},
+        {"name": "docs", "transport": "sse", "url": "http://docs:8000/sse"},
+    ]
+    # What the worker got for these servers before they were granted, when it read them from the task's own file.
+    assert state.mcp_servers == app_module.task_tool_context({}, {"mcp_servers": declared})
+    assert state.mcp_servers == {
+        "playwright": {"command": "npx", "args": ["@playwright/mcp"], "required": True},
+        "docs": {"url": "http://docs:8000/sse", "transport": "sse", "required": True},
+    }
+    # The task's file names the same servers: each is configured once, from its grant.
+    assert app_module.task_tool_context(state.mcp_servers, {"mcp_servers": declared}) == state.mcp_servers
+
+
+def test_a_stdio_or_sse_grant_keeps_its_environment_and_headers_in_the_form_the_installed_worker_accepts():
+    grants = _stdio_and_sse_grants(required=False, env={"MAGIC_LOG": "/tmp/m.log"}, headers={"X-Key": "k"})
+    servers = app_module._mcp_grants(grants, transports=("streamable-http", "sse", "stdio"))
+    assert servers == {
+        "playwright": {
+            "command": "npx",
+            "args": ["@playwright/mcp"],
+            "env": {"MAGIC_LOG": "/tmp/m.log"},
+            "required": False,
+        },
+        "docs": {"url": "http://docs:8000/sse", "transport": "sse", "headers": {"X-Key": "k"}, "required": False},
+    }
+    # The installed Atom harness's own check takes both, with what they carry.
+    atom = pytest.importorskip("nooa_atom.gym")
+    assert atom._parse_mcp_grants(servers) == {
+        "playwright": (
+            {
+                "command": "npx",
+                "transport": "stdio",
+                "args": ["@playwright/mcp"],
+                "env": {"MAGIC_LOG": "/tmp/m.log"},
+            },
+            False,
+        ),
+        "docs": ({"url": "http://docs:8000/sse", "transport": "sse", "headers": {"X-Key": "k"}}, False),
+    }
+
+
+@pytest.mark.parametrize(
+    ("transports", "message"),
+    [
+        (("streamable-http",), "'playwright' uses the stdio transport"),
+        (("streamable-http", "stdio"), "'docs' uses the sse transport"),
+    ],
+)
+def test_seed_refuses_a_required_grant_over_a_transport_the_worker_lacks_and_leaves_an_optional_one_out(
+    seeding, transports, message
+):
+    agent, provider, sandbox, _, monkeypatch = seeding
+    monkeypatch.setattr(app_module, "stage_runtime", _python)
+    agent.config.task_mcp_transports = transports
+    grants = _stdio_and_sse_grants()
+    monkeypatch.setattr(NOOAAgent, "effective_tool_accesses", lambda self, body: grants)
+    with pytest.raises(HTTPException) as info:
+        asyncio.run(agent._seed_agent_session_state(_seed_request()))
+    assert info.value.status_code == 422 and message in info.value.detail
+    assert sandbox.commands == [] and not sandbox.disconnected  # refused before the sandbox is touched
+
+    grants = _stdio_and_sse_grants(required=False)
+    state = asyncio.run(agent._seed_agent_session_state(_seed_request()))
+    assert list(state.mcp_servers) == (["playwright"] if "stdio" in transports else [])
+
+
 # -- activation outcome and close -----------------------------------------------------------------
 
 
@@ -1424,6 +1511,27 @@ def test_a_sandbox_the_agent_creates_is_restricted_before_it_is_created(seeding,
     hosts = {rule["target"] for rule in spec.provider_options["network_policy"]["egress"]}
     assert "10.1.2.3" in hosts  # the model server
     assert ("tools.internal" in hosts) == (policy == "model_and_tools")
+
+
+def test_a_stdio_grant_adds_no_host_to_the_network_of_a_sandbox_the_agent_creates(seeding):
+    """The worker starts a stdio server inside the sandbox, so only the SSE server's host is allowed."""
+    agent, provider, sandbox, _, monkeypatch = seeding
+    agent.config.network_access = "model_and_tools"
+    agent.config.sandbox_config = {"image": "python:3.13-slim"}
+    monkeypatch.setattr(NOOAAgent, "effective_tool_accesses", lambda self, body: _stdio_and_sse_grants())
+    specs = []
+    start = app_module.AsyncSandbox.start
+
+    async def recording_start(self, spec, *, take_ownership=None):
+        specs.append(spec)
+        return await start(self, spec, take_ownership=take_ownership)
+
+    monkeypatch.setattr(app_module.AsyncSandbox, "start", recording_start)
+    monkeypatch.setattr(app_module, "stage_runtime", _python)
+    asyncio.run(agent._seed_agent_session_state(_seed_request(borrowed=False)))
+    (spec,) = specs
+    hosts = {rule["target"] for rule in spec.provider_options["network_policy"]["egress"]}
+    assert hosts == {"10.1.2.3", "docs"}
 
 
 def test_the_default_leaves_an_owned_sandbox_on_the_providers_network(seeding):

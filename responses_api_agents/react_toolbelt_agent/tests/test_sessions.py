@@ -17,7 +17,13 @@ from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, SandboxAccess, SandboxExecResult
-from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
+from nemo_gym.server_runtime import (
+    DirectHTTPToolAccess,
+    MCPSSEConnection,
+    MCPStdioConnection,
+    MCPStreamableHTTPConnection,
+    MCPToolAccess,
+)
 from nemo_gym.trajectory import transcript_to_atif
 from responses_api_agents.react_toolbelt_agent import app
 from responses_api_agents.react_toolbelt_agent.app import ReactToolbeltAgent, ReactToolbeltAgentConfig, Sampling
@@ -35,6 +41,13 @@ _GRANT = MCPToolAccess(
     connection=MCPStreamableHTTPConnection(
         url=AnyHttpUrl("http://localhost:5001/mcp"), headers={"X-App": "session-token"}
     ),
+)
+# Grants over the transports the runner's client lacks: it connects to each server by its URL over streamable HTTP.
+_STDIO_GRANT = MCPToolAccess(
+    name="magic", required=True, connection=MCPStdioConnection(command="python3", args=["/opt/magic/server.py"])
+)
+_SSE_GRANT = MCPToolAccess(
+    name="memory", required=True, connection=MCPSSEConnection(url=AnyHttpUrl("http://memory:9000/sse"))
 )
 _CLOSE = {"agent_session_id": "session", "episode_id": _EPISODE.model_dump(mode="json")}
 
@@ -207,6 +220,10 @@ def test_borrow_stage_once_verify_and_disconnect(
                 DirectHTTPToolAccess(name="shell", base_url=AnyHttpUrl("http://host"), required=True),
             ]
         },
+        {"tool_accesses": [_GRANT, _STDIO_GRANT]},
+        {"tool_accesses": [_GRANT, _SSE_GRANT]},
+        # Optional grants over those transports are left out, which leaves this session without a server.
+        {"tool_accesses": [_STDIO_GRANT.model_copy(update={"required": False})]},
     ],
 )
 def test_rejects_unusable_seed_before_install(agent: ReactToolbeltAgent, sandbox: AsyncMock, changes: dict) -> None:
@@ -215,6 +232,19 @@ def test_rejects_unusable_seed_before_install(agent: ReactToolbeltAgent, sandbox
     )
     assert "ignored-value" not in detail
     sandbox.upload.assert_not_awaited()
+
+
+def test_a_required_grant_over_stdio_or_sse_is_named_and_an_optional_one_left_out(
+    agent: ReactToolbeltAgent, client: TestClient
+) -> None:
+    refused = client.post("/v1/agent_sessions", json=_seed(tool_accesses=[_GRANT, _STDIO_GRANT, _SSE_GRANT]))
+    assert refused.status_code == 422
+    assert "required grants it cannot use: magic (stdio), memory (sse)" in refused.json()["detail"]
+
+    optional = [grant.model_copy(update={"required": False}) for grant in (_STDIO_GRANT, _SSE_GRANT)]
+    seeded = client.post("/v1/agent_sessions", json=_seed(tool_accesses=[_GRANT, *optional]))
+    assert seeded.status_code == 200, seeded.text
+    assert agent._require_agent_session("session").grants == [_GRANT]
 
 
 @pytest.mark.parametrize(

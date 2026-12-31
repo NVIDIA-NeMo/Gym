@@ -47,7 +47,7 @@ from nemo_gym.sandbox import (
     resolve_provider_config,
     upload_text,
 )
-from nemo_gym.server_runtime import MCPToolAccess
+from nemo_gym.server_runtime import MCPToolAccess, mcp_grants_over, unusable_required_grants
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.react_toolbelt_agent.runtime import ARCHIPELAGO_COMMIT, RUNTIME, install_runtime
 from responses_api_agents.react_toolbelt_agent.transcript import observations, response_from_report
@@ -61,6 +61,10 @@ class Sampling(BaseModel):
     reasoning_effort: Literal["low", "medium", "high", "max"] | None = "high"
     temperature: float = Field(default=1.0, ge=0)
     top_p: float = Field(default=0.95, gt=0, le=1)
+
+
+# The MCP transport of the sandbox runner's client, which connects to each grant by its URL.
+TOOLBELT_MCP_TRANSPORTS = frozenset({"streamable_http"})
 
 
 class ReactToolbeltAgentConfig(BaseResponsesAPIAgentConfig):
@@ -179,12 +183,14 @@ class ReactToolbeltAgent(SimpleResponsesAPIAgent):
             raise AgentSeedRejectedError("ReAct Toolbelt requires direct sandbox access")
         # This MCP-only harness consumes no task-supplied process settings or provider credentials.
         check_sandbox_access_env(access, harness="ReAct Toolbelt", reserved_names=tuple(access.env))
-        grants = []
-        for tool in self.effective_tool_accesses(body):
-            if isinstance(tool, MCPToolAccess):
-                grants.append(tool)
-            elif tool.required:
-                raise AgentSeedRejectedError(f"ReAct Toolbelt cannot use required non-MCP grant {tool.name!r}")
+        accesses = self.effective_tool_accesses(body)
+        if unusable := unusable_required_grants(accesses, TOOLBELT_MCP_TRANSPORTS):
+            raise AgentSeedRejectedError(
+                "ReAct Toolbelt takes only streamable HTTP MCP grants; required grants it cannot use: "
+                + ", ".join(unusable)
+            )
+        # An optional grant of another kind, or over another transport, is left out.
+        grants = mcp_grants_over(accesses, TOOLBELT_MCP_TRANSPORTS)
         if not grants:
             raise AgentSeedRejectedError("ReAct Toolbelt requires at least one MCP server")
         # FastMCP exposes a flat {server}_{tool} catalog. An overlapping namespace could make

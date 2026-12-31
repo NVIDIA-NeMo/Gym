@@ -44,7 +44,13 @@ from nemo_gym.sandbox import (
     SandboxSpec,
     python_runtime,
 )
-from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
+from nemo_gym.server_runtime import (
+    DirectHTTPToolAccess,
+    MCPSSEConnection,
+    MCPStdioConnection,
+    MCPStreamableHTTPConnection,
+    MCPToolAccess,
+)
 from nemo_gym.trajectory import transcript_to_atif
 from responses_api_agents.stirrup_agent import app, sandbox
 from responses_api_agents.stirrup_agent.app import StirrupAgentWrapper, StirrupAgentWrapperConfig
@@ -671,6 +677,31 @@ def test_a_session_requiring_mcp_tools_is_rejected_when_mcp_is_disabled(client: 
 
     assert response.status_code == 422
     assert "Stirrup does not support required MCP tool access: gdpval.mcp" in response.json()["detail"]
+
+
+def test_a_required_grant_over_stdio_or_sse_is_rejected_and_an_optional_one_left_out(
+    agent: StirrupAgentWrapper, client: TestClient, root: Path
+) -> None:
+    """The runner's MCP client connects by URL over streamable HTTP, so it could neither start nor reach these."""
+    agent.config.mcp_tools = True
+    stdio = MCPStdioConnection(command="python3", args=["/opt/magic/server.py"])
+    sse = MCPSSEConnection.model_validate({"url": "http://memory:9000/sse"})
+
+    def grants(required: bool) -> list[MCPToolAccess]:
+        return [
+            MCPToolAccess(name="magic", required=required, connection=stdio),
+            MCPToolAccess(name="memory", required=required, connection=sse),
+        ]
+
+    response = _seed(client, sandbox_access=_sandbox_access(), tool_accesses=[_TOOL_ACCESS, *grants(True)])
+
+    assert response.status_code == 422
+    assert "required grants it cannot use: magic (stdio), memory (sse)" in response.json()["detail"]
+
+    response = _seed(client, sandbox_access=_sandbox_access(str(root)), tool_accesses=[_TOOL_ACCESS, *grants(False)])
+
+    assert response.status_code == 200, response.text
+    assert agent._require_agent_session("agent-session").mcp_accesses == []
 
 
 _MCP_TOKEN = "test-filesystem-credential"

@@ -15,7 +15,8 @@ Stirrup runs only in agent sessions, seeded by an environment server with these 
 - At most one `direct_http` tool access: the resources server's routes and the session cookies. A request with `tools`
   needs it, unless its only tools are the web tools the runner answers itself (see [Web tools](#web-tools)).
 - With `mcp_tools: true`, one or more streamable HTTP MCP servers. The runner connects from inside the sandbox
-  before the first model call, names each tool `<server>_<tool>`, and closes its connections on exit. A missing
+  before the first model call, names each tool `<server>_<tool>`, and closes its connections on exit. A required
+  grant over `sse` or `stdio` is rejected at seed, and an optional one is left out. A missing
   required server or a conflicting required tool name fails the run. A skipped optional server leaves an
   `mcp_server_skipped` observation gap. The model receives both the tool's text and its structured result
   unless a text block already contains the same JSON. The runner gives MCP sessions five seconds in total
