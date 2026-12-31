@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+config_paths:
+  - responses_api_models/vllm_model/configs/vllm_model.yaml
+
+num_repeats: 4
+policy_model_name: policy-model
+policy_api_key: ${oc.env:POLICY_API_KEY,EMPTY}
+policy_model:
+  responses_api_models:
+    vllm_model:
+      # Materialized task rows do not take responses_create_params overrides.
+      sampling_overrides:
+        temperature: 1.0
+        top_p: 0.95
+      # Let the harness compact a full prompt, and fit the requested output to the space that remains.
+      propagate_context_overflow_errors: true
+      refit_output_budget_to_prompt: true
+
+builds:
+  tool: docker
+  platform: linux/amd64
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      sandbox_ready_timeout_s: 7200
+      default_episode_timeout_seconds: 45000
+      harness_setup_allowance_s: 900
+      # APEX_JUDGE_API_KEY is resolved by the separate verifier from the
+      # environment server's process environment. Keep it out of saved YAML.
+      secrets:
+        REWARDKIT_JUDGE: ${oc.select:judge_model_name,openrouter/deepseek/deepseek-v4.1-flash}
+        REWARDKIT_REASONING_EFFORT: ${oc.select:judge_reasoning_effort,low}
+        APEX_JUDGE_BASE_URL: ${oc.select:judge_base_url,https://openrouter.ai/api/v1}

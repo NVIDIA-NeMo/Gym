@@ -76,8 +76,9 @@ The task sandbox runs on OpenSandbox:
 - `OPENSANDBOX_DOMAIN` and `OPENSANDBOX_API_KEY` — the OpenSandbox endpoint and key
 - `GDPVAL_SANDBOX_IMAGE` — the sandbox image (see `resources_servers/gdpval/README.md`)
 - `TAVILY_API_KEY` — for the `web_search` and `fetch_web_page` tools
-- `PERSIST_DELIVERABLES_DIR` — an absolute directory for the persisted deliverables. There is no default, so runs
-  do not share one by accident
+- For `--output results/model-a.jsonl`, deliverables default to `results/gdpval/model-a.jsonl/deliverables_cache/`.
+  Set `PERSIST_DELIVERABLES_DIR` to an absolute path to override this or reuse a previous cache.
+  Give each run its own output directory. Standalone servers without an output path require an explicit directory.
 
 The agent runs inside the sandbox and calls the model and resources servers from there, so pass
 `++use_absolute_ip=true` when the servers' default addresses are not reachable from the sandbox. With a model sidecar
@@ -110,7 +111,8 @@ the deliverable files (the same layout the Stirrup agent persists).
 
 A reference directory can also be an `s3://bucket/prefix` URI with that layout. `/verify` then downloads only the
 task it judges, skipping `history.json` and `history.pkl`, into `reference_cache_dir` (default: a directory under
-the temp dir), using the server's AWS credentials.
+the temp dir), using the server's AWS credentials. It does not download a cached task again, so after adding files to
+a task in the bucket, delete that task from the cache.
 
 ## Run multi-stage adaptive ELO (Best Practice - AA v2 Benchmark Method)
 
@@ -200,7 +202,7 @@ finite. Until then the next stage is not planned:
   (default 3) attempts per row.
 - If no row is left to retry (the rest are terminal or out of attempts), the run
   writes its rollouts and then fails, without aggregate metrics. That needs a
-  `partial_completion` policy or a data fix, not a resume.
+  `partial_completion` policy or a data fix first; a resume alone does not help.
 
 An agent timeout (`agent_timeout`) that kept the agent's answer is the model's
 result: it is never run again, in process or on `--resume`, and it holds no
@@ -231,9 +233,13 @@ agent stage is never retried in process, and is waived only with
 `tolerate_unresolved: true`, which waives any persisted failure class, including
 agent-server outages (`agent_request_failed`), so set the coverage floors tight.
 A missing reference deliverable (`reference_missing`) is terminal: the row is an
-omission from the first launch, with or without `tolerate_unresolved`, and
-`--resume` does not retry it. `transport_assignment_repair` with
-`reference_availability_only: true` avoids it when a stage is planned.
+omission from the first launch, with or without `tolerate_unresolved`, and its
+`failure_reason` names the reference. Until a policy accepts the stage without the row,
+add the deliverable and `--resume` judges the saved answer again, if the row has
+attempts left (`NEMO_GYM_MAX_ROLLOUT_ATTEMPTS`).
+`transport_assignment_repair` with `reference_availability_only: true` avoids the failure
+when a stage is planned. Set it from the first launch, because adding it on a resume
+starts the run fresh.
 Undispatched or drained rows always keep the stage open. Terminal and
 max-attempt omissions still count against every coverage floor.
 
@@ -264,7 +270,7 @@ still scored, but reports `final_stage_degraded: 1` and no flat headline.
 ### Deliverables and re-judging
 
 `/verify` persists each deliverable to `task_<id>/repeat_<n>/` under the GDPVal
-resources server's `persist_deliverables_dir` (`PERSIST_DELIVERABLES_DIR`, required). Use
+resources server's `persist_deliverables_dir` (`PERSIST_DELIVERABLES_DIR` to override). Use
 an absolute path; `transport_assignment_repair` requires one. A task that recurs
 in a later stage is judged from its persisted deliverable instead of re-running
 the policy.
@@ -291,8 +297,8 @@ file as `judge_failed`, and `gym eval reverify --judge-failed-only` judges it
 again. In comparison mode a judging failure is a retryable environment-server
 failure. In a multi-stage run, a retry (in process with
 `multistage.retry_inprocess`, or on `--resume`) judges the persisted deliverable
-again without the policy. A single-pass `--resume` runs the policy again and
-replaces the persisted deliverable, and `--judge-failed-only` does not cover
+again without the policy. A single-pass `--resume` does not judge or run a row
+again if its failure kept the answer, and `--judge-failed-only` does not cover
 comparison mode.
 
 To collect deliverables without judging them, for example for a reference set,
@@ -302,6 +308,12 @@ set `++gdpval_resources_server.resources_servers.gdpval.judge_deliverables=false
 in the output with their `deliverables_dir`, and aggregation skips them.
 
 ### Full run as a single stage
+
+For a targeted run, `task_ids` restricts the sampling pool before each stage. A first-stage
+`num_models` cap selects the anchors closest to the median reference ELO, breaking ties by ID.
+For single-pass comparison, set `default_reference_ids` on the GDPVal resources server to
+limit the references. An explicit request list takes precedence, including an empty list.
+An ID that is not configured counts as a missing reference.
 
 The default (no `multistage.*`) is unchanged: all tasks vs. all references (each
 deliverable judged against every configured reference). A single **multi-stage**
@@ -378,7 +390,10 @@ gym eval run \
 
 A resume dispatches the rows that did not finish again. A row that failed during
 verification, or that a later stage was reusing, is judged again from its
-persisted deliverable; any other row runs the policy again. Each stage's sampled tasks and per-task
+persisted deliverable. Comparison retries and later stages that reuse an answer keep a recorded empty submission
+too, including when the agent never called `finish`. A missing cache or the loss of all submitted files still
+causes the policy to run again.
+Each stage's sampled tasks and per-task
 reference assignment are recorded in the stage journal (and re-derived deterministically
 from the stage seed for older plans), so they replay identically on resume. Use
 the same `multistage.seed` so an unplanned stage draws the same tasks.
@@ -416,8 +431,15 @@ The benchmark config sets these Stirrup agent keys on
 | `prompt_estimator_truncate_history_thinking` | unset | unset | Prompt estimator only; never sent to the model. Set it to `true` for checkpoints whose chat template drops reasoning from assistant turns before the last user turn, so the estimate matches. |
 | `min_compaction_summary_words` | `50` | `1` | Minimum words in a context-compaction summary, which rejects near-empty summaries that would erase progress on long sessions. After 3 rejected attempts the agent raises an error instead of replacing its history. |
 | `truncation_recovery` | `true` | `false` | After a call spends its whole completion budget without a usable tool call, run the next call with thinking disabled and a one-time instruction to act now. The budget is unchanged and the instruction is not recorded in the trajectory. Disabling thinking needs a model server that forwards request `chat_template_kwargs` (`forward_request_chat_template_kwargs: true` on `vllm_model`); otherwise only the instruction is sent. |
+| `sandbox_runner_timeout_seconds` | `12600` | `12600` | GDPVal's time limit per task: how long the run may take after Stirrup's install. Every preset uses the same limit (see [Run another harness](#run-another-harness)). |
 
 ## Run another harness
+
+Every preset gives a task the same time limit, 12,600 s for the harness run, so that scores under `gdpval` differ
+only by the harness. Stirrup and Hermes set `sandbox_runner_timeout_seconds`. Codex, NOOA (`nooa.yaml` and
+`atom.yaml`, which loads it), OpenClaw, OpenCode, OpenHands and Pi set `timeout`. The environment server's
+`default_episode_timeout_seconds` (18,000 s) bounds the whole episode, so the remaining 5,400 s cover starting the
+sandbox, the harness install before the run and the judging after it.
 
 `benchmarks/gdpval/pi.yaml` runs [Pi](../../responses_api_agents/pi_agent/README.md) in place of Stirrup, with the
 same resources server, judges and multi-stage driver as `config.yaml`:
@@ -457,7 +479,7 @@ gym eval run \
 - Pi rejects sampling and output limits in the request, so every row fails if `gym eval run` gets `--temperature`,
   `--top-p` or `--max-output-tokens`. Change Pi's own settings, such as `max_output_tokens`, with
   `++gdpval_pi_agent.responses_api_agents.pi_agent.<key>=<value>`.
-- Deliverables are stored by task and repeat only, so give each run its own `PERSIST_DELIVERABLES_DIR`, for example
+- If you override the default, give each run its own `PERSIST_DELIVERABLES_DIR`, for example
   by changing `gdpval_pi` in the export above. A run into another run's directory replaces that run's files, and
   re-judging the earlier run then judges the later one's.
 - A Pi run that reaches its `timeout` while still working, before a successful `finish` or `abandon_task_finish`,
@@ -623,6 +645,39 @@ gym eval run \
   `fetch_web_page` returns a tool error at 300 s; `mcp_tool_timeout_seconds` (300) can only lower it.
 - Change a harness setting with `++gdpval_openhands_agent.responses_api_agents.openhands_agent.<key>=<value>`.
 
+`benchmarks/gdpval/hermes.yaml` runs [Hermes](../../responses_api_agents/hermes_agent/README.md) the same way. Hermes
+sends no top_p, and no temperature unless the request sets one, so set them on the model server as for Pi:
+
+```bash
+export PERSIST_DELIVERABLES_DIR=$PWD/output/gdpval_hermes/deliverables
+gym eval prepare --benchmark gdpval/hermes
+gym eval run \
+    --model-type vllm_model \
+    --benchmark gdpval/hermes \
+    --split benchmark \
+    --output results/gdpval_hermes.jsonl \
+    --model-url <vllm_base_url> \
+    --model-api-key <vllm_api_key> \
+    --model <served_model_name> \
+    '++policy_model.responses_api_models.vllm_model.sampling_overrides={temperature: 1.0, top_p: 0.95}'
+```
+
+- The rows, the task tools and the deliverables directory work as for Pi, and these are not AA v2 scores either.
+  The model sees the task tools as `mcp__gdpval_resources_server__<tool>`, next to Hermes' `terminal`, `file` and
+  `code_execution` toolsets.
+- As for Codex, `finish` does not end the run: Hermes continues until the model replies without a tool call or
+  reaches `max_turns` (250). A later `finish` or `abandon_task_finish` replaces the recorded call, and the files are
+  collected when the run ends.
+- A run that reaches its timeout (`sandbox_runner_timeout_seconds`) reports `stop_reason: wall_time`, as a Pi run
+  does, so GDPVal treats it as `agent_timeout`, even after a `finish`.
+- The agent server builds the Hermes runtime on its own host at the first seed and uploads it, so the task sandbox
+  needs no egress for the install.
+- Hermes stops each task-tool call after 300 seconds, its default, so a slower `web_search` or `fetch_web_page`
+  returns a tool error.
+- Hermes rejects `top_p` and `max_output_tokens` in the request, so every row fails if `gym eval run` gets `--top-p`
+  or `--max-output-tokens`. Change a harness setting with
+  `++gdpval_hermes_agent.responses_api_agents.hermes_agent.<key>=<value>`.
+
 ## Multi-judge panel
 
 By default every GDPVal deliverable is graded by a **panel** of frontier LLM
@@ -671,8 +726,17 @@ returns exactly `num_comparison_trials` valid votes, with no skipped matchup or
 invalid verdict. The option defaults to `false` for backward compatibility; set
 it with
 `++gdpval_resources_server.resources_servers.gdpval.strict_comparison_trials=true`.
-Rejected rows remain retryable with the normal `--resume` workflow instead of
-silently contributing fewer votes to the ELO fit.
+In a multi-stage run, a row rejected for its votes remains retryable with the normal
+`--resume` workflow instead of silently contributing fewer votes to the ELO fit.
+
+Strict mode also fails a row as `reference_missing`, before any judge call, if any of its
+references has no finished deliverable; `failure_reason` names them. A multi-stage
+`--resume` judges the saved answer once the deliverable is added, but a single-pass run
+cannot judge a failed row again. If the reference set of a single-pass run may have gaps,
+collect without strict mode: each row is judged against the references it has, and
+`judge_response.ref_errors` lists the missing ones. Then add those and run
+`gym eval reverify` with strict mode, which judges every scored row again without the
+policy. A row with no reference at all fails in either mode, and reverify leaves it out.
 
 ### Reproducibility
 
@@ -775,7 +839,7 @@ Fields on `gdpval_resources_server.resources_servers.gdpval`:
 | `judge_max_images_per_request` | `450` | Comparison only: request-wide image budget. An `images_and_text` member is not used for a matchup that needs more images, and overflow members rasterize within it. |
 | `judge_reference_files_recursive` | `false` | Comparison only: include files in subdirectories of the task's `reference_files/`. Submission directories stay shallow. |
 | `judge_reference_files_from_eval` | `false` | Comparison only: read `reference_files/` from the eval task directory instead of each reference model's directory. Enable only after validating those prepared inputs. |
-| `strict_comparison_trials` | `false` | See [How sampling works](#how-sampling-works). |
+| `strict_comparison_trials` | `false` | Fail a row unless every planned comparison is judged, including when any of its references is missing. See [How sampling works](#how-sampling-works). |
 | `count_eval_missing_as_loss`, `missing_eval_task_ids` | `false`, `[]` | Comparison, multi-stage `stage_index` 1 only (indices start at 0): a listed task whose eval deliverable has no `finish_params.json` is scored as a loss against every reference instead of failing. |
 | `judge_handles_audio`, `judge_handles_video` | `false` | Audio/video capability of the single judge when `judge_panel` is `null`. |
 | `on_missing_av_judge` | `warn` | See [Audio / video routing](#audio--video-routing). |
@@ -1007,7 +1071,7 @@ that used to skip the policy (`JUDGE_ONLY=true`) now runs it.
   Apptainer. Set `OPENSANDBOX_DOMAIN`, `OPENSANDBOX_API_KEY` and `GDPVAL_SANDBOX_IMAGE`.
 - **Tavily:** `TAVILY_API_KEY` is required and read by the resources server. Without a key the agent used to fall
   back to Stirrup's built-in web tools; now startup fails.
-- **Deliverables directory:** `PERSIST_DELIVERABLES_DIR` is required. The `output/gdpval/deliverables` default is gone.
+- **Deliverables directory:** use a separate output file per run, or set `PERSIST_DELIVERABLES_DIR` explicitly.
 - **Timeouts:** `STIRRUP_PER_TASK_TIMEOUT_S` is no longer read; the agent's `sandbox_runner_timeout_seconds`
   (default 12600) replaces it. The environment server also sets `default_episode_timeout_seconds: 18000`,
   `max_concurrent_episodes: 32` and `queue_timeout_seconds: 86400`.

@@ -1,0 +1,39 @@
+config_paths:
+- resources_servers/synthetic_hospital_summarization_v2/configs/synthetic_hospital_summarization_v2.yaml
+
+# Semantic + polarity-aware judge, served by an OpenAI-compatible gateway (set JUDGE_BASE_URL and JUDGE_API_KEY).
+# Default is openai/openai/gpt-6.2-sol on NVIDIA Inference Hub; on OpenRouter pass
+# ++judge_base_url=https://openrouter.ai/api/v1 ++judge_model_name=openai/gpt-6.2-sol.
+synthetic_hospital_summarization_v2_judge:
+  responses_api_models:
+    openai_model:
+      entrypoint: app.py
+      openai_base_url: ${oc.select:judge_base_url,${oc.env:JUDGE_BASE_URL,https://inference-api.nvidia.com/v1}}
+      openai_api_key: ${oc.select:judge_api_key,${oc.env:JUDGE_API_KEY,dummy}}
+      openai_model: ${oc.select:judge_model_name,openai/openai/gpt-6.2-sol}
+      openai_default_headers: {}
+
+synthetic_hospital_summarization_v2_resources_server:
+  resources_servers:
+    synthetic_hospital_summarization_v2:
+      datasets:
+      - name: synthetic_hospital_summarization_v2
+        type: benchmark
+        taskset: synthetic_hospital_summarization_v2
+        jsonl_fpath: benchmarks/synthetic_hospital_summarization_v2/data/synthetic_hospital_summarization_v2_benchmark.jsonl
+        prepare_script: benchmarks/synthetic_hospital_summarization_v2/prepare.py
+        prompt_config: benchmarks/synthetic_hospital_summarization_v2/prompt.yaml
+        num_repeats: 1
+
+synthetic_hospital_summarization_v2_environment_server:
+  environment_servers:
+    legacy_agent:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: synthetic_hospital_summarization_v2_agent
+
+# Sampling settings: temperature 0 and 16,384 output tokens so reasoning models have ample thinking budget.
+responses_create_params:
+  temperature: 0.0
+  max_output_tokens: 16384

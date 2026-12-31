@@ -43,6 +43,7 @@ UV_PIN_SOURCES = {
     ".github/workflows/component-locks.yml": rf"astral\.sh/uv/{_V}/install\.sh",
     ".github/workflows/unit-tests.yml": rf"astral\.sh/uv/{_V}/install\.sh",
     ".github/workflows/full-test-suite.yml": rf"astral\.sh/uv/{_V}/install\.sh",
+    "nemo_gym/orchestration/executors/script_templates.py": rf"astral\.sh/uv/{_V}/install\.sh",
 }
 [UV_PIN] = set(
     re.findall(UV_PIN_SOURCES["docker/Dockerfile"], (REPO_ROOT / "docker" / "Dockerfile").read_text(), re.M)
@@ -57,6 +58,15 @@ def test_uv_pin_is_identical_everywhere() -> None:
         assert versions, f"{rel}: no uv pin matched {pattern!r}"
         found[rel] = versions
     assert set().union(*found.values()) == {UV_PIN}, f"uv pin drift: {found}"
+
+
+def test_every_uv_installer_of_the_script_templates_names_the_pin() -> None:
+    """A job installs Gym with ``uv sync --locked``, so each installer line of the script templates names the
+    pinned uv. An installer without a version gives the newest release, which can refuse the lock file."""
+    templates = (REPO_ROOT / "nemo_gym" / "orchestration" / "executors" / "script_templates.py").read_text()
+    # One entry for each installer line: its version, or an empty text for an installer without one.
+    installers = re.findall(rf"astral\.sh/uv/(?:{_V}/)?install\.sh", templates)
+    assert installers and set(installers) == {UV_PIN}, f"uv installers of the script templates: {installers}"
 
 
 BEHAVIOR_CHANGING_ENV = {
@@ -185,6 +195,13 @@ def test_gitlab_adapter_selects_cpu_short_partition() -> None:
         "error: No space left on device (os error 28)",
         "Insufficient runner disk space: 1024 KiB available; 10485760 KiB required",
         "The hosted runner lost communication with the server",
+        "fatal: unable to access 'https://github.com/o/r/': Failed to connect to github.com port 443 after 9 ms",
+        pytest.param("E   OSError: [Errno 28] No space left on device", id="traceback-line"),
+        pytest.param(
+            "tests/test_app.py::test_passes PASSED\nerror: RPC failed; curl 56 Recv failure: Connection reset by peer",
+            id="after-a-pytest-line",
+        ),
+        pytest.param("binary \x00 output\nfatal: Could not resolve host: github.com", id="after-a-nul-byte"),
     ],
 )
 def test_full_suite_failure_classifier_accepts_infrastructure_failures(tmp_path: Path, failure: str) -> None:
@@ -203,6 +220,15 @@ def test_full_suite_failure_classifier_accepts_infrastructure_failures(tmp_path:
         "FAILED tests/unit_tests/cli/test_cli.py::test_command - AssertionError",
         "No matching distribution found for deterministic-package==1.2.3",
         "ruff check failed: unused import",
+        "curl: (7) Failed to connect to localhost port 8000 after 0 ms: Connection refused",
+        pytest.param(
+            "tests/test_app.py::test_limit_is_not_graded[No space left on device] PASSED [ 41%]", id="pytest-node-id"
+        ),
+        pytest.param("____ test_limit_is_not_graded[No space left on device] ____", id="pytest-failure-header"),
+        pytest.param(
+            "WARNING  resources_servers.example.app:app.py:205 attempt 1/3 failed: Connection reset by peer",
+            id="captured-log-record",
+        ),
     ],
 )
 def test_full_suite_failure_classifier_rejects_deterministic_failures(tmp_path: Path, failure: str) -> None:
@@ -575,7 +601,7 @@ def test_cicd_main_wires_preflight_cpu_and_gpu_workflows() -> None:
     assert "      send_notification:" in workflow
     assert "  contents: read\n" in workflow
     assert "  pull-requests: read\n" in workflow
-    assert workflow.count("id-token:") == 1
+    assert workflow.count("id-token:") == 2
     assert _cicd_main_jobs()["pre-flight"]["permissions"] == {
         "contents": "read",
         "pull-requests": "read",

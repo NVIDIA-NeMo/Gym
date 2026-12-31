@@ -13,7 +13,7 @@ from typing import Any
 from nemo_gym.agents import AgentSessionState, SandboxCommand, SandboxSession
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import SandboxPythonRuntime, read_text, upload_text
-from nemo_gym.server_runtime import DirectHTTPToolAccess
+from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPToolAccess
 
 
 # The sandbox runs the Stirrup version installed with this server, with its dependencies at this server's versions.
@@ -21,8 +21,12 @@ from nemo_gym.server_runtime import DirectHTTPToolAccess
 STIRRUP_REQUIREMENT = f"stirrup=={importlib.metadata.version('stirrup')}"
 RUNTIME = SandboxPythonRuntime(
     harness="stirrup",
-    requirements=(STIRRUP_REQUIREMENT,),
-    import_check="import stirrup",
+    requirements=(
+        STIRRUP_REQUIREMENT,
+        f"mcp=={importlib.metadata.version('mcp')}",
+        f"httpx-aiohttp[httpx2]=={importlib.metadata.version('httpx-aiohttp')}",
+    ),
+    import_check="import stirrup, mcp, httpx_aiohttp.httpx2",
     overrides=(f"pillow=={importlib.metadata.version('Pillow')}",),
 )
 # Outside the working directory, so the model's files stay its own.
@@ -30,7 +34,14 @@ RUNTIME_DIR = RUNTIME.directory
 SANDBOX_PYTHON = RUNTIME.python
 _PACKAGE_DIR = f"{RUNTIME_DIR}/harness/responses_api_agents/stirrup_agent"
 # The runner and the modules it imports; the rest of this package needs Gym, which the sandbox lacks.
-HARNESS_FILES = ("nemo_agent.py", "nemo_client.py", "stirrup_utils.py", "web_tools.py", "sandbox_runner.py")
+HARNESS_FILES = (
+    "nemo_agent.py",
+    "nemo_client.py",
+    "stirrup_utils.py",
+    "web_tools.py",
+    "mcp_tools.py",
+    "sandbox_runner.py",
+)
 
 
 def _stopped_without_output(resources_cookies: dict[str, str]) -> dict[str, Any]:
@@ -67,6 +78,7 @@ class StirrupSessionState(AgentSessionState):
     session: SandboxSession[dict[str, Any]]
     tool_access: DirectHTTPToolAccess | None
     resources_cookies: dict[str, str]
+    mcp_accesses: list[MCPToolAccess] = field(default_factory=list)
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
     task: asyncio.Task[NeMoGymResponse] | None = field(default=None)
 

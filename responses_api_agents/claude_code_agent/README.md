@@ -397,8 +397,9 @@ If a harness process dies anyway and nobody stopped it, the observations of an a
 returned `failed`, or that ended without Claude Code's `result` event, hold the gap `harness_killed`:
 the supervisor left no receipt and the launch shell ended by a signal or its status is unknown, or the
 runner exited with 128+N, N up to 64 (it or Claude Code ended by signal N; 137 is also an OOM kill).
-The gap is `agent_killed_harness` only with positive evidence that tools signalled the supervisor
-(ignored stop signals).
+The gap is `agent_killed_harness` only with positive evidence that tools signalled the supervisor:
+at some point in the turn, the supervisor ignored a stop signal. It does not say that such a signal ended Claude Code:
+another kill, such as an OOM kill (137), may have done that.
 
 A sandbox activation that Claude Code ends because a model request failed is returned `failed` with the cause in
 `metadata.ng_agent_outcome`. The Environment Server's `agent_outcome_policy` acts on that cause. The cause is
@@ -451,14 +452,24 @@ The agent reads only a status from 400 to 599. It classifies the error by the ru
 when the engine refused that request with the status 400 for the context window, the agent reports
 `model_context_limit`. Every other error with a status that the agent reads, such as 503, 429 or a 400 for a refused
 parameter, leaves the turn `failed` with `model_request_error` and that status. When that request got no complete
-response, the error is one of Claude Code 2.1.312's wordings for such a request: `Request timed out` alone when
+response, the error can be one of Claude Code 2.1.312's wordings for such a request: `Request timed out` alone when
 Claude Code's own timeout for the request (`API_TIMEOUT_MS`) expired, or else `API Error:` and then
 `Unable to connect to API`, `Connection lost`, `Connection closed before the response finished`, `Connection dropped`,
 `Connection refused`, `Connection to the API was lost`, `No response from API`, `Request timed out`,
+`Stream idle timeout`, `Stream ended without receiving any events`,
+`The response stalled before a response was produced`, `The response stopped arriving`,
+`Server error mid-response`, `Part of the response never arrived`, `The response stream was malformed`,
+`Your computer went to sleep`, `API returned an empty or malformed response`,
 `Can't reach the API server`, `No internet route` or `Couldn't connect through your proxy`. The turn is then `failed`
 with `model_transport_error`,
-as a turn that ended for an API error without a status. Where the agent reads neither a status nor one of these
-wordings, it reports `model_context_limit`.
+as a turn that ended for an API error without a status. A status that the agent reads in the same text wins over
+these wordings. `API returned an empty or malformed response (HTTP 200)` can also come from a proxy or gateway that
+answers every request sent without streaming with HTTP 200 and a body that is not a message. Claude Code 2.1.312
+sends a request without streaming when it retries after a failed stream. With the default `agent_outcome_policy`,
+the Environment Server does not verify such a turn, the same as after a 503. A resumed evaluation runs the rollout
+again only up to the attempt cap (`NEMO_GYM_MAX_ROLLOUT_ATTEMPTS`). A rollout that reached the cap on this error
+shows a fault of the endpoint, not of the model. Where the agent reads neither a status nor one of these wordings,
+it reports `model_context_limit`.
 In the third, Claude Code ended the turn itself with automatic compaction on: the
 terminal reason is `rapid_refill_breaker`, `api_error` is `autocompact_thrashing`, and the text says that the context
 refilled to the limit within 3 turns of the previous compaction, 3 times in a row. In the fourth, vLLM refused the

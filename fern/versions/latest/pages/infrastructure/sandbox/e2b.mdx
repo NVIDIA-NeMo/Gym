@@ -331,11 +331,10 @@ server instance name the gym CLI sets on every server process it spawns. Fields 
 be resolved are omitted. Explicit `sandbox_spec.metadata` and `default_metadata` keys always
 take precedence over attribution keys.
 
-`run` identifies one launch of the creating process: `NEMO_GYM_RUN_ID` if set, else an id
-generated per process. The resolved attribution is logged once at the first sandbox create —
-note the `run` value from the logs to list or clean up exactly that run's sandboxes (for
-example after killing a run partway through), which `team` / `user` / `workload` cannot do
-when the same user launches the same workload twice:
+The provider sets `run` from `attribution.run`, then `NEMO_GYM_RUN_ID`, then `SLURM_JOB_ID`. If none is set,
+it generates an ID per process. Processes in one Slurm job can therefore share the same run label. Set a distinct
+`NEMO_GYM_RUN_ID` for each independent run in the same job. Before cleaning up, check the label logged at the
+first sandbox creation and confirm that all matching sandboxes belong to the run you intend to remove.
 
 ```python
 from e2b import AsyncSandbox, SandboxQuery

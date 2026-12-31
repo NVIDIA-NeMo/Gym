@@ -253,6 +253,41 @@ class TestOpenCodeSandboxedAgent:
 
         assert expected_output_items == actual_output_items
 
+    def test_null_text_keeps_the_empty_message_with_capture(self) -> None:
+        export = {"messages": [{"info": {"role": "assistant"}, "parts": [{"type": "text", "text": None}]}]}
+        hint = {}
+        for collector in (None, hint):
+            output = OpenCodeSandboxedAgent._opencode_export_to_output_items(None, export, terminal_metadata=collector)
+            assert [item.type for item in output] == ["message"]
+            assert [part.text for part in output[0].content] == [""]
+        assert hint == {}
+
+    def test_split_reply_keeps_the_original_text_for_attribution(self) -> None:
+        from nemo_gym.models.token_capture import TokenEntry, resolve_terminal
+
+        original = "<think>work</think>\n\nanswer"
+        parts = [
+            {"type": "text", "text": original},
+            {"type": "step-finish"},
+            {"type": "step-start"},
+            {"type": "text", "text": "<think>later</think>"},
+        ]
+        export = {"messages": [{"info": {"role": "assistant"}, "parts": parts}]}
+        metadata = {}
+        output = OpenCodeSandboxedAgent._opencode_export_to_output_items(None, export, terminal_metadata=metadata)
+        assert [item.type for item in output] == ["reasoning", "message", "reasoning"]
+        assert output[1].content[0].text == "\n\nanswer"
+        entry = TokenEntry(
+            capture_key="r",
+            model_call_id="kept",
+            prompt_token_ids=[1],
+            generation_token_ids=[2],
+            generation_log_probs=[-0.1],
+            output_items=[{"role": "assistant", "content": original}],
+        )
+        response = {**metadata, "output": [i.model_dump() for i in output]}
+        assert resolve_terminal([entry], response).model_call_id == "kept"
+
     def test_opencode_export_to_usages(self, opencode_export_test_data: Dict[str, Any]) -> None:
         actual_usages = OpenCodeSandboxedAgent._opencode_export_to_usages(None, opencode_export_test_data)
         expected_usages = [

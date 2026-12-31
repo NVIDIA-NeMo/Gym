@@ -5,6 +5,7 @@ import asyncio
 import gzip
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -318,6 +319,7 @@ raise SystemExit(status)
         "model": "policy_model",
         "provider": "auto",
         "tools": {"tool_search": {"enabled": "off"}},
+        "plugins": {"enabled": ["gym-observer"]},
         "auxiliary": {
             "compression": {
                 "provider": "custom",
@@ -504,6 +506,49 @@ def test_granted_mcp_tools_reach_the_seeded_resources_session(tmp_path, restore_
     assert [state["weather_calls"] for state in resources.session_id_to_state.values()] == [
         [{"city": "Paris", "weather": "The weather in Paris is sunny and 72 F."}]
     ]
+
+
+def test_file_search_uses_a_program_packed_with_the_runtime(tmp_path) -> None:
+    """Without the program its search runs, Hermes refuses to look for files by name under the home directory."""
+    home, tools, prefix, session = (tmp_path / name for name in ("home", "tools", "prefix", "session"))
+    program = prefix / "hermes-programs/search/rg"
+    for directory in (home, tools, program.parent, session):
+        directory.mkdir(parents=True)
+    # Only these tools, so that a search program on the test host is not found.
+    for tool in ("bash", "sh", "env", "cat", "head", "find", "pwd", "mktemp", "rm", "mv", "chmod", "uname"):
+        if path := shutil.which(tool):
+            (tools / tool).symlink_to(path)
+    program.write_text(f"#!/bin/sh\necho {home}/needle.txt\n")
+    program.chmod(0o755)
+    packed = {"search": {"entry": "search", "path": ["search"]}}
+    (prefix / "hermes-programs/programs.json").write_text(json.dumps(packed))
+    arguments = json.dumps({"target": "files", "pattern": "needle*", "path": str(home)})
+    call = {"id": "call-1", "type": "function", "function": {"name": "search_files", "arguments": arguments}}
+    # The runner finds packed programs beside its own interpreter.
+    driver = """
+import pathlib, sys
+sys.prefix = sys.argv[1]
+sys.path.insert(0, sys.argv[2])
+import sandbox_runner
+raise SystemExit(sandbox_runner._run_worker(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4])))
+"""
+    with _ModelServer(
+        [_completion({"content": None, "tool_calls": [call]}), _completion({"content": "done"})]
+    ) as server:
+        payload = _payload(server.base_url, enabled_toolsets=["file"], max_turns=3)
+        (session / "input.json").write_text(json.dumps(payload))
+        paths = (prefix, Path(sandbox_runner.__file__).parent, session / "input.json", session / "output.json")
+        result = subprocess.run(
+            [str(host_python()), "-c", driver, *map(str, paths)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={"HOME": str(home), "PATH": str(tools)},
+        )
+    assert result.returncode == 0, result.stderr
+    outputs = [message["content"] for message in server.requests[1]["messages"] if message["role"] == "tool"]
+    assert "needle.txt" in outputs[0] and "error" not in outputs[0]
+    assert json.loads((session / "output.json").read_text())["runtime"]["packed_programs"] == ["search"]
 
 
 def test_required_mcp_server_that_does_not_connect_fails_before_the_model(tmp_path, restore_process_globals) -> None:
@@ -1019,6 +1064,7 @@ def test_delegated_child_records_the_delegate_task_call_that_spawned_it(tmp_path
         if invocation.get("parent_invocation_id") == "root"
     ]
     assert [child["spawned_by_tool_call_id"] for child in children] == ["call-delegate"]
+    assert output["observations"]["tools"][0].get("response_id") == "chatcmpl-parent-1"
 
 
 def test_worker_sends_gzip_to_model_server(tmp_path):

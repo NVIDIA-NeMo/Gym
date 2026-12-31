@@ -288,7 +288,9 @@ If a harness process dies anyway and nobody stopped it, the error and gaps say
 `harness_killed`: the supervisor left no receipt after the launch shell was signalled, or the
 runner exited with 128+N, N up to 64 (it or Codex ended by signal N; 137 is also an OOM kill).
 The label is `agent_killed_harness` only with positive evidence that tools signalled the
-supervisor (ignored stop signals, without `tool_pid_namespace`). With
+supervisor: at some point in the turn, the supervisor ignored a stop signal, and `tool_pid_namespace`
+is off. It does not say that such a signal ended Codex: another kill, such as an OOM kill (137), may
+have done that. With
 `failure_artifacts_dir` set, `failure.json` records the evidence beside the session's logs.
 
 `responses_api_agents/codex_agent/tests/tool_namespace_check.py` checks all of this end to end against a

@@ -462,6 +462,20 @@ class TestFinalStageIsTerminal:
 
 
 class TestRunStages:
+    async def test_sample_only_materialized_tasks_and_cap_first_stage(self) -> None:
+        selected = ["t2", "t4", "t8"]
+        config = parse_multistage_config({"enabled": True, "stages": [{"num_tasks": 3, "num_models": 1, "seed": 3}]})
+        results, summaries = await run_multistage_stages(
+            config,
+            REF_ELOS,
+            _distribution([f"t{i}" for i in range(10)]),
+            _materialized_rows(selected),
+            _fake_run_rollouts_factory(),
+        )
+        assert sorted(row["task_id"] for row in results) == selected
+        assert summaries[0]["reference_ids"] == ["b"]
+        assert all(set(row["per_reference"]) == {"b"} for row in results)
+
     async def test_threads_elo_and_shrinks_references(self) -> None:
         task_ids = [f"t{i}" for i in range(20)]
         rows = _materialized_rows(task_ids)
@@ -4616,9 +4630,10 @@ class TestCachedDeliverableReuse:
 
         assert load_reuse_cached_keys(out) == {0: {(3, 0)}}
 
-    @pytest.mark.parametrize("failure_class", ["reference_missing", "transport_ineligible"])
+    @pytest.mark.parametrize("sidecar_flag", [True, False])
+    @pytest.mark.parametrize("failure_class", ["reference_missing", "reference_unrendered", "transport_ineligible"])
     async def test_a_resume_judges_a_repairable_terminal_failure_again_without_dispatching(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_class: str
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_class: str, sidecar_flag: bool
     ) -> None:
         from resources_servers.gdpval.app import _gdpval_failure
 
@@ -4630,6 +4645,12 @@ class TestCachedDeliverableReuse:
                 first_failure_fields=_gdpval_failure(failure_class, terminal=True),
                 retry_inprocess=False,
             )
+
+        if not sidecar_flag:
+            # As in a failures file from a version that did not flag reference_unrendered.
+            failures = failures_path_for(tmp_path / "rollouts.jsonl")
+            rows = [json.loads(line) for line in failures.read_text().splitlines()]
+            failures.write_text("".join(json.dumps({**row, "reuse_cached_deliverable": None}) + "\n" for row in rows))
 
         dispatched, verified, persisted = await self._run_two_stages(
             tmp_path, monkeypatch, cached=True, retry_inprocess=False, resume_from_cache=True
@@ -4751,8 +4772,9 @@ class TestReferenceMissingCoverage:
     """How a ``reference_missing`` row is counted by a partial-completion policy.
 
     The row is terminal: retrying cannot make the reference appear, so it is resolved from the first launch
-    and an ordinary omission governed by the coverage floors. It never holds the stage open, and a resume
-    does not retry it. The outcome-level tests below pass ``unresolved_keys=set()``.
+    and an ordinary omission governed by the coverage floors. It never holds the stage open. A resume judges
+    its saved answer again, in case the reference set was repaired. The outcome-level tests below pass
+    ``unresolved_keys=set()``.
     ``transport_assignment_repair.reference_availability_only`` avoids it by moving tasks off references
     without a completed deliverable.
     """

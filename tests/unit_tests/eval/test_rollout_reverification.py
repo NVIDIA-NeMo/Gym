@@ -933,6 +933,39 @@ class TestBuildVerifyPayload:
 
         assert json.dumps({"input": pair.input, "rollout": pair.rollout}, sort_keys=True) == before
 
+    @pytest.mark.parametrize("coordinates", [{}, {"_ng_group_id": "collected", "_ng_group_attempt": 3}])
+    def test_only_materialized_row_supplies_verifier_group(self, coordinates) -> None:
+        pair = InputRolloutPair(
+            input={
+                **coordinates,
+                "task_input": {
+                    "_ng_group_id": "authored",
+                    "task_data": {"_ng_group_id": "nested", "_ng_group_attempt": 9, "answer": 42},
+                },
+            },
+            rollout={"response": {}},
+        )
+        assert _build_verify_payload(pair) == {**coordinates, "answer": 42, "response": {}}
+        assert pair.input["task_input"]["task_data"]["_ng_group_id"] == "nested"
+
+    @pytest.mark.parametrize("outer", [{}, {"task_source": "question_bank_semantic"}])
+    @pytest.mark.parametrize(
+        "nested", [{"task_source": "question_bank_math"}, {"task_data": {"task_source": "question_bank_math"}}]
+    )
+    def test_nested_task_source_cannot_redirect_replay(self, outer, nested) -> None:
+        semantic = "question_bank_semantic"
+        config = {
+            "question_bank_math": {"resources_servers": {}},
+            semantic: {"resources_servers": {}},
+            "env": {"environment_servers": {"single_agent_turn_legacy": {"resources_server": {"name": semantic}}}},
+        }
+        payload = build_reverification_payload(
+            input_row={**outer, "task_input": nested},
+            saved_row={"response": {}, "mask_sample": True, "_ng_environment_server": "env"},
+        )
+        assert _rs_for_row(payload, {}, config) == semantic
+        assert payload.get("task_source") == outer.get("task_source")
+
     def test_generic_task_input_preserves_verifier_fields(self) -> None:
         fields = {"responses_create_params": {"input": "q1"}, "instance_id": "a", "verifier_metadata": {"answer": 42}}
         pair = InputRolloutPair(

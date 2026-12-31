@@ -21,11 +21,13 @@ from nemo_gym.base_resources_server import SimpleResourcesServer
 from nemo_gym.server_runtime import ResourcesSessionConflictError
 from resources_servers.cuagym.actions import WEB_ARENA_TOOLS
 from resources_servers.cuagym.actor_pool import BrowserActorPool
+from resources_servers.cuagym.browser_worker import InitialSetupError
 from resources_servers.cuagym.observations import (
     build_function_output,
     build_observation_message,
 )
 from resources_servers.cuagym.schemas import (
+    SEED_FAILURE_HEADER,
     WebArenaAgentVerifyRequest,
     WebArenaAgentVerifyResponse,
     WebArenaCloseRequest,
@@ -33,6 +35,7 @@ from resources_servers.cuagym.schemas import (
     WebArenaFinalizeRequest,
     WebArenaFinalizeResponse,
     WebArenaResourcesServerConfig,
+    WebArenaSeedFailure,
     WebArenaSeedSessionRequest,
     WebArenaSeedSessionResponse,
     WebArenaStepRequest,
@@ -374,9 +377,13 @@ class WebArenaResourcesServer(SimpleResourcesServer):
             if isinstance(exc, asyncio.CancelledError):
                 raise
             logger.exception("Failed to seed WebArena task %s", body.task.task_id)
+            # Ray raises task errors as instances of their original exception type.
+            setup_failed = isinstance(exc, InitialSetupError)
+            code = WebArenaSeedFailure.INITIAL_SETUP_FAILED if setup_failed else WebArenaSeedFailure.SEED_UNAVAILABLE
             raise HTTPException(
-                status_code=500,
+                status_code=422 if setup_failed else 500,
                 detail=f"WebArena seed failed: {type(exc).__name__}: {exc}",
+                headers={SEED_FAILURE_HEADER: code},
             ) from exc
         finally:
             record.active_operations = 0

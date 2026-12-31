@@ -94,12 +94,13 @@ from nemo_gym.trajectory import (
     ToolCallObservation,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from responses_api_agents.hermes_agent.observability import normalize_hermes_messages
+from responses_api_agents.hermes_agent.observability import hermes_tool_observations, normalize_hermes_messages
 from responses_api_agents.hermes_agent.runtime import HERMES_SOURCE, builtin_toolsets, bundled_host_source, host_python
 from responses_api_agents.hermes_agent.sandbox import (
     HarnessProcessInfo,
     HermesPlatformUnsupportedError,
     HermesSandboxSession,
+    packed_programs_metadata,
     parse_runtime_info,
 )
 
@@ -511,6 +512,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 result if isinstance(result, dict) else {"failed": True},
                 output.get("observations"),
                 runtime_info=state.runtime_info,
+                agent_instance=self.session_agent_instance("hermes", state.request.agent_session_id),
             )
         observations = state.observations or AgentObservationBundle(
             source="hermes", gaps=[ObservationGap(code="observation_capture_failed")]
@@ -693,6 +695,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         raw_observations: Any,
         *,
         runtime_info: HarnessProcessInfo | None,
+        agent_instance: str | None = None,
     ) -> AgentObservationBundle:
         context_limited = self.classify_outcome(result).failure_kind == MODEL_CONTEXT_LIMIT
         gaps = [] if runtime_info is not None else [ObservationGap(code="runtime_info_unavailable")]
@@ -706,6 +709,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                     records.append(
                         AgentInvocation(
                             invocation_id=invocation_id,
+                            agent_instance=agent_instance,
                             parent_invocation_id=raw_invocation.get("parent_invocation_id"),
                             spawned_by_tool_call_id=raw_invocation.get("spawned_by_tool_call_id"),
                             status="incomplete" if root_context_limit else raw_invocation.get("status", "unknown"),
@@ -723,7 +727,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                         )
                     )
                 records.extend(
-                    ToolCallObservation.model_validate(tool) for tool in raw_observations.get("tools") or []
+                    hermes_tool_observations(raw_observations, self.config.model_server, agent_instance, gaps)
                 )
                 records.extend(
                     ContextCompactionObservation.model_validate(
@@ -738,6 +742,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                     for compaction in raw_observations.get("compactions") or []
                 )
                 return AgentObservationBundle(
+                    schema_version="2.0",
                     source="hermes",
                     records=records,
                     gaps=[*gaps, *(ObservationGap.model_validate(gap) for gap in raw_observations.get("gaps") or [])],
@@ -764,6 +769,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         records: list[AgentInvocation | ToolCallObservation] = [
             AgentInvocation(
                 invocation_id="root",
+                agent_instance=agent_instance,
                 status="incomplete" if context_limited else invocation_status,
                 stop_reason="context_limit" if context_limited else result.get("stop_reason"),
                 conversation=normalize_hermes_messages(messages),
@@ -779,13 +785,14 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 records.append(
                     ToolCallObservation(
                         invocation_id="root",
+                        agent_instance=agent_instance,
                         tool_call_id=str(tool_call.get("id") or ""),
                         tool_name=str(function.get("name") or ""),
-                        timing_source="harness",
-                        status="completed",
+                        # A request in conversation history does not establish execution or completion.
+                        status="unknown",
                     )
                 )
-        return AgentObservationBundle(source="hermes", records=records, gaps=gaps)
+        return AgentObservationBundle(schema_version="2.0", source="hermes", records=records, gaps=gaps)
 
     def _worker_payload(
         self,
@@ -796,6 +803,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         mcp_accesses: list[MCPToolAccess],
     ) -> dict[str, Any]:
         params = self._conversation_params(body)
+        agent_instance = self.session_agent_instance("hermes", agent_session_id)
         enabled_toolsets = self.config.enabled_toolsets
         if enabled_toolsets is not None:
             # A restricted tool list would otherwise hide the tools this episode was granted.
@@ -814,11 +822,13 @@ class HermesAgent(SimpleResponsesAPIAgent):
             "max_turns": self.config.max_turns,
             "model": self._model_name(),
             # The sandbox reaches the Model Server directly; the rollout prefix keeps its calls correlated.
-            "model_base_url": self.resolve_model_base_url(self.config.model_server.name, rollout_id),
+            "model_base_url": self.resolve_model_base_url(
+                self.config.model_server.name, rollout_id, agent_instance=agent_instance
+            ),
             # Compression keeps its own sampling; the configured capture/selection policy determines whether its
             # generated summary is trained.
             "compression_model_base_url": self.resolve_model_base_url(
-                self.config.model_server.name, rollout_id, trained=False
+                self.config.model_server.name, rollout_id, trained=False, agent_instance=agent_instance
             ),
             "terminal_timeout": self.config.terminal_timeout,
         }
@@ -910,9 +920,15 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 harness_pid=str(runtime.pid),
                 harness_python=runtime.python or "",
             )
+            response.metadata.update(packed_programs_metadata(runtime))
         return AgentEpisode(
             response=response,
-            observations=self._sandbox_observations(result, output.get("observations"), runtime_info=runtime),
+            observations=self._sandbox_observations(
+                result,
+                output.get("observations"),
+                runtime_info=runtime,
+                agent_instance=self.session_agent_instance("hermes", agent_session_id),
+            ),
         )
 
     def _validate_request(
@@ -1116,12 +1132,14 @@ class HermesAgent(SimpleResponsesAPIAgent):
         payload["api_key"] = self.config.api_key or os.environ.get("OPENAI_API_KEY", "gym")  # pragma: allowlist secret
         worker, interrupted = await self._run_host_worker(payload)
         result = worker["result"]
+        runtime = parse_runtime_info(worker.get("runtime"))
         if observation_collector is not None:
             try:
                 observations = self._sandbox_observations(
                     result,
                     worker.get("observations"),
-                    runtime_info=parse_runtime_info(worker.get("runtime")),
+                    runtime_info=runtime,
+                    agent_instance=self.session_agent_instance("hermes", payload["agent_session_id"]),
                 )
             except Exception:
                 LOG.exception("Unable to project Hermes worker observations")
@@ -1132,7 +1150,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 observation_collector(observations)
             except Exception:
                 LOG.exception("Unable to return Hermes observations")
-        return self._response_from_result(
+        response = self._response_from_result(
             body=body,
             result=result,
             model_name=self._model_name(),
@@ -1141,6 +1159,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
             n_input=len(payload["history"]) + 1,
             retain_provider_failure=True,
         )
+        # The portable runtime runs this path inside the task image and has packed programs too.
+        response.metadata = {**(response.metadata or {}), **packed_programs_metadata(runtime)}
+        return response
 
     async def _run_host_worker(self, payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         python = await asyncio.to_thread(host_python)

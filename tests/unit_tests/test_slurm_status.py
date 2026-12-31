@@ -159,6 +159,18 @@ def test_the_newest_job_of_a_resumed_run_says_how_it_ended(tmp_path, slurm_bin):
     assert (observed.state, observed.job_id) == (JobState.SUCCEEDED, "101")
 
 
+def test_a_resubmit_predating_saved_answers_keeps_its_recorded_id_until_it_starts(
+    tmp_path: Path, slurm_bin: Path
+) -> None:
+    ref = _job(tmp_path, "gpqa", job_id="101")
+    (Path(ref.job.job_dir) / JOB_CHAIN_NAME).write_text("100\n")
+    (slurm_bin / "sacct_rows").write_text("100|FAILED|1:0\n101|CANCELLED|0:0\n")
+
+    observed = _query(ref)[ref.key]
+
+    assert (observed.state, observed.job_id) == (JobState.CANCELLED, "101")
+
+
 def test_a_failed_queue_query_is_not_overruled_by_an_old_completion_in_accounting(tmp_path, slurm_bin):
     ref = _job(tmp_path, "gpqa", job_id="100")
     (Path(ref.job.job_dir) / EVAL_EXIT_FILE).write_text("0\n")

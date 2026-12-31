@@ -8,12 +8,15 @@ import json
 import sys
 import typing
 from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
+from omegaconf import OmegaConf
+from pydantic import ValidationError
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -28,6 +31,7 @@ from nemo_gym.agents import (
 )
 from nemo_gym.agents.utils.model_sidecar import ModelSidecar, ModelSidecarError
 from nemo_gym.client import ServerClient
+from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.core import EpisodeId, NeMoGymResponseCreateParamsNonStreaming, TaskId
 from nemo_gym.data.tasks.harbor import HarborMCPServer
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
@@ -248,6 +252,15 @@ async def test_a_borrowed_seed_connects_installs_and_reads_the_task_tools(agent,
     assert state.mcp_servers[0]["headers"] == {"Authorization": "Bearer t"}
     assert state.required_mcp_servers == ["browser"]
     assert state.task_context["skills_dir"] == "/skills"
+
+
+async def test_a_task_that_starts_in_the_root_directory_runs_there(agent, sandbox) -> None:
+    # A task image without WORKDIR lends "/", which also holds the session directory.
+    state = await agent._seed_agent_session_state(seed(sandbox_access=SANDBOX_ACCESS | {"workdir": "/"}))
+    payload = agent._activation_payload(state, body(), timeout=60)
+
+    assert payload["config"]["environment"]["cwd"] == "/"
+    assert state.session.session_dir.startswith("/tmp/nemo-gym-mini-swe-sessions/")
 
 
 async def test_an_owned_seed_starts_a_sandbox_with_a_ttl_and_never_reads_task_context(agent, sandbox) -> None:
@@ -563,6 +576,65 @@ def test_requests_the_harness_cannot_honor_are_rejected(agent, overrides, messag
     assert error.value.status_code == 422
 
 
+@pytest.mark.parametrize(("benchmark", "steps"), [("terminal_bench_science", 0), ("terminal_bench_4", 500)])
+def test_harbor_presets_apply_the_served_window_only_to_the_harness(agent, benchmark, steps) -> None:
+    root = Path(__file__).resolve().parents[3]
+    _, configs = GlobalConfigDictParser().load_extra_config_paths(
+        [str(root / "benchmarks" / benchmark / "miniswe.yaml")]
+    )
+    resolved = OmegaConf.merge(*configs, {"policy_model_name": "local-model", "miniswe_context_window": 65536})
+    settings = OmegaConf.to_container(resolved.mini_swe_agent.responses_api_agents.mini_swe_agent, resolve=True)
+    agent.config = MiniSWEAgentConfig(name="mini_swe_agent", host="localhost", port=8080, **settings)
+
+    overlay = agent._activation_payload(state_for(agent), body(), timeout=60)["config"]
+    assert overlay["agent"] == {"step_limit": steps, "cost_limit": 0, "context": {"context_class": "compact"}}
+    assert overlay["environment"]["timeout"] == 30
+    assert overlay["model"]["context_window"] == 65536
+    assert "context_window" not in overlay["model"]["model_kwargs"]
+
+
+def test_terminal_bench_science_lent_preset_runs_mini_swe_on_the_resources_servers_tasks(agent) -> None:
+    benchmark = Path(__file__).resolve().parents[3] / "benchmarks" / "terminal_bench_science"
+    policy = GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT
+    settings = {"config_paths": [str(benchmark / "miniswe_lent.yaml")], "miniswe_context_window": 65536}
+    composed = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=OmegaConf.merge(policy, settings, {"tbsci_max_steps": 1000}),
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+        )
+    )
+    # Only the pairing's own servers run, not the templates it inherits from.
+    assert not {"mini_swe_agent", "single_agent_turn_legacy", "terminal_bench_science"} & composed.keys()
+    pairing = composed.terminal_bench_science_miniswe_lent.environment_servers.single_agent_turn_legacy
+    resources = composed[pairing.resources_server.name].resources_servers.terminal_bench_4
+    harness = composed[pairing.agent_server.name].responses_api_agents.mini_swe_agent
+
+    assert harness.resources_server.name == pairing.resources_server.name
+    assert "opensandbox" in composed[resources.sandbox_provider_ref]
+    # The all_tasks rows: every task, with its instruction as the prompt.
+    [dataset] = resources.datasets
+    declared = OmegaConf.load(benchmark / "all_tasks" / "manifest.yaml").datasets[0]
+    assert {key: dataset[key] for key in declared} == declared
+    assert len(json.loads((benchmark / "manifest.json").read_text())["tasks"]) == 70
+
+    agent.config = MiniSWEAgentConfig(name=pairing.agent_server.name, **OmegaConf.to_container(harness, resolve=True))
+    overlay = agent._activation_payload(state_for(agent), body(), timeout=60)["config"]
+    assert overlay["agent"] == {"step_limit": 1000, "cost_limit": 0, "context": {"context_class": "compact"}}
+    assert overlay["environment"]["timeout"] == 30
+    assert overlay["model"]["context_window"] == 65536
+
+
+def test_full_history_needs_no_window_and_invalid_windows_are_rejected(agent) -> None:
+    agent.config = config(context_class="full")
+    overlay = agent._activation_payload(state_for(agent), body(), timeout=60)["config"]
+    assert overlay["agent"]["context"] == {"context_class": "full"}
+    assert overlay["model"]["context_window"] is None
+    with pytest.raises(ValidationError, match="context_window"):
+        config(context_window=0)
+
+
 @pytest.mark.parametrize("token_cap", [None, 1, 8, 32])
 def test_the_payload_routes_every_model_call_through_the_rollout_and_forwards_sampling(agent, token_cap) -> None:
     request = seed(sandbox_access=SANDBOX_ACCESS | {"env": {"CIRCLE_NODE_TOTAL": "3"}})
@@ -587,11 +659,12 @@ def test_the_payload_routes_every_model_call_through_the_rollout_and_forwards_sa
     assert payload["task"] == "You are helpful.\n\nWhat's the weather?"
     assert payload["skills_dir"] == "/skills"
     assert payload["mcp"] == {"servers": ["task_tools"], "required": ["task_tools"]}
-    assert payload["config"]["agent"] == {"step_limit": 500, "cost_limit": 0}
+    assert payload["config"]["agent"] == {"step_limit": 500, "cost_limit": 0, "context": {"context_class": "compact"}}
     # The command timeout never outlasts the run.
     assert payload["config"]["environment"] == {"cwd": "/app", "timeout": 30, "env": {"CIRCLE_NODE_TOTAL": "3"}}
     model = payload["config"]["model"]
     assert model["model_name"] == "openai/served-model"
+    assert model["context_window"] is None
     kwargs = model["model_kwargs"]
     assert kwargs["api_base"] == "http://10.0.0.5:8000/ng-rollout/rollout/v1"
     assert kwargs["extra_headers"] == {"x-session-id": "rollout"}
@@ -874,6 +947,18 @@ async def test_failures_that_are_not_the_agents_raise_for_a_retry(
 
     with pytest.raises(RuntimeError, match=match):
         await agent._activate(state, body())
+
+
+async def test_an_unknown_model_window_reports_the_configuration_fix_without_retrying(agent) -> None:
+    state = state_for(agent)
+    trajectory = {
+        "info": {"exit_status": "ValueError"},
+        "messages": [{"role": "exit", "extra": {"exception_str": "Please set `model.context_window`."}}],
+    }
+    finish_run(state, trajectory=trajectory, return_code=1)
+    with pytest.raises(HTTPException, match="miniswe_context_window") as error:
+        await agent._activate(state, body())
+    assert error.value.status_code == 422
 
 
 async def test_unconfirmed_cleanup_is_never_a_gradable_response(agent) -> None:

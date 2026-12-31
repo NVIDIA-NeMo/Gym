@@ -93,7 +93,9 @@ def test_parse_sbatch_results_treats_a_non_numeric_success_payload_as_a_failure(
     # adjustments) merges onto the same line via 2>&1. If it doesn't end in
     # something that looks like a job id, there is no id to trust.
     output = "__GYM_JOB:gsm8k:0:sbatch: Warning: blah "
-    assert _parse_sbatch_results(output) == {"gsm8k": (None, "sbatch: Warning: blah")}
+    assert _parse_sbatch_results(output) == {
+        "gsm8k": (None, "sbatch did not confirm submission: sbatch: Warning: blah")
+    }
 
 
 def test_parse_sbatch_results_takes_the_trailing_id_off_a_warning_line():
@@ -289,11 +291,19 @@ def test_two_runs_in_the_same_second_get_different_run_dirs(tmp_path, monkeypatc
 
 
 def test_a_failed_manifest_write_fails_the_submit_and_names_queued_jobs(tmp_path, monkeypatch):
-    class _NoWrite(_FakeConnection):
-        def write_text(self, remote, content, **_):
-            raise RuntimeError("permission denied")
+    class _NoWriteOnceQueued(_FakeConnection):
+        queued = False
 
-    conn = _NoWrite(["__GYM_JOB:bench_a:0:111 \n__GYM_JOB:bench_b:0:222 "])
+        def run(self, commands):
+            self.queued = self.queued or any("sbatch" in command for command in commands)
+            return super().run(commands)
+
+        def write_text(self, remote, content, **kwargs):
+            if self.queued:
+                raise RuntimeError("permission denied")
+            super().write_text(remote, content, **kwargs)
+
+    conn = _NoWriteOnceQueued(["__GYM_JOB:bench_a:0:111 \n__GYM_JOB:bench_b:0:222 "])
     _install(monkeypatch, conn)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
 
@@ -584,6 +594,55 @@ def test_a_benchmark_that_failed_to_enqueue_still_records_its_planned_log_source
     assert by_name["bench_b"].job_id is None
     assert by_name["bench_b"].log_sources == by_name["bench_a"].log_sources
     assert [s.name for s in by_name["bench_b"].log_sources] == ["driver", "policy"]
+
+
+def _directories(benchmark):
+    names = ("bench_dir", "artifacts_dir", "otel_dir", "model_calls_dir", "exports_dir")
+    return {name: getattr(benchmark, name) for name in names}
+
+
+def test_the_manifest_names_the_directories_each_benchmark_writes(tmp_path, monkeypatch):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    config = _config_with_a_service(tmp_path, ["bench_a"])
+    config.job.export = {"evalrdl": {}}
+    config.otel.enabled, config.otel.remote_export, config.otel.gym_telemetry = True, False, False
+
+    record = SlurmExecutor().run(config)
+
+    manifest = SubmissionRecord.load(json.loads((Path(record.run_dir) / MANIFEST_NAME).read_text()))
+    bench_dir = f"{record.run_dir}/bench_a"
+    assert _directories(manifest.benchmarks[0]) == {
+        "bench_dir": bench_dir,
+        "artifacts_dir": f"{bench_dir}/artifacts",
+        "otel_dir": f"{bench_dir}/otel",
+        "model_calls_dir": f"{bench_dir}/model-calls",
+        "exports_dir": f"{bench_dir}/exports",
+    }
+    assert manifest.benchmarks[0].job_dir == bench_dir
+
+
+@pytest.mark.parametrize(
+    ("run", "expected"),
+    [({"observability_enabled": False}, None), ({"model_call_capture_dir": "/captures"}, "/captures")],
+)
+def test_the_record_follows_the_jobs_own_settings_and_names_no_unused_directory(tmp_path, monkeypatch, run, expected):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    config = _config_with_a_service(tmp_path, ["bench_a"])
+    config.driver.benchmarks["bench_a"].run = run
+    config.otel.enabled = False
+
+    record = SlurmExecutor().run(config)
+    directories = json.loads(record.dumps())["benchmarks"][0]
+
+    assert directories["bench_dir"] == directories["job_dir"] == f"{record.run_dir}/bench_a"
+    assert directories["artifacts_dir"] == f"{record.run_dir}/bench_a/artifacts"
+    assert directories["model_calls_dir"] == expected
+    assert directories["otel_dir"] is None
+    assert directories["exports_dir"] is None
 
 
 def test_the_planned_log_sources_reach_the_manifest_and_the_local_index(tmp_path, monkeypatch):

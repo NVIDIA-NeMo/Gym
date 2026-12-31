@@ -49,7 +49,7 @@ Hand off when the main job is different:
 
 - The run directories. Every `gym eval run` writes its files next to its `--output` file (`<stem>.jsonl`); see step 1.
 - NeMo Gym (`pip install "nemo-gym>=0.7"`, which needs Python 3.13.14 or newer) for `gym eval compare`, `gym eval health-check`, `gym eval profile` and `gym eval reverify`. None of them call the policy model; `gym eval reverify` calls the judge on judged benchmarks. If `gym` is missing, read the files directly.
-- "After 0.7.0" marks options and files that are on the main branch but not in the 0.7.0 release. An install from main reports its version as `0.7.0rc0`, so check for the option in `--help` or for the file instead of comparing version numbers.
+- "After 0.7.0" marks options and files that are on the main branch but not in the 0.7.0 release. An install from main reports its version as `0.8.0rc0`, so check for the option in `--help` or for the file instead of comparing version numbers.
 - Python 3 for the snippets in the references. On a run without `<stem>_manifest.json` they need only the standard library. On a managed run (after 0.7.0) run them with the Python that has nemo-gym installed; the recipe that profiles selected rows always needs it.
 
 ## Instructions

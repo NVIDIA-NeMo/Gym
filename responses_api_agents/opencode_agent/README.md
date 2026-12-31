@@ -8,6 +8,9 @@ Direct local `/v1/responses` remains available without a Resources binding.
 
 The agent runs OpenCode 1.19.6 by default. `opencode_version: "2.3.2"` selects OpenCode 2 through the same
 adapter; see [OpenCode 2](#opencode-2) for what differs.
+Sandbox sessions also accept a [full commit SHA](../../fern/versions/latest/pages/evaluation/harness.mdx#test-a-commit-before-release) in `opencode_version`
+and an optional GitHub fork URL in `opencode_repo`. Use Linux x86_64 with glibc and `sha256sum` and leave
+`sandbox_executable_path` and `sandbox_executable_sha256` unset.
 
 The default was 1.17.11 before. A config without `opencode_version` now runs 1.19.6, so its scores are not comparable
 with earlier runs. A config that supplies OpenCode, or files built for one release of it, sets `opencode_version` to
@@ -206,7 +209,8 @@ observation gaps say `harness_killed`: the supervisor left no receipt and the la
 by a signal or its status is unknown, or the runner exited with 128+N, N up to 64 (it or OpenCode
 ended by signal N; 137 is also an OOM kill).
 The label is `agent_killed_harness` only with positive evidence that tools signalled the
-supervisor (ignored stop signals).
+supervisor: at some point in the turn, the supervisor ignored a stop signal. It does not say that such
+a signal ended OpenCode: another kill, such as an OOM kill (137), may have done that.
 The CLI must exit before
 its SQLite database is copied to the agent server and exported there; services must use task-owned files rather than the
 agent session directory, which close removes. Capture requires confirmed termination.

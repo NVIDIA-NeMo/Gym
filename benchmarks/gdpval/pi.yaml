@@ -32,8 +32,9 @@ gdpval_pi_agent:
       context_window: 262144
       # Per model call.
       max_output_tokens: 32768
-      # The Pi process, inside the environment server's default_episode_timeout_seconds.
-      timeout: 10800
+      # GDPVal's time limit per task, the same in every preset: the Pi process, inside the environment server's
+      # default_episode_timeout_seconds (18,000), which also covers the install and judging.
+      timeout: 12600
       session_close_timeout_seconds: 90
       # A turn whose tool calls are all successful finish calls ends the run.
       finish_tool_names: [finish, abandon_task_finish]

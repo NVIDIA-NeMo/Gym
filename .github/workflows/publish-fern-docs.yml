@@ -18,8 +18,12 @@
 # To publish:  git tag docs/v1.2.0 && git push origin docs/v1.2.0
 # Or use the "Run workflow" button in the Actions tab.
 #
+# An organization automation dispatches this workflow on main with the input
+# `tag` when a docs/v* tag is pushed.
+#
 # Required configuration:
-# - Organization secret: DOCS_FERN_TOKEN (from `fern token` for the nvidia Fern org)
+# - Organization secret: OIDC_EXCHANGE_URL. The shared Fern docs service holds
+#   the Fern token and publishes for this workflow on main only.
 
 name: Publish Fern Docs
 
@@ -29,9 +33,12 @@ on:
       - main
     paths:
       - 'fern/**'
-    tags:
-      - 'docs/v*'
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Docs tag to publish (refs/tags/docs/v...); empty publishes the selected branch
+        required: false
+        type: string
   workflow_call:
     inputs:
       periodic:
@@ -39,7 +46,7 @@ on:
         type: boolean
         default: false
     secrets:
-      DOCS_FERN_TOKEN:
+      OIDC_EXCHANGE_URL:
         required: true
 
 permissions:
@@ -55,11 +62,62 @@ jobs:
       group: fern-publish
       cancel-in-progress: false
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
     steps:
+      # This job can mint an OIDC token for the shared Fern docs service, so it
+      # runs a tag's code only when that commit is on main or a release branch.
+      # Release branches are protected and named like r0.7.0 or r0.10.0.
+      - name: Verify the docs tag commit is on main or a release branch
+        id: tag
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^refs/tags/docs/v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Input tag must be a docs tag ref (refs/tags/docs/v...)."
+            exit 1
+          fi
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha 2>/dev/null || true)
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The docs tag does not resolve to a commit."
+            exit 1
+          fi
+
+          branch_contains_commit() {
+            local branch_sha=$1 status
+            [[ "$branch_sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$commit...$branch_sha" --jq .status 2>/dev/null || true)
+            [[ "$status" == identical || "$status" == ahead ]]
+          }
+
+          commit_on_main_or_release_branch() {
+            local name branch_sha
+            branch_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" \
+              --jq 'select(.protected == true) | .commit.sha' 2>/dev/null || true)
+            branch_contains_commit "$branch_sha" && return 0
+            while read -r name branch_sha; do
+              [[ "$name" =~ ^[rv][0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+              branch_contains_commit "$branch_sha" && return 0
+            done < <(gh api --paginate "repos/$GITHUB_REPOSITORY/branches?protected=true&per_page=100" \
+              --jq '.[] | select(.protected == true) | "\(.name) \(.commit.sha)"' 2>/dev/null || true)
+            return 1
+          }
+
+          if ! commit_on_main_or_release_branch; then
+            echo "::error::The docs tag must point to a commit on main or a release branch."
+            exit 1
+          fi
+          echo "sha=$commit" | tee -a "$GITHUB_OUTPUT"
+
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.periodic && 'main' || '' }}
+          ref: ${{ steps.tag.outputs.sha || (inputs.periodic && 'main') || '' }}
           persist-credentials: false
 
       - name: Setup Node.js
@@ -91,14 +149,22 @@ jobs:
           fi
           python3 -m scripts.harness_conformance.publish "${ARGS[@]}"
 
+      # Fern parses the library locally with Docker, which needs no Fern token.
       - name: Generate library reference
-        env:
-          FERN_TOKEN: ${{ secrets.DOCS_FERN_TOKEN }}
         working-directory: ./fern
         run: npm run generate:library
 
+      - name: Stage docs
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fern-publish"
+          cp -R fern "$RUNNER_TEMP/fern-publish/fern"
+
+      # The shared Fern docs service publishes with the Fern CLI version it pins
+      # for this repository.
       - name: Publish Docs
-        env:
-          FERN_TOKEN: ${{ secrets.DOCS_FERN_TOKEN }}
-        working-directory: ./fern
-        run: npm run generate
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/fern-docs@30217dcbdce2bea88e205ab918cbc2b3d397b4c1 # main
+        with:
+          url: ${{ secrets.OIDC_EXCHANGE_URL }}
+          command: publish
+          directory: ${{ runner.temp }}/fern-publish

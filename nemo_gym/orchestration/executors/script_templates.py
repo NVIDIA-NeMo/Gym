@@ -254,9 +254,38 @@ EXPORT_STEP_MODULE = "nemo_gym.orchestration.export_step"
 # job script watches the services only until then (see `_render_watched_driver`).
 EVAL_SUCCEEDED_MARKER_ENV = "GYM_EVAL_SUCCEEDED_MARKER"
 
+# Set for a driver whose exports upload the benchmark's directory while a telemetry collector runs: the path that
+# `.requested` and `.done` are added to (see `render_export_tail`).
+TELEMETRY_FLUSH_ENV = "GYM_TELEMETRY_FLUSH"
+
+
+def _render_telemetry_flush_request(timeout_seconds: int) -> list[str]:
+    """Ask the job script to stop the collector, and wait until its files are in the benchmark's directory.
+
+    The wait is bounded and a failure is only reported: missing telemetry must not cost the run its exports.
+    """
+    base = f"${{{TELEMETRY_FLUSH_ENV}}}"
+    return [
+        f'    if [ -n "${{{TELEMETRY_FLUSH_ENV}:-}}" ]; then',
+        f'        if : > "{base}.requested"; then',
+        f"            for _i in $(seq 1 {timeout_seconds}); do",
+        f'                if [ -e "{base}.done" ]; then break; fi',
+        "                sleep 1",
+        "            done",
+        "        fi",
+        # The answer has content when the collector was cut off before its files were complete.
+        f'        if [ ! -e "{base}.done" ] || [ -s "{base}.done" ]; then',
+        '            echo "The telemetry collector did not finish in time; the exports may miss telemetry." >&2',
+        "        fi",
+        "    fi",
+    ]
+
 
 def render_export_tail(
-    bench_dir: Path, exports: list[tuple[str, list[str]]], reverify_steps: list[tuple[str, str, str]] = ()
+    bench_dir: Path,
+    exports: list[tuple[str, list[str]]],
+    reverify_steps: list[tuple[str, str, str]] = (),
+    telemetry_flush_timeout: int | None = None,
 ) -> str:
     """Render the part of the driver script that runs `gym eval run`, then its reverify steps and exports.
 
@@ -271,6 +300,9 @@ def render_export_tail(
     step. They run after a successful run and before the exports, so an export sees their output. A step whose
     output exists resumes it, so a requeued job judges only what is left; a failed step is reported and does not
     change the exit code.
+
+    `telemetry_flush_timeout` is set when an export uploads telemetry the collector has not written yet: the tail
+    then has the job script stop the collector before the first export, and waits for it at most that many seconds.
     """
     bench = shlex.quote(str(bench_dir))
     lines = [
@@ -293,6 +325,7 @@ def render_export_tail(
             f' || echo "Reverify step {name} failed; the run itself is unchanged." >&2'
             for name, output, command in reverify_steps
         ),
+        *(_render_telemetry_flush_request(telemetry_flush_timeout) if telemetry_flush_timeout is not None else ()),
         *(
             f"    python3 -m {EXPORT_STEP_MODULE} {shlex.quote(name)} {' '.join(args)} || true"
             for name, args in exports
@@ -329,7 +362,7 @@ _UV_VERSION_CHECK = (
     '[ -n "$_gym_uv_req" ] && '
     '[ "$(printf \'%s\\n%s\\n\' "$_gym_uv_req" "$_gym_uv_have" | sort -V | head -n 1)" != "$_gym_uv_req" ]; }; '
     "if _gym_uv_old; then "
-    'curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin" sh || true; hash -r; '
+    'curl -LsSf https://astral.sh/uv/0.13.8/install.sh | env UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin" sh || true; hash -r; '
     "if _gym_uv_old; then "
     'echo "gym: uv $_gym_uv_have is older than the $_gym_uv_req this Gym checkout requires '
     "(required-version in pyproject.toml); update it with 'uv self update'\" >&2; exit 1; fi; fi"
@@ -405,7 +438,7 @@ def render_driver_entrypoint(
                 # receipt pointing at a directory this read deletes, and leaves PATH files alone.
                 'if _gym_uv="$(command -v uv)" && "$_gym_uv" --version >/dev/null 2>&1 '
                 '&& cp "$_gym_uv" "$GYM_SRC/uv-bin/uv" && "$GYM_SRC/uv-bin/uv" --version >/dev/null 2>&1; then :; '
-                "else curl -LsSf https://astral.sh/uv/install.sh | "
+                "else curl -LsSf https://astral.sh/uv/0.13.8/install.sh | "
                 'env UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin" sh; fi',
                 # The cache and managed Pythons stay on this host's local disk, reused by its later readers: a
                 # rename there leaves a running uv's open files intact, where a network home does not. A shared
@@ -424,7 +457,7 @@ def render_driver_entrypoint(
             ]
         else:
             uv_setup = [
-                "curl -LsSf https://astral.sh/uv/install.sh | sh",
+                "curl -LsSf https://astral.sh/uv/0.13.8/install.sh | sh",
                 # Not `source "$HOME/.local/bin/env"`: the installer skips writing that file when
                 # the directory is already on PATH, and the file only does this export anyway.
                 'export PATH="$HOME/.local/bin:$PATH"',
