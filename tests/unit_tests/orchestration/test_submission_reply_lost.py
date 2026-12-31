@@ -555,6 +555,35 @@ def test_a_resubmitted_job_with_a_lower_id_is_the_newest(
     assert [(job.state, job.job_id) for job in found.jobs] == [(JobState.SUCCEEDED, "17")]
 
 
+@pytest.mark.parametrize("lost_reply", [True, False])
+def test_status_and_logs_find_the_resubmit_when_the_record_and_saved_answers_disagree(
+    tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch, lost_reply: bool
+) -> None:
+    record = api.submit(_config(tmp_path, "gsm8k"))
+    job = record.benchmark_job("gsm8k")
+    job_dir = Path(job.job_dir)
+    cluster.write_text(cluster.read_text().replace("|RUNNING|", "|FAILED|"))
+    answers = job_dir / ".gym_submitted_job"
+    if lost_reply:
+        # A run created before answers were saved. Only the cluster knows about the resubmit.
+        answers.unlink()
+        LocalConnection().run([_sbatch_command("gsm8k", job_dir / "job.sh", keep_answer=True)])
+        (job_dir / ".gym_job_chain").write_text("4202\n")
+    else:
+        # The submitter got the new id, but the cluster could not save the new answer.
+        first = answers.read_text()
+        api.resubmit(record.gym_job_id, "gsm8k")
+        answers.write_text(first)
+    _finish(cluster)
+    for job_id in ("4201", "4202"):
+        (job_dir / job.log_sources[0].location.format(job_id=job_id)).write_text(f"driver {job_id}\n")
+
+    (found,) = api.status([record.gym_job_id])
+
+    assert [(job.state, job.job_id) for job in found.jobs] == [(JobState.SUCCEEDED, "4202")]
+    assert list(api.logs(record.gym_job_id, "gsm8k")) == ["driver 4202"]
+
+
 def test_a_short_index_update_does_not_strand_a_queued_job(
     tmp_path: Path, cluster: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

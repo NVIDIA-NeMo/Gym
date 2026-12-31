@@ -224,8 +224,9 @@ def _observe(
         job_ids.append(submitted[-1])
     recorded = ref.job.job_id
     if recorded and recorded.isdigit() and recorded not in job_ids:
-        # The answer file is best effort. Keep the recorded id when writing the last answer failed.
-        if recorded in submitted:
+        # An earlier answer proves the manifest is stale, even across id rollover. If the manifest id
+        # predates saved answers or the latest write failed, only the numeric fallback links the two histories.
+        if recorded in submitted or (job_ids and int(recorded) < int(job_ids[-1])):
             job_ids.insert(0, recorded)
         else:
             job_ids.append(recorded)
