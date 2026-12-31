@@ -337,6 +337,11 @@ def _augment_matching(
     return False
 
 
+def is_json_number(value: Any) -> bool:
+    """Whether a decoded JSON value is a number. `bool` is a subclass of `int` in Python but not a JSON number."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 class ActionComparator(BaseModel):
     config: ToolCallComparatorConfig
     list_f1_match_details: list[ListF1MatchDetail] = Field(default_factory=list)
@@ -531,7 +536,9 @@ class ActionComparator(BaseModel):
         argument_override: Optional[ToolCallArgumentComparisonOverride] = None,
     ) -> tuple[float, Optional[StepRewardCategory]]:
         """Score an argument value in [0, 1]. Only list F1 without a threshold yields a partial score."""
-        if not isinstance(actual_value, type(expected_value)):
+        # JSON has one number type, so 100 and 100.0 are the same value even though they decode to int and float.
+        are_both_numbers = is_json_number(expected_value) and is_json_number(actual_value)
+        if not are_both_numbers and not isinstance(actual_value, type(expected_value)):
             return 0.0, StepRewardCategory.ARGUMENT_VALUE_TYPE_DIFFERENT
 
         if isinstance(expected_value, dict):
@@ -579,7 +586,7 @@ class ActionComparator(BaseModel):
 
             return 1.0, None
 
-        elif isinstance(expected_value, float):
+        elif isinstance(expected_value, float) and isinstance(actual_value, float):
             if abs(actual_value - expected_value) < self.config.floating_point_comparison_threshold:
                 return 1.0, None
             else:
