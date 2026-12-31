@@ -158,12 +158,12 @@ def mcp_call_id(number: int, call: dict) -> str:
     return f"{call.get('tool_call_id') or 'mcp'}-mcp-{number}"
 
 
-def _messages(messages: list[dict]) -> Iterator[dict]:
-    """Include summary attempts that mini-SWE billed without inserting a replacement user message."""
+def _messages(messages: list[dict]) -> Iterator[tuple[dict, dict | None]]:
+    """Each saved message, then the summary attempts after it that mini-SWE billed but that gave no complete summary."""
     for message in messages:
-        yield message
-        if empty := (message.get("extra") or {}).get("empty_compaction"):
-            yield {"extra": {"compaction": empty}}
+        yield message, None
+        for attempt in (message.get("extra") or {}).get("incomplete_compactions", []):
+            yield {}, attempt
 
 
 def project(trajectory: dict | None, mcp_calls: list[dict]) -> Projection:
@@ -176,28 +176,35 @@ def project(trajectory: dict | None, mcp_calls: list[dict]) -> Projection:
     # CompactContext always retains the system and task messages. Its replacement range uses
     # mini-SWE message indices, whereas one Responses API reply can expand to several items here.
     active_start = 2
+    message_starts: list[int] = []
     last_request_end = 0
-    for message in _messages((trajectory or {}).get("messages", [])):
+    for message, incomplete in _messages((trajectory or {}).get("messages", [])):
         extra = message.get("extra") or {}
-        compaction = extra.get("compaction")
+        compaction = incomplete or extra.get("compaction")
+        if incomplete is None:
+            message_starts.append(len(conversation))
         response = message if message.get("object") == "response" else extra.get("response")
         if compaction is not None or (isinstance(response, dict) and response.get("object") == "response"):
-            last_request_end = len(conversation)
-            request = conversation[:2] + conversation[active_start:]
+            last_request_end = request_end = len(conversation)
             timestamp = extra.get("timestamp")
             try:
                 if compaction is not None:
                     reply = compaction["response"]
-                    summary = reply["content"].strip() or None
+                    summary = None if incomplete else reply["content"].strip() or None
+                    _, end = compaction["summarized_messages" if incomplete else "replaced_messages"]
+                    # A second request ends before the steps it keeps.
+                    request_end = message_starts[end] if end < len(message_starts) else request_end
                     response = reply["extra"]["response"]
                     timestamp = reply["extra"].get("timestamp")
-                    request.append({k: v for k, v in compaction["request"].items() if k != "extra"})
                 response = dict(response, id=original_response_id(response.get("id", "")))
                 validated = NeMoGymResponse.model_validate({k: v for k, v in response.items() if k != "extra"})
             except (AttributeError, KeyError, TypeError, ValueError):
                 LOG.exception("Unable to project a malformed mini-SWE model response")
                 projection.invalid_response = True
                 break
+            request = conversation[:2] + conversation[active_start:request_end]
+            if compaction is not None:
+                request.append({k: v for k, v in compaction["request"].items() if k != "extra"})
             projection.responses.append(validated)
             projection.history.append(
                 {"input": request, "timestamp": timestamp if timestamp is not None else validated.created_at}
@@ -205,7 +212,7 @@ def project(trajectory: dict | None, mcp_calls: list[dict]) -> Projection:
             if compaction is not None:
                 projection.compactions[len(projection.responses)] = summary
                 if summary:
-                    active_start = len(conversation)
+                    active_start = request_end
             elif message.get("object") != "response":
                 # Format errors are billed, but their output is never replayed.
                 projection.rejected.add(len(projection.responses))

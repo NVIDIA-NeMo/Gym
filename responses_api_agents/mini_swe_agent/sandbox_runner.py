@@ -178,6 +178,8 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
     """mini-SWE's ``DefaultAgent`` with ``mini.yaml``, the episode's overlay, and a local environment that times commands."""
     from minisweagent.agents.default import DefaultAgent
     from minisweagent.config import get_config_from_spec
+    from minisweagent.context._utils import N_PRESERVED_MESSAGES
+    from minisweagent.context.compact import CompactContext
     from minisweagent.environments.local import LocalEnvironment
     from minisweagent.exceptions import Submitted
     from minisweagent.models import get_model
@@ -237,6 +239,39 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
                 write_atomic(path, data)
             return data
 
+    class RetryingContext(CompactContext):
+        """mini-SWE's compaction, which asks again when the first request returned no complete summary.
+
+        mini-SWE checks the limit after a step, so a long step can leave too little of the window for the summary. The
+        second request ends where the model last answered a prompt below the limit. The later steps stay in the
+        history, before the summary.
+        """
+
+        kept: list[dict] = []
+
+        def __call__(self, agent: DefaultAgent) -> list[dict]:
+            calls, compactions = agent.n_calls, self.n_compactions
+            messages = super().__call__(agent)
+            if agent.n_calls == calls or self.n_compactions > compactions:
+                return messages
+            threshold = self.config.threshold
+            limit = threshold * agent.model.context_window
+            # The reported input, because mini-SWE only estimates the size of tool outputs.
+            reported = [(message.get("usage") or {}).get("input_tokens") or limit for message in agent.messages]
+            end = next((i for i in reversed(range(self.start + 1, len(reported))) if reported[i] < limit), None)
+            if end is None:
+                return messages
+            self.kept = agent.messages[end:]
+            del agent.messages[end:]
+            self.config.threshold = 0
+            try:
+                super().__call__(agent)
+            finally:
+                # Also when the run is stopped during the call: mini-SWE still saves its messages.
+                agent.messages[end:] = self.kept + agent.messages[end:]
+                self.kept, self.config.threshold = [], threshold
+            return agent.messages[:N_PRESERVED_MESSAGES] + agent.messages[self.start :]
+
     config = recursive_merge(get_config_from_spec("mini.yaml"), payload["config"])
     model_config = config["model"]
     # Strict false: Gym's Model Server checks the tool definitions it forwards.
@@ -252,20 +287,27 @@ def build_agent(payload: dict[str, Any], *, attribute_calls: bool):
     agent_config["output_path"] = Path(payload["trajectory_path"])
     model = get_model(config=model_config)
     agent = Agent(model, TimedLocalEnvironment(**environment_config), **agent_config)
+    if isinstance(agent.context, CompactContext):
+        agent.context = RetryingContext(**agent.context.config.model_dump())
     query_text = model.query_text
 
-    def record_empty_summary(messages: list[dict]) -> dict:
-        # CompactContext counts an empty reply but discards it. Keep that call on the preceding
-        # observation so it can be joined to capture without adding a message to the next request.
+    def record_incomplete_summary(messages: list[dict]) -> dict:
+        # CompactContext accepts any text and discards an empty reply. Pass a cut summary on as empty, and keep the
+        # call on the latest message so it can be joined to capture without adding a message to the next request.
         reply = query_text(messages)
-        if not (reply.get("content") or "").strip():
-            agent.messages[-1].setdefault("extra", {})["empty_compaction"] = {
+        if (reply.get("content") or "").strip() and reply["extra"]["response"].get("status") != "incomplete":
+            return reply
+        latest = (agent.context.kept or agent.messages)[-1]
+        latest.setdefault("extra", {}).setdefault("incomplete_compactions", []).append(
+            {
+                "summarized_messages": [agent.context.start, len(agent.messages)],
                 "request": messages[-1],
                 "response": reply,
             }
-        return reply
+        )
+        return {**reply, "content": ""}
 
-    model.query_text = record_empty_summary
+    model.query_text = record_incomplete_summary
     return agent
 
 

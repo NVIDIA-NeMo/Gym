@@ -233,10 +233,21 @@ def test_main_removes_the_staged_input_before_the_run(tmp_path, monkeypatch) -> 
 
 
 class ScriptedModel(ThreadingHTTPServer):
-    """A Responses API endpoint that answers with scripted bash calls and records each request."""
+    """A Responses API endpoint that answers with scripted bash calls and records each request.
 
-    def __init__(self, commands: list[str], *, hang_after: int | None = None, token_capture: bool = False):
+    ``overrides`` replaces fields of the response at an index.
+    """
+
+    def __init__(
+        self,
+        commands: list[str],
+        *,
+        hang_after: int | None = None,
+        token_capture: bool = False,
+        overrides: dict[int, dict] | None = None,
+    ):
         self.commands = list(commands)
+        self.overrides = overrides or {}
         self.requests: list[dict] = []
         self.hang_after = hang_after
         self.token_capture = token_capture
@@ -297,6 +308,7 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
                     "content": [{"type": "output_text", "text": command, "annotations": []}],
                 }
             ]
+        response.update(server.overrides.get(index, {}))
         data = json.dumps(response).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
@@ -483,6 +495,136 @@ def test_compaction_routes_and_accounts_for_the_summary(tmp_path, scripted_model
         "call_0",
         "call_2",
     ]
+
+
+def reported(input_tokens: int, output_tokens: int, *, cut: bool = False) -> dict:
+    """The response fields of a call that used this many tokens; ``cut`` when it stopped at the token limit."""
+    usage = {
+        "input_tokens": input_tokens,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens": output_tokens,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": input_tokens + output_tokens,
+    }
+    if not cut:
+        return {"usage": usage}
+    return {"usage": usage, "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}
+
+
+def run_near_the_window(tmp_path, scripted_model, calls: list[tuple[str, dict]]):
+    """Run mini-SWE with a 262,144-token window, so it compacts at 235,929, on calls of this text and token use."""
+    model = scripted_model(
+        [*(text for text, _ in calls), "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"],
+        overrides={index: fields for index, (_, fields) in enumerate(calls)},
+    )
+    session_dir, workdir, home = stage_run(tmp_path, model, context_window=262144)
+    staged = json.loads((session_dir / "input.json").read_text())
+    staged["config"]["agent"]["step_limit"] = 0
+    (session_dir / "input.json").write_text(json.dumps(staged))
+    process = launch(session_dir, workdir, home)
+    log, _ = process.communicate(timeout=120)
+    assert process.returncode == 0, log.decode(errors="replace")
+    trajectory = json.loads((session_dir / "trajectory.json").read_text())
+    assert trajectory["info"]["exit_status"] == "Submitted"
+
+    projection = project(trajectory, [])
+    requests = [request["body"]["input"] for request in model.requests]
+    # The record holds every call, the discarded summaries included, with the input it was sent.
+    assert [entry["input"] for entry in projection.history] == requests
+    assert [response.id for response in projection.responses] == [f"resp_{i}" for i in range(len(requests))]
+    assert projection.usage is not None
+    records, _ = observation_records(
+        projection,
+        invocation=AgentInvocation(invocation_id="rollout-7"),
+        model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+        sandbox_id="task",
+        stopped=None,
+    )
+    events = [
+        (record.outcome, record.summary, [call.response_id for call in record.model_calls])
+        for record in records
+        if isinstance(record, ContextCompactionObservation)
+    ]
+    return requests, trajectory["info"]["context"]["n_compactions"], events
+
+
+FIRST = ("echo first", reported(230000, 1000))
+CUT = ("The task is", reported(260500, 1644, cut=True))
+
+
+@needs_runtime
+@pytest.mark.parametrize(
+    ("steps", "first_summary", "kept"),
+    [
+        pytest.param([FIRST, ("echo second", reported(235000, 25000))], CUT, 1, id="long-reply"),
+        pytest.param(
+            [FIRST, ("printf '%09000d' 1", reported(235000, 500))], ("", reported(0, 0)), 1, id="long-tool-output"
+        ),
+        # The output took more tokens than mini-SWE estimated, so the third prompt was already over the limit.
+        pytest.param(
+            [FIRST, ("printf '%09000d' 1", reported(231500, 500)), ("echo third", reported(240000, 20000))],
+            CUT,
+            2,
+            id="prompt-over-the-limit",
+        ),
+    ],
+)
+def test_an_incomplete_summary_is_requested_again_for_a_shorter_history(
+    tmp_path, scripted_model, steps: list, first_summary: tuple[str, dict], kept: int
+) -> None:
+    requests, compactions, events = run_near_the_window(
+        tmp_path, scripted_model, [*steps, first_summary, ("progress so far", reported(235500, 6000))]
+    )
+
+    first_request, second_request, resumed = requests[-3:]
+    # The second request is the last prompt the model answered below the limit, plus the summary instruction.
+    answered = requests[len(steps) - kept]
+    assert second_request == [*answered, first_request[-1]]
+    # Every later step stays with its output, followed by the complete summary.
+    assert resumed[:-1] == [*answered[:2], *first_request[len(answered) : -1]]
+    assert len(resumed) == 2 + 2 * kept + 1
+    assert "progress so far" in resumed[-1]["content"]
+    assert compactions == 1
+    assert events == [
+        ("failed", None, [f"resp_{len(steps)}"]),
+        ("completed", "progress so far", [f"resp_{len(steps) + 1}"]),
+    ]
+
+
+@needs_runtime
+def test_two_incomplete_summaries_leave_the_history_unchanged(tmp_path, scripted_model) -> None:
+    again = ("Again", reported(235500, 26644, cut=True))
+    requests, compactions, events = run_near_the_window(
+        tmp_path, scripted_model, [FIRST, ("echo second", reported(235000, 25000)), CUT, again]
+    )
+
+    assert requests[-1] == requests[2][:-1]
+    assert compactions == 0
+    assert events == [("failed", None, ["resp_2"]), ("failed", None, ["resp_3"])]
+
+
+@needs_runtime
+def test_a_kept_step_over_the_limit_is_compacted_with_the_next_step(tmp_path, scripted_model) -> None:
+    requests, compactions, events = run_near_the_window(
+        tmp_path,
+        scripted_model,
+        [
+            FIRST,
+            ("echo second", reported(235000, 25000)),
+            CUT,
+            ("progress so far", reported(235500, 6000)),
+            # The kept step alone is over the limit, so no shorter history is left to ask for.
+            ("echo third", reported(250000, 500)),
+            ("", reported(0, 0)),
+            ("echo fourth", reported(251000, 500)),
+            ("all of it", reported(252000, 6000)),
+        ],
+    )
+
+    assert requests[6] == requests[5][:-1]
+    assert len(requests[-1]) == 3 and "all of it" in requests[-1][-1]["content"]
+    assert compactions == 2
+    assert [outcome for outcome, _, _ in events] == ["failed", "completed", "failed", "completed"]
 
 
 @needs_runtime
