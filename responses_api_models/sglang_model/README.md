@@ -46,6 +46,13 @@ serving environment can use its own Transformers version. The example config
 leaves `context_length` mandatory (`???`) so a mismatched server limit cannot
 be selected silently.
 
+On calls carrying the training framework's sampling values, the model server
+checks the merged request, including server defaults and `metadata.extra_body`.
+Active `top_k` filtering and nonempty `stop` sequences return HTTP 409 before
+generation. Omit `top_k` or set it to `null` or `-1`. Per-task reasoning effort
+is unsupported and also returns HTTP 409. Ordinary requests and calls with
+`/ng-sampling/null` keep their own sampling settings.
+
 ## CPU-only tests
 
 From the Gym checkout:

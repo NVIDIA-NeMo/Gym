@@ -16,10 +16,12 @@ from pydantic import Field
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.core import (
+    MODEL_SAMPLING_NULL,
     TOKEN_METADATA_FIELDS,
     NeMoGymChatCompletion,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponseCreateParamsNonStreaming,
+    current_model_sampling_segment,
 )
 from nemo_gym.models import Body
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -84,6 +86,11 @@ class SGLangModel(VLLMModel):
             with open(self.config.sglang_chat_template_path) as template_file:
                 self._sglang_chat_template = template_file.read()
         return self._sglang_chat_template
+
+    @property
+    def template_effort_routes(self) -> frozenset[str]:
+        # SGLang renders its own prompt and bypasses vLLM's per-task effort handling.
+        return frozenset()
 
     async def chat_completions(
         self,
@@ -331,6 +338,13 @@ class SGLangModel(VLLMModel):
         defaults = (self.config.extra_body or {}) | extra_body
         body_dict = merge_chat_extra_body(body_dict, extra_body=defaults)
         self._apply_sampling_overrides(body_dict, api="chat")
+        # Only the merged request includes both server defaults and the caller's metadata.
+        if current_model_sampling_segment() not in (None, MODEL_SAMPLING_NULL):
+            if body_dict.get("top_k") not in (None, -1):
+                raise HTTPException(409, "Remove top_k filtering from SGLang training calls or set top_k to -1.")
+            if body_dict.get("stop"):
+                raise HTTPException(409, "Remove stop sequences from SGLang training calls.")
+
         supported = {
             "messages",
             "model",

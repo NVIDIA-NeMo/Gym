@@ -8,10 +8,16 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from aiohttp import ClientConnectionError, ClientResponseError
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from nemo_gym.core import NeMoGymChatCompletionCreateParamsNonStreaming, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core import (
+    ModelCallSampling,
+    NeMoGymChatCompletionCreateParamsNonStreaming,
+    NeMoGymResponseCreateParamsNonStreaming,
+    encode_model_sampling,
+)
 from responses_api_models.sglang_model.app import SGLangModel, SGLangModelConfig
 
 
@@ -430,6 +436,87 @@ async def test_sampling_defaults_and_pins(pins, temperature, limit):
         assert "temperature" not in sampling
     else:
         assert sampling["temperature"] == temperature
+
+
+@pytest.mark.parametrize(
+    ("defaults", "metadata", "field"),
+    [
+        ({"top_k": 17}, {}, "top_k"),
+        ({"top_k": -1}, {"extra_body": '{"top_k":17}'}, "top_k"),
+        ({"stop": ["HALT"]}, {}, "stop"),
+        ({}, {"extra_body": '{"stop":"HALT"}'}, "stop"),
+    ],
+)
+def test_training_rejects_sampling_conflicts_before_generation(
+    defaults: dict, metadata: dict[str, str], field: str
+) -> None:
+    client = sampled_client()
+    model = make_model(tokenizer=FakeTokenizer([1, 2]), client=client)
+    model.config.extra_body = defaults
+    segment = encode_model_sampling(ModelCallSampling(temperature=0.8, top_p=0.9))
+    response = TestClient(model.setup_webserver()).post(
+        f"/ng-sampling/{segment}/v1/responses", json={"input": "first", "metadata": metadata}
+    )
+
+    assert response.status_code == 409, response.text
+    assert field in response.json()["detail"]
+    assert not client.calls
+
+
+@pytest.mark.parametrize(
+    ("defaults", "metadata", "expected"),
+    [
+        ({}, {}, {}),
+        ({"top_k": None}, {}, {}),
+        ({"top_k": 17}, {"extra_body": '{"top_k":null}'}, {}),
+        ({"top_k": -1}, {}, {"top_k": -1}),
+    ],
+)
+def test_training_uses_effective_sampling_settings(defaults: dict, metadata: dict[str, str], expected: dict) -> None:
+    client = sampled_client()
+    model = make_model(tokenizer=FakeTokenizer([1, 2]), client=client)
+    model.config.extra_body = defaults
+    segment = encode_model_sampling(ModelCallSampling(temperature=0.8, top_p=0.9, max_output_tokens=8))
+    response = TestClient(model.setup_webserver()).post(
+        f"/ng-sampling/{segment}/v1/responses",
+        json={"input": "first", "metadata": metadata, "temperature": 0.2, "top_p": 0.3, "max_output_tokens": 12},
+    )
+
+    assert response.status_code == 200, response.text
+    (call,) = client.calls
+    assert call["sampling_params"] == {
+        "spaces_between_special_tokens": False,
+        "temperature": 0.8,
+        "top_p": 0.9,
+        "max_new_tokens": 8,
+        **expected,
+    }
+
+
+def test_training_rejects_unsupported_template_effort() -> None:
+    client = sampled_client()
+    model = make_model(tokenizer=FakeTokenizer([1, 2]), client=client)
+    segment = encode_model_sampling(ModelCallSampling(reasoning_effort="high"))
+    response = TestClient(model.setup_webserver()).post(f"/ng-sampling/{segment}/v1/responses", json={"input": "task"})
+
+    assert response.status_code == 409, response.text
+    assert "effort" in response.json()["detail"]
+    assert not client.calls
+
+
+@pytest.mark.parametrize("prefix", ["", "/ng-sampling/null"])
+def test_calls_outside_training_keep_top_k_and_stop(prefix: str) -> None:
+    client = sampled_client()
+    model = make_model(tokenizer=FakeTokenizer([1, 2]), client=client)
+    model.config.extra_body = {"top_k": 5}
+    response = TestClient(model.setup_webserver()).post(
+        f"{prefix}/v1/chat/completions", json={"messages": [{"role": "user", "content": "first"}], "stop": ["HALT"]}
+    )
+
+    assert response.status_code == 200, response.text
+    (call,) = client.calls
+    assert call["sampling_params"]["top_k"] == 5
+    assert call["sampling_params"]["stop"] == ["HALT"]
 
 
 @pytest.mark.parametrize("problem", ["evicted", "lost cookie with token metadata", "incompatible template"])
