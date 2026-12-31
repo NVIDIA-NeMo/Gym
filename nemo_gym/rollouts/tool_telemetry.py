@@ -91,6 +91,7 @@ def _emit_model_spans(trajectory: Mapping[str, Any], parent: "SpanContext", *, r
             if call.get("duration_ms") is not None
             else (end - start) * 1000,
             "nemo.gym.model.ttft_ms": metadata.get("latency_ttft_ms"),
+            "http.response.status_code": metadata.get("status_code"),
             "nemo.gym.model.upstream_status_code": metadata.get("upstream_status_code"),
             "nemo.gym.model.retries_total": sum(count - 1 for count in attempts) if attempts else None,
             "gen_ai.usage.input_tokens": usage.get("prompt_tokens"),

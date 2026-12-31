@@ -26,25 +26,6 @@ pytestmark = requires_lens
 
 
 @pytest.fixture
-def span_provider(monkeypatch):
-    """Capture spans without installing a global provider."""
-    from nemo.lens.state import set_enabled_span_groups
-    from opentelemetry.sdk.trace import TracerProvider
-
-    provider = TracerProvider()
-    tracer = provider.get_tracer("test")
-
-    import nemo.lens.helpers as lens_helpers
-
-    monkeypatch.setattr(lens_helpers, "get_tracer", lambda *a, **k: tracer)
-    monkeypatch.setattr("opentelemetry.trace.get_tracer", lambda *a, **k: tracer)
-    set_enabled_span_groups(GymSpanGroup.resolve("all"))
-    yield provider
-    set_enabled_span_groups(frozenset())
-    provider.shutdown()
-
-
-@pytest.fixture
 def recorded_spans(span_provider):
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter

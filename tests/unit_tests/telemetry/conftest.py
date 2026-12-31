@@ -25,6 +25,7 @@ import pytest
 
 from nemo_gym.telemetry import metrics as telemetry_metrics
 from nemo_gym.telemetry import setup as telemetry_setup
+from nemo_gym.telemetry.span_groups import GymSpanGroup
 
 
 _LENS_PREFIX = "nemo.lens"
@@ -52,6 +53,25 @@ requires_lens = pytest.mark.skipif(
     not LENS_INSTALLED,
     reason="requires the telemetry extra: uv sync --extra telemetry",
 )
+
+
+@pytest.fixture
+def span_provider(monkeypatch):
+    """Capture spans without installing a global provider."""
+    from nemo.lens.state import set_enabled_span_groups
+    from opentelemetry.sdk.trace import TracerProvider
+
+    provider = TracerProvider()
+    tracer = provider.get_tracer("test")
+
+    import nemo.lens.helpers as lens_helpers
+
+    monkeypatch.setattr(lens_helpers, "get_tracer", lambda *a, **k: tracer)
+    monkeypatch.setattr("opentelemetry.trace.get_tracer", lambda *a, **k: tracer)
+    set_enabled_span_groups(GymSpanGroup.resolve("all"))
+    yield provider
+    set_enabled_span_groups(frozenset())
+    provider.shutdown()
 
 
 class _BlockNemoLens:

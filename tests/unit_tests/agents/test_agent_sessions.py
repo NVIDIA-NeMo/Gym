@@ -32,6 +32,7 @@ from nemo_gym.agents.base_responses_api_agent import (
 )
 from nemo_gym.agents.testing.agent_session_conformance import check_agent_seed_rejected
 from nemo_gym.agents.utils.sandbox_session import ExpiryUnsupportedError, SandboxSession
+from nemo_gym.core.episode_context import current_rollout_id, rollout_context
 from nemo_gym.core.episode_types import EpisodeId, TaskId
 from nemo_gym.core.responses_api_types import NeMoGymResponse
 from nemo_gym.sandbox.api import AsyncSandbox
@@ -267,6 +268,31 @@ def test_close_response_carries_the_harness_trajectory() -> None:
     assert wire["trajectory"]["turns"][0]["step_count"] == 2
     assert AgentCloseSessionResponse.model_validate(wire) == close
     assert AgentCloseSessionResponse.model_validate({"agent_session_id": "agent-session"}).trajectory is None
+
+
+async def test_agent_setup_and_release_carry_the_attempt_into_sandbox_operations() -> None:
+    seen = []
+
+    class SessionAgent(_Agent):
+        async def _seed_agent_session_state(self, body):
+            seen.append(("seed", current_rollout_id()))
+            return AgentSessionState(request=body)
+
+        async def _close_agent_session_state(self, state):
+            seen.append(("close", current_rollout_id()))
+            return AgentCloseSessionResponse(agent_session_id=state.request.agent_session_id)
+
+    config = MagicMock(num_workers=1, session_close_retry_window_seconds=30)
+    agent = SessionAgent.model_construct(config=config, server_client=MagicMock())
+    seed = _seed_request()
+    request = MagicMock(session={})
+    close = AgentCloseSessionRequest(agent_session_id=seed.agent_session_id, episode_id=seed.episode_id)
+    with rollout_context("caller"):
+        await agent.seed_agent_session(request, seed)
+        assert current_rollout_id() == "caller"
+        await agent.close_agent_session(request, close)
+        assert current_rollout_id() == "caller"
+    assert seen == [("seed", "rollout-a2"), ("close", "rollout-a2")]
 
 
 def test_seed_response_carries_the_harness_task_tool_context_declaration() -> None:

@@ -98,7 +98,8 @@ def test_capture_and_tool_share_the_dispatch_trace_and_rollout(telemetry, agent,
                 "duration_ms": 2000,
                 "response_metadata": {
                     "latency_ttft_ms": 50,
-                    "upstream_status_code": 200,
+                    "status_code": 200,
+                    "upstream_status_code": 429,
                     "model_operations": [{"http_attempts": 2}],
                 },
                 "token_stats": {"prompt_tokens": 35, "completion_tokens": 0},
@@ -114,6 +115,8 @@ def test_capture_and_tool_share_the_dispatch_trace_and_rollout(telemetry, agent,
     assert model.attributes["nemo.gym.model.call_id"] == tool.attributes["nemo.gym.tool.model_call_id"]
     assert model.attributes["nemo.gym.model.retries_total"] == 1
     assert model.attributes["nemo.gym.model.ttft_ms"] == 50
+    assert model.attributes["http.response.status_code"] == 200
+    assert model.attributes["nemo.gym.model.upstream_status_code"] == 429
     assert model.attributes["gen_ai.usage.output_tokens"] == 0
     assert tool.attributes["nemo.gym.tool.duration_ms"] == 500
     assert "private prompt" not in str(model.attributes)

@@ -74,7 +74,7 @@ _INITIALISED = False
 _OWNS_PROVIDERS = False
 _INIT_LOCK = threading.Lock()
 _LOG_PROVIDER = None
-_SHUTDOWN_THREAD: threading.Thread | None = None
+_SHUTDOWN: tuple["TelemetryHandle", threading.Thread] | None = None
 
 #: ``NemoLensConfig.from_env`` reads ``NEMO_GYM_OTEL_<KEY>`` first, then ``NEMO_LENS_<KEY>``.
 #: The fallback is what makes the documented ``NEMO_LENS_ENABLED=1`` work unchanged.
@@ -720,7 +720,7 @@ def shutdown_telemetry(timeout_ms: int = 5000) -> None:
     handle = _TELEMETRY_HANDLE
     if handle is None or not _OWNS_PROVIDERS:
         return
-    global _SHUTDOWN_THREAD
+    global _SHUTDOWN
     deadline = time.monotonic() + timeout_ms / 1000
     logs = _LOG_PROVIDER
 
@@ -742,15 +742,15 @@ def shutdown_telemetry(timeout_ms: int = 5000) -> None:
             logger.warning("nemo-lens: error during telemetry shutdown", exc_info=True)
 
     with _INIT_LOCK:
-        if _SHUTDOWN_THREAD is None:
+        if _SHUTDOWN is None or _SHUTDOWN[0] is not handle:
             thread = threading.Thread(target=finish, daemon=True, name="gym-telemetry-shutdown")
             try:
                 thread.start()
             except RuntimeError:
                 # The interpreter can already be finalizing during an atexit call.
                 return
-            _SHUTDOWN_THREAD = thread
-        thread = _SHUTDOWN_THREAD
+            _SHUTDOWN = handle, thread
+        thread = _SHUTDOWN[1]
     if thread is not threading.current_thread():
         thread.join(max(0, deadline - time.monotonic()))
 
@@ -762,9 +762,9 @@ def _reset_for_testing() -> None:
     ``_INITIALISED`` enforces.
     """
     global _TELEMETRY_HANDLE, _METRICS_EXPORTING, _TRACES_EXPORTING, _INITIALISED, _OWNS_PROVIDERS
-    global _LOG_PROVIDER, _SHUTDOWN_THREAD
+    global _LOG_PROVIDER, _SHUTDOWN
     _LOG_PROVIDER = None
-    _SHUTDOWN_THREAD = None
+    _SHUTDOWN = None
     _TELEMETRY_HANDLE = None
     _METRICS_EXPORTING = False
     _TRACES_EXPORTING = False

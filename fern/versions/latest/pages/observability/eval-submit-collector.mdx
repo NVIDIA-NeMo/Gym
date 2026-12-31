@@ -33,6 +33,19 @@ For local collection on Slurm, make the collector executable available on the su
 and the compute nodes, or set `otel.container` to an image that includes it. Submission checks
 the host binary before queuing the job when no collector image is configured.
 
+To include tool spans, request [trajectory schema 2.0](/main/model-server/model-call-capture#trajectory-schema-selection)
+in the benchmark's `run` block. The default 1.0 projection omits the timing boundaries used for tool spans.
+
+```yaml
+driver:
+  benchmarks:
+    my_benchmark:
+      run:
+        observability_enabled: true
+        model_call_capture:
+          trajectory_schema_version: '"2.0"'  # Keep the inner quotes for the Hydra override.
+```
+
 Open `otel/traces.jsonl` in the benchmark directory and group spans by trace ID.
 Use `nemo.gym.rollout.id` to match a captured model call (`gym.model.capture`) with tool calls
 and sandbox operations. Calls with recorded start and end times include duration. Time to
