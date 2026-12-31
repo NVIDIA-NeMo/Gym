@@ -5,6 +5,12 @@
 Aggregates per-rollout and run-level metrics from captured model exchanges across
 all harnesses (Codex, Pi, OpenCode, Claude Code) and API dialects (Responses,
 Chat Completions, Anthropic Messages).
+
+``compaction_count`` tracks explicit wire-level compaction protocol signals (such as
+Responses ``compaction`` items or ``request.metadata.purpose`` set to ``compaction`` /
+``compaction_summary``). Client-side harness compaction that rewrites history without
+emitting wire-level compaction items reports ``compaction_count == 0`` and surfaces
+through heuristic ``context_drop_count``.
 """
 
 from __future__ import annotations
@@ -23,6 +29,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+import orjson
+
+from nemo_gym.models.capture_format import BLOB_DIR_NAME, CaptureDecodeError, CaptureReader
+from nemo_gym.trajectory.model_call_record import _cache_signal, extract_token_stats
+
+
 logger = logging.getLogger(__name__)
 
 TELEMETRY_FILENAME = "context-telemetry.json"
@@ -30,13 +42,14 @@ DEFAULT_COMPACTION_MIN_TOKENS = 16_000
 DEFAULT_COMPACTION_DROP_RATIO = 0.20
 DEFAULT_LOG_INTERVAL_SECONDS = 30.0
 DEFAULT_FLUSH_INTERVAL_SECONDS = 10.0
+DEFAULT_FLUSH_LOCK_TIMEOUT_SECONDS = 0.5
 
 
 @dataclass(frozen=True)
 class ExchangeUsage:
     input_tokens: int
     output_tokens: int
-    cached_tokens: int = 0
+    cached_tokens: int | None = None
     reasoning_tokens: int = 0
 
 
@@ -51,7 +64,13 @@ def _as_int(value: Any) -> int | None:
 
 
 def extract_usage(exchange: Mapping[str, Any]) -> ExchangeUsage | None:
-    """Extract normalized token usage from a captured exchange across API dialects."""
+    """Extract normalized token usage from a captured exchange across API dialects.
+
+    Delegates prompt-size and cache-read normalization to
+    ``nemo_gym.trajectory.model_call_record`` so mixed Chat Completions + Anthropic
+    gateway payloads stay consistent with trajectory records and missing cache counts
+    remain ``None`` instead of being treated as zero.
+    """
     response = exchange.get("response")
     if not isinstance(response, Mapping):
         return None
@@ -59,54 +78,17 @@ def extract_usage(exchange: Mapping[str, Any]) -> ExchangeUsage | None:
     if not isinstance(usage, Mapping):
         return None
 
-    # Raw Anthropic usage reports cache_read_input_tokens and cache_creation_input_tokens
-    # separately from input_tokens; Responses API already folds them into input_tokens.
-    if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
-        base_in = _as_int(usage.get("input_tokens"))
-        cache_read = _as_int(usage.get("cache_read_input_tokens")) or 0
-        cache_create = _as_int(usage.get("cache_creation_input_tokens")) or 0
-        out_tokens = _as_int(usage.get("output_tokens")) or 0
-        if base_in is None and cache_read == 0 and cache_create == 0:
-            return None
-        total_in = (base_in or 0) + cache_read + cache_create
-        return ExchangeUsage(
-            input_tokens=total_in,
-            output_tokens=out_tokens,
-            cached_tokens=cache_read,
-            reasoning_tokens=0,
-        )
-
-    # Responses API usage
-    input_tokens = _as_int(usage.get("input_tokens"))
-    if input_tokens is not None:
-        output_tokens = _as_int(usage.get("output_tokens")) or 0
-        in_details = usage.get("input_tokens_details")
-        cached = _as_int(in_details.get("cached_tokens")) if isinstance(in_details, Mapping) else None
-        out_details = usage.get("output_tokens_details")
-        reasoning = _as_int(out_details.get("reasoning_tokens")) if isinstance(out_details, Mapping) else None
-        return ExchangeUsage(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cached_tokens=cached or 0,
-            reasoning_tokens=reasoning or 0,
-        )
-
-    # Chat Completions API usage
-    prompt_tokens = _as_int(usage.get("prompt_tokens"))
-    if prompt_tokens is not None:
-        completion_tokens = _as_int(usage.get("completion_tokens")) or 0
-        in_details = usage.get("prompt_tokens_details")
-        cached = _as_int(in_details.get("cached_tokens")) if isinstance(in_details, Mapping) else None
-        out_details = usage.get("completion_tokens_details")
-        reasoning = _as_int(out_details.get("reasoning_tokens")) if isinstance(out_details, Mapping) else None
-        return ExchangeUsage(
-            input_tokens=prompt_tokens,
-            output_tokens=completion_tokens,
-            cached_tokens=cached or 0,
-            reasoning_tokens=reasoning or 0,
-        )
-
-    return None
+    stats = extract_token_stats(usage)
+    tokens_in = stats["tokens_in"]
+    if tokens_in is None:
+        return None
+    _, cached = _cache_signal(usage)
+    return ExchangeUsage(
+        input_tokens=tokens_in,
+        output_tokens=stats["tokens_out"] or 0,
+        cached_tokens=cached,
+        reasoning_tokens=stats["tokens_reasoning"] or 0,
+    )
 
 
 def extract_requested_model(exchange: Mapping[str, Any]) -> str | None:
@@ -155,6 +137,7 @@ class BucketStats:
     turns: int = 0
     usage_turns: int = 0
     input_tokens: int = 0
+    cache_measured_input_tokens: int = 0
     cached_tokens: int = 0
     output_tokens: int = 0
     reasoning_tokens: int = 0
@@ -165,18 +148,25 @@ class BucketStats:
         if usage is not None:
             self.usage_turns += 1
             self.input_tokens += usage.input_tokens
-            self.cached_tokens += usage.cached_tokens
+            if usage.cached_tokens is not None:
+                self.cached_tokens += usage.cached_tokens
+                self.cache_measured_input_tokens += usage.input_tokens
             self.output_tokens += usage.output_tokens
             self.reasoning_tokens += usage.reasoning_tokens
             if usage.input_tokens > self.peak_input_tokens:
                 self.peak_input_tokens = usage.input_tokens
 
     def to_dict(self) -> dict[str, Any]:
-        cache_hit_rate = round(self.cached_tokens / self.input_tokens, 4) if self.input_tokens > 0 else None
+        cache_hit_rate = (
+            round(self.cached_tokens / self.cache_measured_input_tokens, 4)
+            if self.cache_measured_input_tokens > 0
+            else None
+        )
         return {
             "turns": self.turns,
             "usage_turns": self.usage_turns,
             "input_tokens": self.input_tokens,
+            "cache_measured_input_tokens": self.cache_measured_input_tokens,
             "cached_tokens": self.cached_tokens,
             "output_tokens": self.output_tokens,
             "reasoning_tokens": self.reasoning_tokens,
@@ -186,11 +176,13 @@ class BucketStats:
 
 
 def detect_explicit_compactions(exchange: Mapping[str, Any]) -> list[tuple[str, str | None]]:
-    """Detect explicit compaction signals as (source, compaction_id) pairs.
+    """Detect explicit wire-level compaction signals as (source, compaction_id) pairs.
 
     Items in ``response.output`` are always considered newly produced. Items replayed in
     ``request.input`` are only returned when they carry an ``id`` so callers can deduplicate
     them per session and avoid counting the same compaction on every subsequent turn.
+    Client-side harness compaction that does not emit wire-level compaction items returns
+    an empty list and is instead captured via ``context_drop_count``.
     """
     found: list[tuple[str, str | None]] = []
 
@@ -221,7 +213,9 @@ def detect_explicit_compactions(exchange: Mapping[str, Any]) -> list[tuple[str, 
             for item in resp_output:
                 if isinstance(item, Mapping) and item.get("type") == "compaction":
                     cid = item.get("id")
-                    found.append(("responses_compaction_item", cid.strip() if isinstance(cid, str) and cid.strip() else None))
+                    found.append(
+                        ("responses_compaction_item", cid.strip() if isinstance(cid, str) and cid.strip() else None)
+                    )
 
     return found
 
@@ -235,6 +229,32 @@ def _is_successful_exchange(exchange: Mapping[str, Any], usage: ExchangeUsage | 
     return usage is not None or isinstance(exchange.get("response"), Mapping)
 
 
+def _nonempty_str(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _comparison_scope_key(exchange: Mapping[str, Any]) -> tuple[str, str]:
+    """Return ``(call_owner, scope_key)`` for adjacent-turn comparisons.
+
+    Verifier/judge calls carry ``verifier_invocation_id`` and are isolated from policy
+    calls so a judge call never registers as a policy model switch or context drop.
+    Policy calls are scoped by agent identity and ``client_session_id``.
+    """
+    session_id = _nonempty_str(exchange.get("client_session_id")) or "__default__"
+    verifier_id = _nonempty_str(exchange.get("verifier_invocation_id"))
+    if verifier_id is not None:
+        return "verifier", f"verifier:{verifier_id}:{session_id}"
+    agent_id = (
+        _nonempty_str(exchange.get("agent_instance"))
+        or _nonempty_str(exchange.get("caller_server"))
+        or _nonempty_str(exchange.get("agent_kind"))
+        or "__default_agent__"
+    )
+    return "policy", f"policy:{agent_id}:{session_id}"
+
+
 @dataclass
 class RolloutTelemetry:
     rollout_id: str
@@ -244,6 +264,7 @@ class RolloutTelemetry:
     peak_input_tokens: int = 0
     last_input_tokens: int = 0
     total_input_tokens: int = 0
+    cache_measured_input_tokens: int = 0
     total_cached_tokens: int = 0
     total_output_tokens: int = 0
     total_reasoning_tokens: int = 0
@@ -280,7 +301,11 @@ class RolloutTelemetry:
     def to_dict(self) -> dict[str, Any]:
         has_usage = self.usage_turn_count > 0
         mean_in = round(self.total_input_tokens / self.usage_turn_count, 1) if has_usage else None
-        cache_hit = round(self.total_cached_tokens / self.total_input_tokens, 4) if self.total_input_tokens > 0 else None
+        cache_hit = (
+            round(self.total_cached_tokens / self.cache_measured_input_tokens, 4)
+            if self.cache_measured_input_tokens > 0
+            else None
+        )
         return {
             "rollout_id": self.rollout_id,
             "agent_kind": self.agent_kind,
@@ -290,6 +315,7 @@ class RolloutTelemetry:
             "last_input_tokens": self.last_input_tokens if has_usage else None,
             "mean_input_tokens": mean_in,
             "total_input_tokens": self.total_input_tokens,
+            "cache_measured_input_tokens": self.cache_measured_input_tokens,
             "total_cached_tokens": self.total_cached_tokens,
             "total_output_tokens": self.total_output_tokens,
             "total_reasoning_tokens": self.total_reasoning_tokens,
@@ -352,6 +378,20 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _try_flock_within(fd: int, timeout_s: float) -> bool:
+    """Acquire an exclusive flock without blocking past ``timeout_s`` seconds."""
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            time.sleep(min(0.01, remaining))
+
+
 class ContextTelemetryTracker:
     """Thread-safe tracker for context watermark, compaction, and model/effort switches."""
 
@@ -364,6 +404,8 @@ class ContextTelemetryTracker:
         log_interval_seconds: float | None = None,
         flush_interval_seconds: float | None = None,
         emit_logs: bool = True,
+        async_flush: bool = False,
+        flush_lock_timeout_seconds: float | None = None,
     ) -> None:
         self._summary_path = summary_path
         self._compaction_min_tokens = (
@@ -387,13 +429,23 @@ class ContextTelemetryTracker:
             else _env_float("NEMO_GYM_TELEMETRY_FLUSH_INTERVAL_S", DEFAULT_FLUSH_INTERVAL_SECONDS)
         )
         self._emit_logs = emit_logs
+        self._async_flush = async_flush
+        self._flush_lock_timeout_s = (
+            flush_lock_timeout_seconds
+            if flush_lock_timeout_seconds is not None
+            else _env_float("NEMO_GYM_TELEMETRY_FLUSH_LOCK_TIMEOUT_S", DEFAULT_FLUSH_LOCK_TIMEOUT_SECONDS)
+        )
         self._lock = threading.Lock()
+        self._flush_lock = threading.Lock()
         self._rollouts: dict[str, RolloutTelemetry] = {}
         self._dirty_rollouts: set[str] = set()
         self._last_log_mono = 0.0
         self._last_flush_mono = 0.0
         self._dirty_since_log = False
         self._dirty_since_flush = False
+        self._flush_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._flush_thread: threading.Thread | None = None
         if self._summary_path is not None:
             self_ref = weakref.ref(self)
 
@@ -401,11 +453,34 @@ class ContextTelemetryTracker:
                 tracker = self_ref()
                 if tracker is not None:
                     try:
+                        tracker._stop_event.set()
+                        tracker._flush_event.set()
                         tracker.flush()
                     except Exception:
                         pass
 
             atexit.register(_flush_on_exit)
+
+    def _ensure_flush_thread_locked(self) -> None:
+        if self._flush_thread is None or not self._flush_thread.is_alive():
+            thread = threading.Thread(
+                target=self._flush_worker,
+                name="context-telemetry-flush",
+                daemon=True,
+            )
+            self._flush_thread = thread
+            thread.start()
+
+    def _flush_worker(self) -> None:
+        while not self._stop_event.is_set():
+            self._flush_event.wait(timeout=1.0)
+            self._flush_event.clear()
+            if self._stop_event.is_set():
+                break
+            try:
+                self.flush()
+            except Exception:
+                logger.debug("Async context telemetry flush failed", exc_info=True)
 
     def record_exchange(self, rollout_id: str, exchange: Mapping[str, Any]) -> None:
         """Ingest one captured model exchange. Best-effort and never raises."""
@@ -424,7 +499,7 @@ class ContextTelemetryTracker:
         compaction_candidates = detect_explicit_compactions(exchange)
         agent_kind = exchange.get("agent_kind") if isinstance(exchange.get("agent_kind"), str) else None
         session_id = exchange.get("client_session_id") if isinstance(exchange.get("client_session_id"), str) else None
-        session_key = session_id or "__default__"
+        call_owner, session_key = _comparison_scope_key(exchange)
         status_code = _as_int(exchange.get("status_code"))
         latency_ms = exchange.get("latency_ms") if isinstance(exchange.get("latency_ms"), (int, float)) else None
         is_ctx_exceeded = exchange.get("error_category") == "context_length_exceeded"
@@ -479,7 +554,9 @@ class ContextTelemetryTracker:
                 if usage.input_tokens > state.peak_input_tokens:
                     state.peak_input_tokens = usage.input_tokens
                 state.total_input_tokens += usage.input_tokens
-                state.total_cached_tokens += usage.cached_tokens
+                if usage.cached_tokens is not None:
+                    state.total_cached_tokens += usage.cached_tokens
+                    state.cache_measured_input_tokens += usage.input_tokens
                 state.total_output_tokens += usage.output_tokens
                 state.total_reasoning_tokens += usage.reasoning_tokens
 
@@ -511,21 +588,24 @@ class ContextTelemetryTracker:
 
             compaction_source = new_compaction_events[0]["source"] if new_compaction_events else None
 
-            state.timeline.append({
-                "turn": turn,
-                "input_tokens": usage.input_tokens if usage is not None else None,
-                "cached_tokens": usage.cached_tokens if usage is not None else None,
-                "output_tokens": usage.output_tokens if usage is not None else None,
-                "latency_ms": round(float(latency_ms), 1) if latency_ms is not None else None,
-                "status_code": status_code,
-                "model": model,
-                "requested_model": requested_model,
-                "served_model": served_model,
-                "effort": effort,
-                "session_id": session_id,
-                "context_drop": context_drop_event is not None,
-                "compaction_source": compaction_source,
-            })
+            state.timeline.append(
+                {
+                    "turn": turn,
+                    "input_tokens": usage.input_tokens if usage is not None else None,
+                    "cached_tokens": usage.cached_tokens if usage is not None else None,
+                    "output_tokens": usage.output_tokens if usage is not None else None,
+                    "latency_ms": round(float(latency_ms), 1) if latency_ms is not None else None,
+                    "status_code": status_code,
+                    "model": model,
+                    "requested_model": requested_model,
+                    "served_model": served_model,
+                    "effort": effort,
+                    "session_id": session_id,
+                    "call_owner": call_owner,
+                    "context_drop": context_drop_event is not None,
+                    "compaction_source": compaction_source,
+                }
+            )
 
             ctx_tokens = usage.input_tokens if usage is not None else state.last_input_tokens
 
@@ -634,11 +714,16 @@ class ContextTelemetryTracker:
                 or self._last_flush_mono == 0.0
                 or now_mono - self._last_flush_mono >= self._flush_interval_seconds
             ):
-                should_flush = True
                 self._last_flush_mono = now_mono
-                self._dirty_since_flush = False
-                dirty_for_flush = set(self._dirty_rollouts)
-                self._dirty_rollouts.clear()
+                if self._async_flush:
+                    self._ensure_flush_thread_locked()
+                    self._flush_event.set()
+                    dirty_for_flush = set()
+                else:
+                    should_flush = True
+                    self._dirty_since_flush = False
+                    dirty_for_flush = set(self._dirty_rollouts)
+                    self._dirty_rollouts.clear()
             else:
                 dirty_for_flush = set()
 
@@ -703,7 +788,10 @@ class ContextTelemetryTracker:
                 )
 
         if should_flush and summary_payload is not None and self._summary_path is not None:
-            self._flush_merged_to_disk(self._summary_path, summary_payload, dirty_for_flush)
+            if not self._flush_merged_to_disk(self._summary_path, summary_payload, dirty_for_flush):
+                with self._lock:
+                    self._dirty_rollouts.update(dirty_for_flush)
+                    self._dirty_since_flush = True
 
     def snapshot(self) -> dict[str, Any]:
         """Return a consistent JSON-serializable summary of all tracked rollouts."""
@@ -714,14 +802,19 @@ class ContextTelemetryTracker:
         """Force-write the current telemetry summary to disk if summary_path is configured."""
         if self._summary_path is None:
             return None
-        with self._lock:
-            if not self._rollouts and not self._dirty_since_flush:
-                return None
-            payload = self._snapshot_locked()
-            self._dirty_since_flush = False
-            dirty = set(self._dirty_rollouts)
-            self._dirty_rollouts.clear()
-        self._flush_merged_to_disk(self._summary_path, payload, dirty)
+        with self._flush_lock:
+            with self._lock:
+                if not self._dirty_rollouts:
+                    self._dirty_since_flush = False
+                    return self._summary_path if self._summary_path.exists() else None
+                payload = self._snapshot_locked()
+                self._dirty_since_flush = False
+                dirty = set(self._dirty_rollouts)
+                self._dirty_rollouts.clear()
+            if not self._flush_merged_to_disk(self._summary_path, payload, dirty):
+                with self._lock:
+                    self._dirty_rollouts.update(dirty)
+                    self._dirty_since_flush = True
         return self._summary_path
 
     def _flush_merged_to_disk(
@@ -729,18 +822,23 @@ class ContextTelemetryTracker:
         path: Path,
         local_payload: Mapping[str, Any],
         dirty_rollouts: set[str],
-    ) -> None:
+    ) -> bool:
         """Merge dirty rollouts into any existing on-disk summary under an exclusive flock.
 
         When multiple model servers or uvicorn workers share the same capture directory, each
         process updates only the rollouts it touched (rebuilding from the authoritative
         ``<rollout_id>.capture.jsonl`` when present) and preserves all other rollouts written
-        by sibling servers/workers.
+        by sibling servers/workers. Returns ``False`` if the lock could not be acquired within
+        ``_flush_lock_timeout_s``.
         """
+        if not dirty_rollouts:
+            return True
         path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = path.with_name(f".{path.name}.lock")
         with lock_path.open("a+b") as lock_handle:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+            if not _try_flock_within(lock_handle.fileno(), self._flush_lock_timeout_s):
+                logger.debug("Skipping context telemetry flush for %s: lock busy", path)
+                return False
             try:
                 merged_rollouts: dict[str, dict[str, Any]] = {}
                 if path.exists():
@@ -754,8 +852,7 @@ class ContextTelemetryTracker:
                         pass
 
                 local_rollouts = local_payload.get("rollouts") or {}
-                target_ids = dirty_rollouts or set(local_rollouts.keys())
-                for rid in target_ids:
+                for rid in dirty_rollouts:
                     cap_file = path.parent / f"{rid}.capture.jsonl"
                     if cap_file.exists():
                         rebuilt = _summarize_capture_file(
@@ -768,7 +865,11 @@ class ContextTelemetryTracker:
                             merged_rollouts[rid] = rebuilt
                             continue
                     if rid in local_rollouts:
-                        merged_rollouts[rid] = local_rollouts[rid]
+                        existing_rollout = merged_rollouts.get(rid)
+                        if existing_rollout is None or int(local_rollouts[rid].get("turn_count") or 0) > int(
+                            existing_rollout.get("turn_count") or 0
+                        ):
+                            merged_rollouts[rid] = local_rollouts[rid]
 
                 merged_payload = _build_summary_from_rollout_dicts(
                     merged_rollouts,
@@ -778,6 +879,7 @@ class ContextTelemetryTracker:
                 self._write_summary_atomic(path, merged_payload)
             finally:
                 fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        return True
 
     def _snapshot_locked(self) -> dict[str, Any]:
         rollout_dicts = {rid: r.to_dict() for rid, r in sorted(self._rollouts.items())}
@@ -818,6 +920,12 @@ def _build_summary_from_rollout_dicts(
     total_turns = sum(int(r.get("turn_count") or 0) for r in sorted_rollouts.values())
     total_usage_turns = sum(int(r.get("usage_turn_count") or 0) for r in sorted_rollouts.values())
     total_in = sum(int(r.get("total_input_tokens") or 0) for r in sorted_rollouts.values())
+    total_cache_measured_in = sum(
+        int(r["cache_measured_input_tokens"])
+        if r.get("cache_measured_input_tokens") is not None
+        else (int(r.get("total_input_tokens") or 0) if r.get("cache_hit_rate") is not None else 0)
+        for r in sorted_rollouts.values()
+    )
     total_cached = sum(int(r.get("total_cached_tokens") or 0) for r in sorted_rollouts.values())
     total_out = sum(int(r.get("total_output_tokens") or 0) for r in sorted_rollouts.values())
     total_reasoning = sum(int(r.get("total_reasoning_tokens") or 0) for r in sorted_rollouts.values())
@@ -845,6 +953,11 @@ def _build_summary_from_rollout_dicts(
             gb.turns += int(b.get("turns") or 0)
             gb.usage_turns += int(b.get("usage_turns") or 0)
             gb.input_tokens += int(b.get("input_tokens") or 0)
+            gb.cache_measured_input_tokens += (
+                int(b["cache_measured_input_tokens"])
+                if b.get("cache_measured_input_tokens") is not None
+                else (int(b.get("input_tokens") or 0) if b.get("cache_hit_rate") is not None else 0)
+            )
             gb.cached_tokens += int(b.get("cached_tokens") or 0)
             gb.output_tokens += int(b.get("output_tokens") or 0)
             gb.reasoning_tokens += int(b.get("reasoning_tokens") or 0)
@@ -856,6 +969,11 @@ def _build_summary_from_rollout_dicts(
             gb.turns += int(b.get("turns") or 0)
             gb.usage_turns += int(b.get("usage_turns") or 0)
             gb.input_tokens += int(b.get("input_tokens") or 0)
+            gb.cache_measured_input_tokens += (
+                int(b["cache_measured_input_tokens"])
+                if b.get("cache_measured_input_tokens") is not None
+                else (int(b.get("input_tokens") or 0) if b.get("cache_hit_rate") is not None else 0)
+            )
             gb.cached_tokens += int(b.get("cached_tokens") or 0)
             gb.output_tokens += int(b.get("output_tokens") or 0)
             gb.reasoning_tokens += int(b.get("reasoning_tokens") or 0)
@@ -886,10 +1004,11 @@ def _build_summary_from_rollout_dicts(
         "total_turns": total_turns,
         "total_usage_turns": total_usage_turns,
         "total_input_tokens": total_in,
+        "total_cache_measured_input_tokens": total_cache_measured_in,
         "total_cached_tokens": total_cached,
         "total_output_tokens": total_out,
         "total_reasoning_tokens": total_reasoning,
-        "cache_hit_rate": round(total_cached / total_in, 4) if total_in > 0 else None,
+        "cache_hit_rate": (round(total_cached / total_cache_measured_in, 4) if total_cache_measured_in > 0 else None),
         "peak_input_tokens_max": peaks[-1] if peaks else None,
         "peak_input_tokens_p50": _percentile(peaks, 50.0) if peaks else None,
         "peak_input_tokens_p95": _percentile(peaks, 95.0) if peaks else None,
@@ -910,6 +1029,25 @@ def _build_summary_from_rollout_dicts(
     }
 
 
+def _iter_decoded_capture_file(path: Path, rollout_id: str) -> Iterable[Mapping[str, Any]]:
+    """Yield decoded capture exchanges from a full or delta ``*.capture.jsonl`` file."""
+    reader = CaptureReader(path.parent / BLOB_DIR_NAME / rollout_id)
+    with path.open("rb") as handle:
+        for raw_line in handle:
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                parsed = orjson.loads(raw_line)
+                if not isinstance(parsed, dict):
+                    continue
+                exchange = reader.decode(parsed)
+            except (orjson.JSONDecodeError, CaptureDecodeError):
+                continue
+            if isinstance(exchange, Mapping):
+                yield exchange
+
+
 def _summarize_capture_file(
     path: Path,
     rollout_id: str,
@@ -923,17 +1061,8 @@ def _summarize_capture_file(
         compaction_drop_ratio=compaction_drop_ratio,
         emit_logs=False,
     )
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for raw_line in handle:
-            raw_line = raw_line.strip()
-            if not raw_line:
-                continue
-            try:
-                exchange = json.loads(raw_line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(exchange, Mapping):
-                tracker.record_exchange(rollout_id, exchange)
+    for exchange in _iter_decoded_capture_file(path, rollout_id):
+        tracker.record_exchange(rollout_id, exchange)
     snap = tracker.snapshot()
     return snap["rollouts"].get(rollout_id)
 
@@ -972,17 +1101,8 @@ def summarize_capture_dir(
     )
     for path in sorted(root.glob("*.capture.jsonl")):
         rollout_id = path.name[: -len(".capture.jsonl")]
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            for raw_line in handle:
-                raw_line = raw_line.strip()
-                if not raw_line:
-                    continue
-                try:
-                    exchange = json.loads(raw_line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(exchange, Mapping):
-                    tracker.record_exchange(rollout_id, exchange)
+        for exchange in _iter_decoded_capture_file(path, rollout_id):
+            tracker.record_exchange(rollout_id, exchange)
     return tracker.snapshot()
 
 

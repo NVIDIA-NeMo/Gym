@@ -323,7 +323,10 @@ class CaptureStore:
     @property
     def telemetry(self) -> ContextTelemetryTracker:
         if self._telemetry is None:
-            self._telemetry = ContextTelemetryTracker(summary_path=self._root / TELEMETRY_FILENAME)
+            self._telemetry = ContextTelemetryTracker(
+                summary_path=self._root / TELEMETRY_FILENAME,
+                async_flush=True,
+            )
         return self._telemetry
 
     def path_for(self, rollout_id: str) -> Path:
@@ -1228,8 +1231,9 @@ def _record(
             exchange["failure_report"] = observations.reply_report(failure).model_dump(mode="json")
             exchange["model_operations"] = [o.model_dump(mode="json") for o in observations.model_operations.values()]
         store.record(rollout_id, exchange)
-        store.telemetry.record_exchange(rollout_id, exchange)
+        recorded_exchange: dict[str, Any] | None = exchange
     except Exception:
+        recorded_exchange = None
         logger.warning("Model-call capture failed for one %s call.", dialect, exc_info=True)
         try:
             store.mark_incomplete(rollout_id)
@@ -1241,6 +1245,8 @@ def _record(
             store.clear_pending(rollout_id, model_call_id)
         except Exception:
             logger.warning("Could not release the capture claim for rollout %s.", rollout_id, exc_info=True)
+    if recorded_exchange is not None:
+        store.telemetry.record_exchange(rollout_id, recorded_exchange)
 
 
 async def _write_after_claim(claim: asyncio.Future, write: Awaitable[None]) -> None:
