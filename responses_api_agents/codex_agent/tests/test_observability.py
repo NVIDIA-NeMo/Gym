@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from nemo_gym.trajectory import AgentInvocation, ToolCallObservation
+from nemo_gym.trajectory import AgentInvocation, ModelCallRecord, ToolCallObservation, join_agent_model_calls
 from responses_api_agents.codex_agent.observability import (
     parse_codex_observations,
     parse_codex_usage,
@@ -440,6 +440,130 @@ def test_codex_child_contexts_and_status_are_not_flattened_into_parent():
     assert len(owners["episode"].conversation) == 3
     assert owners["episode.child"].conversation[0].content[0]["text"] == "Child-only\n α\u2028β"
     assert not any(g.code == "subagent_hierarchy_unavailable" for g in bundle.gaps)
+
+
+def _session_file(*records: tuple[str, dict]) -> str:
+    """One Codex session file's text, numbered by `ordinal` from 0 as Codex numbers the records of a paginated file."""
+    return "\n".join(
+        json.dumps({"timestamp": "2026-12-31T12:00:00Z", "ordinal": ordinal, "type": kind, "payload": payload})
+        for ordinal, (kind, payload) in enumerate(records)
+    )
+
+
+def _message(role: str, text: str) -> tuple[str, dict]:
+    return "response_item", {"type": "message", "role": role, "content": [{"type": "input_text", "text": text}]}
+
+
+def _call(name: str, call_id: str, output: str) -> list[tuple[str, dict]]:
+    return [
+        ("response_item", {"type": "function_call", "name": name, "call_id": call_id, "arguments": "{}"}),
+        ("response_item", {"type": "function_call_output", "call_id": call_id, "output": output}),
+    ]
+
+
+def _spawn(child: str) -> list[tuple[str, dict]]:
+    return _call("spawn_agent", f"spawn-{child}", json.dumps({"task_name": child}))
+
+
+_PARENT_META = ("session_meta", {"id": "parent", "session_id": "parent", "cli_version": "0.177.3", "source": "exec"})
+
+
+def _parent_file(*children: str) -> str:
+    spawns = [record for child in children for record in _spawn(child)]
+    return _session_file(
+        _PARENT_META, _message("user", "Parent task"), *spawns, ("event_msg", {"type": "task_complete"})
+    )
+
+
+def _subagent_file(identity: str, *, copied: int = 4) -> str:
+    """A subagent's file in the form that Codex 0.177.3 writes: its own session_meta record, the copy of the context
+    that it inherited at ordinals 1 to 4, then its own records from ordinal 5 on. With `copied` below 4, the file ends
+    inside the copy, as when Codex stops while it writes the copy."""
+    meta = {
+        "id": identity,
+        "session_id": "parent",
+        "cli_version": "0.177.3",
+        "forked_from_id": "parent",
+        "source": {"subagent": {"thread_spawn": {"parent_thread_id": "parent", "depth": 1}}},
+        "subagent_history_start_ordinal": 5,
+    }
+    inherited = [
+        _PARENT_META,
+        _message("user", "Parent task"),
+        _spawn(identity)[0],
+        _message("developer", "Instructions for the subagent"),
+    ]
+    own = [
+        _message("user", f"Task of {identity}"),
+        *_call("exec_command", f"call-{identity}", "Process exited with code 0\nOutput:\n"),
+        ("event_msg", {"type": "task_complete"}),
+    ]
+    return _session_file(("session_meta", meta), *inherited[:copied], *(own if copied == len(inherited) else []))
+
+
+def _read_session_files(home: Path, *files: tuple[str, str]):
+    """Write the files under the Codex home in this path order and read them. Returns the bundle, its invocations by
+    ID, the texts of each invocation's messages, and the sorted pairs of invocation ID and tool name."""
+    folder = home / "sessions" / "2026" / "12" / "31"
+    folder.mkdir(parents=True)
+    for second, (identity, text) in enumerate(files):
+        (folder / f"rollout-2026-12-31T12-00-0{second}-{identity}.jsonl").write_text(text + "\n")
+    bundle = read_codex_observations(home, "episode", returncode=0, timed_out=False, observation_schema_version="2.0")
+    owners = {record.invocation_id: record for record in bundle.records if isinstance(record, AgentInvocation)}
+    messages = {
+        identity: [item.content[0]["text"] for item in owner.conversation if item.type == "message"]
+        for identity, owner in owners.items()
+    }
+    tools = sorted((r.invocation_id, r.tool_name) for r in bundle.records if isinstance(r, ToolCallObservation))
+    return bundle, owners, messages, tools
+
+
+@pytest.mark.parametrize("child_first", [False, True], ids=["parent_file_first", "child_file_first"])
+def test_subagent_file_with_inherited_parent_context_joins_the_parent(tmp_path: Path, child_first: bool) -> None:
+    """The copy of the inherited context in a subagent's file is neither a second root session nor the subagent's."""
+    files = [("parent", _parent_file("child")), ("child", _subagent_file("child"))]
+    bundle, owners, messages, tools = _read_session_files(tmp_path, *(reversed(files) if child_first else files))
+    assert {identity: owner.parent_invocation_id for identity, owner in owners.items()} == {
+        "episode": None,
+        "episode.child": "episode",
+    }
+    assert owners["episode.child"].status == "completed"
+    # The copy stays out of the child, and the child keeps its first own record, at subagent_history_start_ordinal.
+    assert messages == {"episode": ["Parent task"], "episode.child": ["Task of child"]}
+    assert tools == [("episode", "spawn_agent"), ("episode.child", "exec_command")]
+    # The spawn_agent result names the task and not the thread, so the spawning call of the child stays unknown.
+    assert [(gap.code, gap.invocation_id) for gap in bundle.gaps if gap.code.startswith("subagent_")] == [
+        ("subagent_spawn_reference_unavailable", "episode.child")
+    ]
+    # Each thread's captured model calls join its own invocation.
+    calls = [
+        ModelCallRecord(model_call_id=f"call-{index}", client_session_id=owner, call_index=index)
+        for index, owner in enumerate(["episode", "episode.child", "episode.child"])
+    ]
+    joined = join_agent_model_calls(bundle, calls)
+    assert {
+        r.invocation_id: [ref.model_call_id for ref in r.model_calls]
+        for r in joined.records
+        if isinstance(r, AgentInvocation)
+    } == {"episode": ["call-0"], "episode.child": ["call-1", "call-2"]}
+    assert not any(g.code == "model_call_ownership_unavailable" for g in joined.gaps)
+
+
+def test_subagent_file_that_ends_inside_its_copied_context_takes_no_record_of_the_next_file(tmp_path: Path) -> None:
+    """The copy is skipped only while its records continue its ordinals, so the next file's records keep their owner."""
+    _, owners, messages, tools = _read_session_files(
+        tmp_path,
+        ("parent", _parent_file("a", "b")),
+        ("a", _subagent_file("a", copied=1)),
+        ("b", _subagent_file("b")),
+    )
+    assert {identity: owner.parent_invocation_id for identity, owner in owners.items()} == {
+        "episode": None,
+        "episode.a": "episode",
+        "episode.b": "episode",
+    }
+    assert messages == {"episode": ["Parent task"], "episode.a": [], "episode.b": ["Task of b"]}
+    assert tools == [("episode", "spawn_agent"), ("episode", "spawn_agent"), ("episode.b", "exec_command")]
 
 
 @pytest.mark.parametrize("parent", ["root", "missing", "child"])

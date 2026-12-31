@@ -140,14 +140,30 @@ def read_codex_observations(
 
 
 def _session_transcripts(transcript: str | None) -> list[tuple[dict, str]] | None:
+    """Split the joined session files into each thread's session_meta payload and the text of its own records.
+
+    In its paginated history mode, Codex writes `subagent_history_start_ordinal` into a subagent's own session_meta
+    record, and the subagent's file holds a copy of the context that it inherited. The copy follows that record at
+    ordinals 1, 2 and on, and it includes a copy of the parent's session_meta record. The subagent's own records
+    start at the ordinal that the field names. The copy is skipped, as Codex leaves it out of the subagent's own
+    history. The skip ends at the first record that does not continue the copy's ordinals, so a file that ends
+    inside its copy does not take the records of the next file. Returns None when records precede the first
+    session_meta record or a session_meta record has no ID.
+    """
     sessions = []
     metadata = None
     lines = []
+    copied = start = 0  # The ordinal that the next copied record must have, and the subagent's first own ordinal.
     for line in _jsonl_lines(transcript or ""):
         try:
             event = json.loads(line)
         except ValueError:
             event = None
+        ordinal = event.get("ordinal") if isinstance(event, dict) else None
+        if copied < start and type(ordinal) is int and ordinal == copied:
+            copied += 1
+            continue
+        copied = start = 0
         if isinstance(event, dict) and event.get("type") == "session_meta":
             if metadata is not None:
                 sessions.append((metadata, "\n".join(lines)))
@@ -156,6 +172,8 @@ def _session_transcripts(transcript: str | None) -> list[tuple[dict, str]] | Non
             metadata = event.get("payload")
             if not isinstance(metadata, dict) or not isinstance(metadata.get("id"), str) or not metadata["id"]:
                 return None
+            if type(metadata.get("subagent_history_start_ordinal")) is int:
+                copied, start = 1, metadata["subagent_history_start_ordinal"]
             lines = []
         lines.append(line)
     if metadata is not None:
