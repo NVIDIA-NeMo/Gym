@@ -76,8 +76,9 @@ The task sandbox runs on OpenSandbox:
 - `OPENSANDBOX_DOMAIN` and `OPENSANDBOX_API_KEY` — the OpenSandbox endpoint and key
 - `GDPVAL_SANDBOX_IMAGE` — the sandbox image (see `resources_servers/gdpval/README.md`)
 - `TAVILY_API_KEY` — for the `web_search` and `fetch_web_page` tools
-- `PERSIST_DELIVERABLES_DIR` — an absolute directory for the persisted deliverables. There is no default, so runs
-  do not share one by accident
+- For `--output results/model-a.jsonl`, deliverables default to `results/gdpval/model-a.jsonl/deliverables_cache/`.
+  Set `PERSIST_DELIVERABLES_DIR` to an absolute path to override this or reuse a previous cache.
+  Give each run its own output directory. Standalone servers without an output path require an explicit directory.
 
 The agent runs inside the sandbox and calls the model and resources servers from there, so pass
 `++use_absolute_ip=true` when the servers' default addresses are not reachable from the sandbox. With a model sidecar
@@ -264,7 +265,7 @@ still scored, but reports `final_stage_degraded: 1` and no flat headline.
 ### Deliverables and re-judging
 
 `/verify` persists each deliverable to `task_<id>/repeat_<n>/` under the GDPVal
-resources server's `persist_deliverables_dir` (`PERSIST_DELIVERABLES_DIR`, required). Use
+resources server's `persist_deliverables_dir` (`PERSIST_DELIVERABLES_DIR` to override). Use
 an absolute path; `transport_assignment_repair` requires one. A task that recurs
 in a later stage is judged from its persisted deliverable instead of re-running
 the policy.
@@ -302,6 +303,11 @@ set `++gdpval_resources_server.resources_servers.gdpval.judge_deliverables=false
 in the output with their `deliverables_dir`, and aggregation skips them.
 
 ### Full run as a single stage
+
+For a targeted run, `task_ids` restricts the sampling pool before each stage. A first-stage
+`num_models` cap selects the anchors closest to the median reference ELO, breaking ties by ID.
+For single-pass comparison, set `default_reference_ids` on the GDPVal resources server to
+limit the references. An explicit request list takes precedence, including an empty list.
 
 The default (no `multistage.*`) is unchanged: all tasks vs. all references (each
 deliverable judged against every configured reference). A single **multi-stage**
@@ -464,7 +470,7 @@ gym eval run \
 - Pi rejects sampling and output limits in the request, so every row fails if `gym eval run` gets `--temperature`,
   `--top-p` or `--max-output-tokens`. Change Pi's own settings, such as `max_output_tokens`, with
   `++gdpval_pi_agent.responses_api_agents.pi_agent.<key>=<value>`.
-- Deliverables are stored by task and repeat only, so give each run its own `PERSIST_DELIVERABLES_DIR`, for example
+- If you override the default, give each run its own `PERSIST_DELIVERABLES_DIR`, for example
   by changing `gdpval_pi` in the export above. A run into another run's directory replaces that run's files, and
   re-judging the earlier run then judges the later one's.
 - A Pi run that reaches its `timeout` while still working, before a successful `finish` or `abandon_task_finish`,
@@ -1014,7 +1020,7 @@ that used to skip the policy (`JUDGE_ONLY=true`) now runs it.
   Apptainer. Set `OPENSANDBOX_DOMAIN`, `OPENSANDBOX_API_KEY` and `GDPVAL_SANDBOX_IMAGE`.
 - **Tavily:** `TAVILY_API_KEY` is required and read by the resources server. Without a key the agent used to fall
   back to Stirrup's built-in web tools; now startup fails.
-- **Deliverables directory:** `PERSIST_DELIVERABLES_DIR` is required. The `output/gdpval/deliverables` default is gone.
+- **Deliverables directory:** use a separate output file per run, or set `PERSIST_DELIVERABLES_DIR` explicitly.
 - **Timeouts:** `STIRRUP_PER_TASK_TIMEOUT_S` is no longer read; the agent's `sandbox_runner_timeout_seconds`
   (default 12600) replaces it. The environment server also sets `default_episode_timeout_seconds: 18000`,
   `max_concurrent_episodes: 32` and `queue_timeout_seconds: 86400`.

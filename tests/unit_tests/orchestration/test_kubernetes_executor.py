@@ -18,7 +18,7 @@ import subprocess
 
 import pytest
 
-from nemo_gym.orchestration.api import SubmitConfig
+from nemo_gym.orchestration.api import GymInstallConfig, SubmitConfig
 from nemo_gym.orchestration.executors.kubernetes import KubernetesExecutor
 from nemo_gym.orchestration.executors.kubernetes import executor as kubernetes_module
 from nemo_gym.orchestration.executors.kubernetes.script import _dns_label, _scale_quantity, job_name
@@ -558,6 +558,7 @@ def test_a_task_target_reaches_the_kubernetes_run_with_a_run_directory_output_ro
     from nemo_gym.orchestration.executors.kubernetes.script import build_job_manifest
 
     config = _submit_config(tmp_path, ["bench_a"])
+    config.driver.gym_install = GymInstallConfig(ref="main")
     compute = next(iter(config.compute.values()))
     run_dir = tmp_path / "run"
     benchmark = config.driver.benchmarks["bench_a"].model_copy(
@@ -582,6 +583,7 @@ def test_a_task_target_reaches_the_kubernetes_run_with_a_run_directory_output_ro
     )
 
     script = json.dumps(job["spec"]["template"]["spec"]["containers"][0])
+    assert "--extra sandbox" in script
     prepare = script[script.index("gym eval prepare") :].split("\\n", 1)[0]
     assert "adapter.yaml" in prepare
     assert "/data/tasks" not in prepare and "--agent" not in prepare and "harbor_output_root" not in prepare

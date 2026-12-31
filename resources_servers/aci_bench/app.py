@@ -12,6 +12,7 @@ import asyncio
 from pathlib import Path
 from typing import Any, ClassVar
 
+from aiohttp import ClientTimeout
 from pydantic import ConfigDict, Field, model_validator
 
 from nemo_gym.config import ModelServerRef
@@ -63,7 +64,7 @@ class AciBenchResourcesServerConfig(BaseResourcesServerConfig):
     judge_chat_completion_params: NeMoGymChatCompletionCreateParamsNonStreaming
     judge_endpoint_max_concurrency: int = Field(default=64, ge=1)
     judge_max_attempts: int = Field(default=3, ge=1)
-    judge_timeout_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
+    judge_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def validate_judges(self) -> "AciBenchResourcesServerConfig":
@@ -196,6 +197,7 @@ class AciBenchResourcesServer(SimpleResourcesServer):
                             url_path="/v1/chat/completions",
                             json=judge_params,
                             response_model=NeMoGymChatCompletion,
+                            timeout=ClientTimeout(total=self.config.judge_timeout_seconds),
                         )
             except TimeoutError as error:
                 raise JudgeError(f"ACI-Bench judge {judge.name} exceeded its timeout") from error

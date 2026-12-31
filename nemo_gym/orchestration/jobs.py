@@ -55,9 +55,10 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, computed_field, field_validator
 
 from nemo_gym._moved_paths import moved_names_getattr
+from nemo_gym.artifacts import run_files
 
 
 logger = logging.getLogger(__name__)
@@ -66,7 +67,7 @@ SCHEMA_VERSION = 1
 
 # The manifest's name inside the run directory, wherever that directory lives.
 # Readers look for exactly this.
-MANIFEST_NAME = "gym-job.json"
+MANIFEST_NAME = run_files.JOB_MANIFEST_FILENAME
 
 # The fully-resolved submit config, written next to the manifest by every
 # executor via `BaseExecutor.persist()`. This is what was actually submitted
@@ -77,12 +78,15 @@ RESOLVED_CONFIG_NAME = "resolved-config.yaml"
 
 # What a benchmark's directory (`<run dir>/<benchmark>/`) holds, by name. The executors create it, the job script
 # writes into it and the exports read from it, so the names live in one place.
-LOGS_DIRNAME = "logs"
+LOGS_DIRNAME = run_files.LOGS_DIRNAME
 ROLLOUTS_FILENAME = "rollouts.jsonl"
 # The exit code of `gym eval run`, which is also the job's.
 EVAL_EXIT_FILENAME = "eval.exit"
 # Created by the export tail when the evaluation succeeded; one file per attempt, so `.<Slurm job id>` follows.
 EVAL_SUCCEEDED_FILENAME = "eval.succeeded"
+# How the export tail asks the job script to stop the telemetry collector before an upload, and learns that it has:
+# `.<Slurm job id>.requested` and `.<Slurm job id>.done` follow.
+TELEMETRY_FLUSH_FILENAME = "telemetry.flush"
 
 
 # State files a job writes into its job directory. An executor returns the ones it can read in
@@ -123,6 +127,9 @@ class BenchmarkJob(BaseModel):
     submit time by the same code that renders the job's log flags, so the plan
     and the job cannot disagree. A plan is intent, not proof that a file exists.
     A record written before this field existed has none.
+
+    The `*_dir` fields say where the job was set up to write, as absolute paths on the machine that runs it. They are
+    a plan too. One is None when the job writes no such directory, and in a record from before the fields existed.
     """
 
     benchmark: str
@@ -134,6 +141,16 @@ class BenchmarkJob(BaseModel):
     # Set by a recovery that raised the walltime: the Slurm walltime this benchmark's job now runs with.
     walltime: str | None = None
     log_sources: list[LogSource] = []
+    artifacts_dir: str | None = None
+    otel_dir: str | None = None
+    model_calls_dir: str | None = None
+    exports_dir: str | None = None
+
+    @computed_field
+    @property
+    def bench_dir(self) -> str | None:
+        """The job directory when the executor recorded where it writes artifacts."""
+        return self.job_dir if self.artifacts_dir is not None else None
 
 
 class SubmissionTelemetry(BaseModel):

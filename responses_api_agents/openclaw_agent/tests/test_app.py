@@ -121,6 +121,18 @@ class TestSanity:
         assert agent.sem._value == 4
 
 
+def test_source_build_requires_its_own_sandbox_runtime() -> None:
+    repo = "https://github.com/example/openclaw"
+    build = {"repo": repo, "commit": "a" * 40, "version": "2026.6.11", "path": "/tmp/openclaw.tgz", "sha256": "b" * 64}
+    agent = _make_agent(openclaw_repo=repo, openclaw_version=build["commit"], harness_build=build)
+    assert agent.config.openclaw_version == build["version"]
+    assert agent.config.sandbox_runtime_upload
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/run", json={"responses_create_params": {"input": "task"}})
+    assert response.status_code == 422 and "sandbox" in response.json()["detail"]
+    agent.server_client.post.assert_not_called()
+
+
 @pytest.mark.parametrize("version", ["2026.7.1", "latest"])
 def test_local_run_rejects_unsupported_compaction_before_seed(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
     agent = _make_agent(openclaw_version="2026.11.5", compaction_enabled=False)
@@ -455,29 +467,30 @@ class TestBuildOpenclawConfig:
         assert cfg["extra"] == {"k": "v"}
         assert cfg["gateway"]["mode"] == "local"
 
-    def test_model_server_replaces_provider_base_url_for_rollout(self) -> None:
+    async def test_local_model_url_matches_each_invocation_on_the_same_rollout(self, tmp_path: Path) -> None:
         agent = _make_agent(
-            model_server=ModelServerRef(type="responses_api_models", name="policy"),
+            model_server=ModelServerRef(type="responses_api_models", name="policy"), workspace_root=str(tmp_path)
         )
-        with patch.object(
-            OpenClawAgent,
-            "resolve_model_base_url",
-            return_value="http://policy/ng-rollout/7-2/v1",
-        ):
-            cfg = agent._build_openclaw_config({}, "7-2")
+        agent.server_client.global_config_dict = {"policy": {"responses_api_models": {"openai_model": {}}}}
+        agent.server_client._build_server_base_url.return_value = "http://policy"
+        urls = []
 
-        assert cfg["models"]["providers"]["nemo"]["baseUrl"] == "http://policy/ng-rollout/7-2/v1"
-
-    def test_responses_propagates_rollout_path(self) -> None:
-        agent = _make_agent()
-
-        async def run_openclaw(*args, **kwargs):
-            assert kwargs["rollout_id"] == "7-2"
-            return [], {"input_tokens": 0, "output_tokens": 0}, "model"
+        async def run_exec(cmd, *, cwd, env, timeout):
+            config = Path(env["HOME"]) / ".openclaw" / "openclaw.json"
+            if "onboard" in cmd:
+                config.parent.mkdir()
+                config.write_text("{}")
+            else:
+                urls.append(json.loads(config.read_text())["models"]["providers"]["nemo"]["baseUrl"])
+            return 0, "", ""
 
         request = MagicMock(path_params={"rollout_id": "7-2"})
-        with patch.object(agent, "_run_openclaw", run_openclaw):
-            response = asyncio.run(agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="solve")))
+        with patch.object(agent, "_run_exec", run_exec):
+            for _ in range(2):
+                response = await agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="solve"))
+                instance = response.model_dump()["_ng_agent_observations"]["records"][0]["agent_instance"]
+                assert urls[-1] == f"http://policy/ng-rollout/7-2/ng-agent-instance/{instance}/v1"
+        assert len(set(urls)) == 2
 
         # No cache reads were reported, so the response does not claim zero.
         assert response.usage.input_tokens_details.cached_tokens is None

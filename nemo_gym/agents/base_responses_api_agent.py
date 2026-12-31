@@ -14,6 +14,7 @@
 # limitations under the License.
 import asyncio
 import contextvars
+import hashlib
 import ipaddress
 import json
 import logging
@@ -1694,6 +1695,11 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
             f"{url_path}"
         )
 
+    @staticmethod
+    def session_agent_instance(kind: str, session_id: str) -> str:
+        """Name the same session in model URLs and observations without exposing arbitrary session IDs."""
+        return f"{kind}.{hashlib.sha256(session_id.encode()).hexdigest()[:32]}"
+
     def resolve_model_base_url(
         self,
         model_server_name: str,
@@ -1701,21 +1707,27 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         *,
         trace_context: bool = True,
         trained: bool = True,
+        agent_instance: str | None = None,
     ) -> str:
         """Resolve a model-server URL with an optional rollout prefix (and trace context and sampling segment, as
         ``base_url_for_run``).
 
         Pass ``trace_context=False`` for a URL that a client cached across rollouts will keep using, and
         ``trained=False`` for a role the training framework does not train, which keeps its own sampling.
+
+        ``agent_instance`` names the calling session for observability. Token capture omits it, because capture
+        builds one training sample per agent instance and a new session of the same agent is not a new agent.
         """
         server_config = get_first_server_config_dict(self.server_client.global_config_dict, model_server_name)
         base_url = self.server_client._build_server_base_url(server_config)
         untrained = not trained and trace_context and current_model_sampling_segment() is not None
+        token_capture = self._token_id_capture_enabled()
         prefixed = apply_rollout_prefix(
             base_url,
             rollout_id,
-            token_capture=self._token_id_capture_enabled(),
+            token_capture=token_capture,
             trace_context=trace_context,
+            agent_instance=None if token_capture else agent_instance,
             model_sampling=MODEL_SAMPLING_NULL if untrained else None,
         )
         return f"{prefixed}/v1"

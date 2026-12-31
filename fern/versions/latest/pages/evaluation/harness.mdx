@@ -49,6 +49,26 @@ Use `"latest"` to resolve the publisher's latest release at startup. Workers in 
 
 OpenClaw and Pi use npm's `latest` tag. OpenCode and Hermes use the release marked latest on GitHub. Hermes also accepts a full commit SHA and an optional `hermes_repo` (for example, `https://github.com/your-team/hermes-agent`). Its worker installs dependencies from the selected checkout's own lock. Selecting a release leaves Gym's checked-in lockfiles untouched. A selected release must support the adapter's CLI or Python interfaces and the task sandbox's platform.
 
+### Test a commit before release
+
+To run a fix from a GitHub fork, override the agent server in an existing sandbox evaluation. For example, for OpenCode set the fork URL and the full 40-character Git SHA. Replace both example values with your own.
+
+```yaml
+opencode_agent:
+  responses_api_agents:
+    opencode_agent:
+      opencode_repo: https://github.com/your-team/opencode
+      opencode_version: "f4e363c8295fa90a03dddc451882fffe8fbce357"
+```
+
+For OpenClaw, set `openclaw_repo` and `openclaw_version` under `openclaw_agent.responses_api_agents.openclaw_agent`. Omit the repository to build from upstream. To test a second commit, change just the SHA, restart the servers and repeat the task. To return to releases, remove the repository override and restore the release version. Use the agent server directly for these builds. Local CLI calls and wrappers that install their own release cannot run them.
+
+On a cache miss the supervisor starts a separate build sandbox using the agent's `sandbox_provider` (default `sandbox`). To use a dedicated provider, define a top-level sandbox block named `harness_build_sandbox`. The builder requests `node:24.22.3-bookworm`. For OpenClaw it requests 16 GiB of memory in the build sandbox only. Providers that use the host filesystem need Git, Bash, Node.js and npm in the sandbox. Allow network access for GitHub, the package registries and build inputs. Only use trusted commits and keep credentials out of the builder. The agent server uploads the resulting executable or package to each task sandbox.
+
+The run's `*_resolved_config.yaml` records the repository and SHA. Under `harness_build`, check the package version and SHA-256 of the OpenCode executable or OpenClaw package. For responses returned by the adapter, the response metadata also includes `harness_repo`, `harness_commit` and `harness_sha256`. If Gym generates a failure response after the sandbox runs out of memory, use the run's resolved config.
+
+When you use `gym eval submit`, keep the benchmark's `harness_builds/` directory until the job finishes. A resumed job reuses the verified artifact there even if the driver starts from a fresh checkout. Standalone runs use `harness_builds/` under `cache_dir`. A different commit gets its own build even when the version is unchanged.
+
 ## The composed instance is renamed
 
 For a benchmark that composes its own servers, such as the relay recipe `terminal_bench_2_1/opencode_legacy_agent`,
