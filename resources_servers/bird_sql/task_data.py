@@ -21,7 +21,7 @@ class TaskData(BaseModel):
 
     task_id: Optional[str] = Field(
         default=None,
-        description="Stable upstream task identifier, when the benchmark provides one (BIRD: the source `question_id`).",
+        description="Source question ID, prefixed with the release for the renumbered Mini-Dev 2026 questions.",
         json_schema_extra={"consumed_by": ["provenance"]},
     )
     question: str = Field(
@@ -68,8 +68,7 @@ class TaskData(BaseModel):
     question_id: Optional[int] = Field(
         default=None,
         description=(
-            "BIRD's own question id, on rows of a named BIRD dev version or the schema-only prompt; the same "
-            "value as task_id, as an integer. Logging and echo only."
+            "Release-local BIRD question number on named dev versions or schema-only rows. Logging and echo only."
         ),
         json_schema_extra={"consumed_by": ["provenance"]},
     )

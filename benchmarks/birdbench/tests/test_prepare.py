@@ -323,6 +323,17 @@ class TestVersions:
         prepared([_entry()], version="dev_test")
         assert len(urls) == 1
 
+    @pytest.mark.parametrize("prompt_format", ["default", "schema_only"])
+    def test_renumbered_mini_dev_ids(self, prepared, monkeypatch, prompt_format):
+        version = "minidev_20261028"
+        monkeypatch.setattr(birdbench_prepare, "load_version_entries", lambda _: [_q(49)])
+        (row,) = prepared([], version=version, prompt_format=prompt_format)
+        assert (row["task_id"], row["question_id"]) == ("minidev_20261028:49", 49)
+        path = birdbench_prepare.output_fpath_for("sqlite", "dev", version, prompt_format)
+        assert birdbench_prepare.is_prepared_data_current(path)
+        path.write_text(json.dumps({**row, "task_id": "49"}))
+        assert not birdbench_prepare.is_prepared_data_current(path)
+
     def test_default_version_rows_are_unchanged(self, prepared):
         rows = prepared([_entry()])
         assert set(rows[0]) == {"task_id", "question", "gt_sql", "sql_context", "difficulty", "db_id", "id"}
