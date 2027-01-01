@@ -1015,3 +1015,182 @@ class TestMetrics:
         assert "mean/output_tokens" in key
         # no_answer is excluded from highest_k_metrics calls for pass@k/majority@k.
         assert "pass@4/no_answer" not in key
+
+    @staticmethod
+    def _make_chat_server() -> tuple[ImoProofBenchJudgeServer, MagicMock]:
+        cfg = ImoProofBenchJudgeConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="",
+            judge_model_server=ModelServerRef(type="responses_api_models", name="judge_model"),
+            judge_responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            use_chat_completions_for_judge=True,
+        )
+        server_mock = MagicMock(spec=ServerClient)
+        return ImoProofBenchJudgeServer(config=cfg, server_client=server_mock), server_mock
+
+    @staticmethod
+    def _mock_judge_response(body: str) -> AsyncMock:
+        payload = NeMoGymChatCompletion(
+            id="judge",
+            created=0,
+            model="judge_model",
+            object="chat.completion",
+            choices=[
+                NeMoGymChoice(
+                    index=0,
+                    finish_reason="stop",
+                    message=NeMoGymChatCompletionMessage(role="assistant", content=body),
+                )
+            ],
+        ).model_dump()
+        response_mock = AsyncMock()
+        response_mock.json = AsyncMock(return_value=payload)
+        response_mock.read = AsyncMock(return_value=orjson.dumps(payload))
+        return response_mock
+
+    @pytest.mark.asyncio
+    async def test_compute_metrics_no_box_verify_row_counts_as_no_answer(self):
+        chat_server, server_mock = self._make_chat_server()
+        server_mock.post = AsyncMock()
+
+        request = ImoProofBenchVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=_empty_response(),
+            problem="Prove X.",
+            reference_solution="Proof.",
+            rubric="Rubric.",
+            expected_answer="180",
+            category="Algebra",
+            level="IMO-easy",
+        )
+        result = await chat_server.verify(request)
+        server_mock.post.assert_not_called()
+
+        row = result.model_dump()
+        assert row["extracted_answer"] == ""
+        assert row["reward"] == approx(0.0)
+
+        metrics = chat_server.compute_metrics([[row]])
+        key_metrics = chat_server.get_key_metrics(metrics)
+
+        # Caller row must not be mutated in place.
+        assert row["extracted_answer"] == ""
+
+        for key in (
+            "pass@1/no_answer",
+            "pass@1[avg-of-1]/no_answer",
+            "majority@1/no_answer",
+            "Algebra/pass@1/no_answer",
+            "Algebra/pass@1[avg-of-1]/no_answer",
+            "IMO-easy/pass@1/no_answer",
+            "IMO-easy/pass@1[avg-of-1]/no_answer",
+        ):
+            assert metrics[key] == approx(100.0), key
+        assert key_metrics["pass@1[avg-of-1]/no_answer"] == approx(100.0)
+        assert "pass@1/no_answer" not in key_metrics
+        assert "majority@1/no_answer" not in key_metrics
+
+        for key in (
+            "pass@1/any_correct",
+            "pass@1/judge_correct",
+            "pass@1/symbolic_correct",
+            "majority@1/any_correct",
+        ):
+            assert metrics[key] == approx(0.0), key
+
+    @pytest.mark.asyncio
+    async def test_compute_metrics_missing_answer_population_rate_and_subsets(self):
+        chat_server, server_mock = self._make_chat_server()
+        judge_responses = [self._mock_judge_response("<points>7 out of 7</points>")] * 8 + [
+            self._mock_judge_response("<points>0 out of 7</points>")
+        ] * 8
+        server_mock.post = AsyncMock(side_effect=judge_responses)
+
+        specs = (
+            [("", "180", "Algebra", "IMO-easy")] * 12
+            + [("", "180", "Geometry", "IMO-hard")] * 8
+            + [(r"\boxed{180}", "180", "Algebra", "IMO-easy")] * 12
+            + [(r"\boxed{proof}", "42", "Geometry", "IMO-hard")] * 8
+            + [(r"\boxed{wrong}", "42", "Geometry", "IMO-hard")] * 8
+        )
+        tasks = []
+        for text, expected, category, level in specs:
+            req = ImoProofBenchVerifyRequest(
+                responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+                response=_make_response(text) if text else _empty_response(),
+                problem="P",
+                reference_solution="S",
+                rubric="R",
+                expected_answer=expected,
+                category=category,
+                level=level,
+            )
+            res = await chat_server.verify(req)
+            tasks.append([res.model_dump()])
+
+        assert server_mock.post.call_count == 16
+        metrics = chat_server.compute_metrics(tasks)
+        key_metrics = chat_server.get_key_metrics(metrics)
+
+        # No-box rows stay "" in caller input.
+        assert all(task[0]["extracted_answer"] == "" for task in tasks[:20])
+
+        assert metrics["pass@1/no_answer"] == approx(100.0 * 20 / 48)
+        assert metrics["pass@1[avg-of-1]/no_answer"] == approx(100.0 * 20 / 48)
+        assert metrics["majority@1/no_answer"] == approx(100.0 * 20 / 48)
+        assert key_metrics["pass@1[avg-of-1]/no_answer"] == approx(100.0 * 20 / 48)
+
+        assert metrics["Algebra/pass@1[avg-of-1]/no_answer"] == approx(100.0 * 12 / 24)
+        assert metrics["IMO-easy/pass@1[avg-of-1]/no_answer"] == approx(100.0 * 12 / 24)
+        assert metrics["Geometry/pass@1[avg-of-1]/no_answer"] == approx(100.0 * 8 / 24)
+        assert metrics["IMO-hard/pass@1[avg-of-1]/no_answer"] == approx(100.0 * 8 / 24)
+
+        assert metrics["pass@1/symbolic_correct"] == approx(100.0 * 12 / 48)
+        assert metrics["pass@1/judge_correct"] == approx(100.0 * 20 / 48)
+        assert metrics["pass@1/any_correct"] == approx(100.0 * 20 / 48)
+
+    def test_compute_metrics_empty_answer_excluded_from_majority_vote(self, server):
+        mixed_task = [
+            {"extracted_answer": "", "any_correct": 0.0, "judge_correct": 0.0},
+            {"extracted_answer": "", "any_correct": 0.0, "judge_correct": 0.0},
+            {"extracted_answer": "42", "any_correct": 1.0, "judge_correct": 1.0},
+        ]
+        metrics = server.compute_metrics([mixed_task])
+        assert metrics["pass@3/any_correct"] == approx(100.0)
+        assert metrics["majority@3/any_correct"] == approx(100.0)
+        assert metrics["majority@3/no_answer"] == approx(0.0)
+        assert metrics["pass@1[avg-of-3]/no_answer"] == approx(200.0 / 3.0)
+        assert "majority@3/no_answer" not in server.get_key_metrics(metrics)
+        assert mixed_task[0]["extracted_answer"] == ""
+        assert mixed_task[1]["extracted_answer"] == ""
+
+        all_unanswered_task = [
+            {"extracted_answer": "", "any_correct": 0.0, "judge_correct": 0.0},
+            {"extracted_answer": None, "any_correct": 0.0, "judge_correct": 0.0},
+            {"any_correct": 0.0, "judge_correct": 0.0},
+        ]
+        unanswered_metrics = server.compute_metrics([all_unanswered_task])
+        assert unanswered_metrics["majority@3/no_answer"] == approx(100.0)
+        assert unanswered_metrics["pass@1[avg-of-3]/no_answer"] == approx(100.0)
+        assert unanswered_metrics["majority@3/any_correct"] == approx(0.0)
+        assert all_unanswered_task[0]["extracted_answer"] == ""
+        assert "extracted_answer" not in all_unanswered_task[2]
+
+    def test_compute_metrics_subset_field_present_only_on_later_task(self, server):
+        tasks = [
+            [{"extracted_answer": "", "any_correct": 0.0, "judge_correct": 0.0}],
+            [
+                {
+                    "extracted_answer": "",
+                    "any_correct": 0.0,
+                    "judge_correct": 0.0,
+                    "category": "Geometry",
+                    "level": "IMO-hard",
+                }
+            ],
+        ]
+        metrics = server.compute_metrics(tasks)
+        assert metrics["Geometry/pass@1/no_answer"] == approx(100.0)
+        assert metrics["IMO-hard/pass@1/no_answer"] == approx(100.0)

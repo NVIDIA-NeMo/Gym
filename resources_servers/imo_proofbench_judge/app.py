@@ -12,15 +12,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""IMO ProofBench resource server.
+"""IMO ProofBench resources server.
 
 Grades IMO-style proof submissions against a reference solution and a
-problem-specific grading rubric. Mirrors NeMo Skills' imo-proofbench
-verification: a strong LLM (Gemini-2.5-Pro by default) is asked to
-return ``<points>N out of 7</points>`` and the rollout is correct iff
-``N >= 6`` (the same threshold Skills' ``is_correct_judgement``
-applies). The judge prompt is byte-identical to
+problem-specific grading rubric. Extracts the rightmost ``\\boxed{...}``
+expression (returning ``None`` if its braces are unbalanced or not
+immediately followed by ``{``) from the last non-empty post-think
+assistant message, skips the LLM judge with a synthetic prefill verdict
+when no boxed answer is found or when ``math_equal`` finds symbolic
+equivalence with ``expected_answer``, and otherwise calls an LLM judge
+(Gemini-2.5-Pro by default) using a prompt byte-identical to
 ``nemo_skills/prompt/config/judge/imo_proofbench.yaml``.
+Judge responses are parsed with Skills' 3-format verdict priority
+(``Judgement: Yes/No``, ``\\boxed{Correct}`` / ``\\boxed{Incorrect}``, or
+``<points>N out of 7</points>`` with ``N >= 6``), and headline correctness is
+``any_correct = symbolic_correct OR judge_correct``.
 """
 
 from __future__ import annotations
@@ -366,9 +372,28 @@ class ImoProofBenchJudgeServer(SimpleResourcesServer):
             "judge_score_0": 1.0 if points == 0 else 0.0,
         }
 
+    @staticmethod
+    def _normalize_missing_answers(tasks: List[List[dict]]) -> List[List[dict]]:
+        """Map empty-string ``extracted_answer`` sentinels to ``None`` without mutating caller rows.
+
+        ``verify()`` emits ``extracted_answer=""`` when no ``\\boxed{...}`` answer is
+        extracted, while ``compute_pass_majority_metrics`` only counts ``None`` as
+        ``no_answer`` (and skips ``None`` when voting in ``majority@k``).
+        """
+        return [
+            [
+                {**rollout, "extracted_answer": None}
+                if isinstance(rollout, dict) and rollout.get("extracted_answer") == ""
+                else rollout
+                for rollout in rollouts
+            ]
+            for rollouts in tasks
+        ]
+
     def compute_metrics(self, tasks: List[List[dict]]) -> dict:
+        normalized_tasks = self._normalize_missing_answers(tasks)
         metrics, _, _, _ = compute_pass_majority_metrics(
-            tasks,
+            normalized_tasks,
             score_fn=self._score_fn,
             answer_key="extracted_answer",
         )
@@ -377,13 +402,11 @@ class ImoProofBenchJudgeServer(SimpleResourcesServer):
         # natural axis for analysis (Algebra/Combinatorics/Geometry/Number theory
         # × IMO-easy/medium/hard/pre-IMO).
         for field in ("category", "level"):
-            if not tasks or not tasks[0]:
-                break
-            if field not in (tasks[0][0] or {}):
+            if not any(isinstance(r, dict) and r.get(field) for task in normalized_tasks for r in task):
                 continue
             metrics.update(
                 compute_subset_metrics(
-                    tasks,
+                    normalized_tasks,
                     subset_key=field,
                     score_fn=self._score_fn,
                     answer_key="extracted_answer",
