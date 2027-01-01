@@ -1082,7 +1082,12 @@ version = "0.0.0"
 source = { virtual = "." }
 dependencies = [
     { name = "clustergym" },
+    { name = "fastapi" },
     { name = "nemo-gym", extra = ["dev"] },
+    { name = "pydantic" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "pyyaml" },
 ]
 
 [package.optional-dependencies]
@@ -1093,8 +1098,13 @@ telemetry = [
 [package.metadata]
 requires-dist = [
     { name = "clustergym", directory = "../../../../ClusterGym" },
+    { name = "fastapi" },
     { name = "nemo-gym", extras = ["dev"], editable = "../../" },
     { name = "nemo-gym", extras = ["telemetry"], marker = "extra == 'telemetry'", editable = "../../" },
+    { name = "pydantic" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "pyyaml" },
 ]
 provides-extras = ["telemetry"]
 

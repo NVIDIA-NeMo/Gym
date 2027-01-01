@@ -13,10 +13,31 @@ that holds this repository's parent folder.
   call is refused and costs nothing.
 - **`/verify`** runs the cluster on to hour 48 and returns ClusterGym's reward: weight x machines x progress summed over
   the jobs, as a share of what a cluster that never stops could do. It reads the session and ignores the model's text.
-  `calls_used` is reported as well.
 
 `/verify` and `/close_session` drop the game. The games are in the worker's memory and are not exported to
 partial-rollout checkpoints.
+
+## Extra metrics
+
+Next to `reward`, the verify response has three numbers. NeMo Gym reports their means with that of the reward.
+
+- `autopilot_reward`: ClusterGym's reward for the same scenario when nobody makes a call, so that only the cluster's own
+  autopilot acts.
+- `gain_over_autopilot`: `reward` minus `autopilot_reward`. It is negative when the model did harm.
+- `calls_used`: how many of the 40 calls the model used.
+
+## Errors and abandoned games
+
+No failure of the server is scored. A masked sample has `mask_sample: true` and a `failure_kind`, its extra metrics are
+empty, and NeMo Gym leaves it out of the averages.
+
+- **Error in a tool call.** The call returns HTTP 500 without detail, since the model can read the reply. The game is
+  dropped, because the agent goes on after a failed call and the game may be half changed. Its verify is masked.
+- **Error in `/verify`.** HTTP 500, which makes the rollout a failure. A retry is masked.
+- **No game for the session.** A tool call returns HTTP 404 and a verify is masked, both with `session_lost`.
+- **Abandoned game.** A game without a call for `session_ttl_seconds` is dropped, and later requests for it get
+  `session_expired`. The default of 21600 (6 hours) is the default time limit of a whole episode, so a game still being
+  played is not dropped. Raise both together.
 
 ## Verifier fixture
 

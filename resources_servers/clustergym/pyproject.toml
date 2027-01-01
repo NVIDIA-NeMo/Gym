@@ -10,6 +10,12 @@ dependencies = [
     "nemo-gym[dev]",
     # The simulator, its model-facing text and its reward. Pure Python with no dependencies, Apache-2.0.
     "clustergym==0.1.0",
+    "fastapi",
+    "pydantic",
+    # Tests.
+    "pytest",
+    "pytest-asyncio",
+    "pyyaml",
 ]
 
 [tool.uv]
