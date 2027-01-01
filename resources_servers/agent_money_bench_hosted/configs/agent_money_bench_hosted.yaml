@@ -1,0 +1,6 @@
+agent_money_bench_hosted_resources_server:
+  resources_servers:
+    agent_money_bench_hosted:
+      entrypoint: app.py
+      domain: agent
+      verified: false
