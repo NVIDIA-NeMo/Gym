@@ -1,0 +1,47 @@
+name: clustergym
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-verifier
+domain: agent
+description: Long-horizon tool use on a simulated GPU cluster. The model has 40 tool calls in 48 simulated hours to
+  find faults and keep jobs running, and is scored by the useful work the cluster does.
+modality:
+- text
+licensing: Apache-2.0
+authors:
+- YashDThapliyal
+maintainers:
+- YashDThapliyal
+capabilities:
+- planning_and_autonomy
+- planning_and_autonomy/long_horizon_execution
+- planning_and_autonomy/optimization
+- tool_and_computer_use
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/env_feedback_interpretation
+- reasoning
+- reasoning/probabilistic_reasoning
+- reasoning/causal_reasoning
+domains:
+- computer_science
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: seeded
+resources_server: clustergym
+agent_server: simple_agent
+datasets:
+- name: example
+  type: example
+  jsonl_fpath: environments/clustergym/data/example.jsonl
+  num_repeats: 1
+model_server: policy_model
+session_model: episode
+state: per_session
+lifecycle: active

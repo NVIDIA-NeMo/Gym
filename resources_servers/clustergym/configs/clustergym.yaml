@@ -1,0 +1,8 @@
+clustergym_resources_server:
+  resources_servers:
+    clustergym:
+      entrypoint: app.py
+      domain: agent
+      verified: false
+      description: Look after a simulated GPU cluster with faults for 48 hours with 40 tool calls, scored by the useful work done.
+      value: Improve long-horizon diagnosis and decisions under uncertainty with a limited number of tool calls
