@@ -1,0 +1,42 @@
+name: agent_money_bench
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: agent
+description: Purchase simulated data, reconcile receipts and submit evidence-backed
+  numerical answers.
+modality:
+- text
+licensing: Apache-2.0 AND CC-BY-NC-4.0
+authors:
+- BlockRunAI
+maintainers:
+- KillerQueen-Z
+capabilities:
+- tool_and_computer_use/multi_step_tool_use
+domains:
+- finance
+- accounting_audit
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: seeded
+resources_server: agent_money_bench
+agent_server: simple_agent
+datasets:
+- name: agent_money_bench
+  type: benchmark
+  jsonl_fpath: benchmarks/agent_money_bench/data/public.jsonl
+  prepare_script: benchmarks/agent_money_bench/prepare.py
+  num_repeats: 1
+model_server: policy_model
+lifecycle: active
+canonical_split: public_10
+primary_metric: mean/reward
+prompt_source: prepared

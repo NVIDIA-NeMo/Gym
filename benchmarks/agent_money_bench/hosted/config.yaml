@@ -1,0 +1,37 @@
+config_paths:
+- resources_servers/agent_money_bench_hosted/configs/agent_money_bench_hosted.yaml
+agent_money_bench_hosted_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: agent_money_bench_hosted_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      max_steps: 160
+agent_money_bench_hosted_resources_server:
+  resources_servers:
+    agent_money_bench_hosted:
+      datasets:
+      - name: agent_money_bench_hosted
+        type: benchmark
+        taskset: agent_money_bench/hosted
+        jsonl_fpath: benchmarks/agent_money_bench/hosted/data/hosted.jsonl
+        prepare_script: benchmarks/agent_money_bench/hosted/prepare.py
+        num_repeats: 1
+        license: proprietary
+agent_money_bench_hosted_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: agent_money_bench_hosted_agent
+      resources_server:
+        type: resources_servers
+        name: agent_money_bench_hosted_resources_server
+      resources_tool_transports:
+      - direct_http
+      seed_observation: append_to_input
