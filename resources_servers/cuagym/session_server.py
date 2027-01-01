@@ -18,7 +18,7 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import ConfigDict, PrivateAttr
 
 from nemo_gym.base_resources_server import SimpleResourcesServer
-from nemo_gym.core import NgFailureEvent, sdk_error_details
+from nemo_gym.core import FailureHeader, NgFailureEvent, failure_report_for, sdk_error_details
 from nemo_gym.server_runtime import ResourcesSessionConflictError
 from resources_servers.cuagym.actions import WEB_ARENA_TOOLS
 from resources_servers.cuagym.actor_pool import BrowserActorPool
@@ -380,15 +380,23 @@ class WebArenaResourcesServer(SimpleResourcesServer):
             # Ray raises task errors as instances of their original exception type.
             setup_failed = isinstance(exc, InitialSetupError)
             code = WebArenaSeedFailure.INITIAL_SETUP_FAILED if setup_failed else WebArenaSeedFailure.SEED_UNAVAILABLE
-            raise NgFailureEvent(
+            status = 422 if setup_failed else 500
+            failure = NgFailureEvent(
                 boundary="resources_server",
                 failure_kind=code.failure_kind,
                 failure_reason=f"WebArena seed failed: {type(exc).__name__}",
-                http_status=422 if setup_failed else 500,
+                http_status=status,
                 operation="seed_session",
                 stage="seed",
                 foreign_error=sdk_error_details(exc, message=type(exc).__name__),
-            ) from exc
+            )
+            failure.__cause__ = exc
+            # Preserve the endpoint status even when no outer exception middleware is installed.
+            raise HTTPException(
+                status_code=status,
+                detail=failure.failure_reason,
+                headers=FailureHeader.encode(failure_report_for(failure)),
+            ) from failure
         finally:
             record.active_operations = 0
 
