@@ -166,6 +166,19 @@ The headline aggregate metric is `mean/semantic_recall` (also the reward, the fr
 
 In `rollouts_coverage.json`, check `failed_masked` for the total number of masked failures and `failed_by_class` for the `judge_failed` count. Inspect individual failures in `rollouts_failures.jsonl`.
 
+## CodiEsp
+
+[CodiEsp](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/codiesp/README.md) (`benchmarks/codiesp`) is a 100% deterministic ICD-10 diagnosis coding benchmark built on the **CodiEsp-D** subtrack of [CodiEsp v1.4](https://doi.org/10.5281/zenodo.3837305) (CLEF eHealth 2020, CC BY 4.0): 250 test clinical case reports (2,842 gold diagnosis codes; optional `dev` 250-case and `train` 500-case splits via `--split`, and original Spanish case reports via `--language es` beside the canonical shipped English translations). The verifier calls no LLM judge and requires no network access at runtime.
+
+```bash
+gym eval prepare --benchmark codiesp
+
+gym eval run --benchmark codiesp --config model.yaml \
+  --split benchmark --output results/codiesp/rollouts.jsonl
+```
+
+The primary metric is official corpus **`micro_f1`** computed from summed `tp`, `fp`, and `fn` across all unmasked rows, while each row's `reward` is its per-case exact-code `f1` in `[0.0, 1.0]` for RL compatibility. Report `micro_precision`, `micro_recall`, `mean/f1`, `category_micro_f1`, `mean/category_f1`, `empty_answer_rate`, and `mean/answer_truncated` beside it.
+
 ## NL2RepoBench
 
 [NL2RepoBench](https://github.com/multimodal-art-projection/NL2RepoBench) is an experimental integration of a

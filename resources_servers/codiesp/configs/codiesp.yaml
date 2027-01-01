@@ -1,0 +1,23 @@
+codiesp_resources_server:
+  resources_servers:
+    codiesp:
+      entrypoint: app.py
+      datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/codiesp/data/example.jsonl
+      domain: knowledge
+      verified: false
+      description: Deterministic ICD-10 diagnosis coding of clinical case reports from CodiEsp-D scored by exact code-set overlap
+      value: Measure clinical diagnosis coding precision, recall, and micro-F1 against professional coder ICD-10 annotations
+
+codiesp_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: codiesp_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model
