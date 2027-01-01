@@ -32,7 +32,7 @@ RL becomes the better choice as complexity grows. Instead of telling the model "
 
 Modern workflows favor efficient algorithms that replace expensive critic models with verifiable rewards such as:
 
-**GRPO (Group Relative Policy Optimization)** generates groups of outputs and scores them against a deterministic verifier. Eliminating the value model and reward model from PPO significantly reduces memory overhead and is a key factor in scaling reasoning capabilities. During GRPO training, the environment scores each rollout, and the algorithm uses those scores to update the model in real time.
+**GRPO (Group Relative Policy Optimization)** generates groups of outputs and scores them against a deterministic verifier. Eliminating the value model from PPO significantly reduces memory overhead and is a key factor in scaling reasoning capabilities. During GRPO training, the environment scores each rollout, and the algorithm uses those scores to update the model in real time.
 
 **DAPO (Decoupled Clip and Dynamic Sampling Policy Optimization)** improves on GRPO with dynamic sampling (skips prompts where all rollouts score the same, since there's no learning signal) and asymmetric clipping to maintain exploration diversity.
 
