@@ -15,11 +15,12 @@ from omegaconf import OmegaConf
 from ray.exceptions import RayTaskError
 
 from nemo_gym.client import ServerClient, raise_for_status
+from nemo_gym.core import FailureHeader
 from resources_servers.cuagym.app import CuaGymResourcesServer
 from resources_servers.cuagym.browser_worker import CuaGymBrowserWorker
 from resources_servers.cuagym.hub_apps import APP_DIRS
 from resources_servers.cuagym.schemas import CUAGYM_EVAL_STUB, CuaGymResourcesServerConfig
-from responses_api_agents.webarena_agent.app import WebAgent, WebAgentConfig
+from responses_api_agents.webarena_agent.app import WebAgent, WebAgentConfig, _seed_failure
 
 
 async def _failed_run(initial_setup: str | None) -> aiohttp.ClientResponseError:
@@ -115,3 +116,34 @@ async def test_seed_failure_reason_survives_run(setup: str | None, code: str, in
         "code": code,
         "message": f"WebArena seed failed: status={inner_status}",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setup", "kind", "status"),
+    [
+        ("print('connection refused'); raise SystemExit(17)", "cuagym:initial_setup_failed", 422),
+        (None, "cuagym:seed_unavailable", 500),
+    ],
+)
+async def test_seed_failure_uses_shared_report(setup: str | None, kind: str, status: int) -> None:
+    error = await _failed_run(setup)
+    report = FailureHeader.decode(error.headers)
+    assert report is not None
+    assert not report.omitted
+    assert report.failure_id is not None
+    event = report.events[report.failure_id]
+    assert event.boundary == "resources_server"
+    assert event.failure_kind == kind
+    assert event.stage == "seed"
+    assert event.operation == "seed_session"
+    assert event.http_status == status
+    assert "connection refused" not in event.failure_reason
+    assert "connection refused" not in report.model_dump_json()
+    assert "x-ng-webarena-seed-failure" not in error.headers
+
+
+@pytest.mark.parametrize("headers", [None, {}, {FailureHeader.NAME: "not-json"}])
+def test_seed_failure_without_shared_event_is_unclassified(headers: dict[str, str] | None) -> None:
+    error = aiohttp.ClientResponseError(Mock(), (), status=500, headers=headers)
+    assert _seed_failure(error) is None

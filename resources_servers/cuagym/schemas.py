@@ -251,10 +251,15 @@ SEED_FAILURE_HEADER = "x-ng-webarena-seed-failure"
 
 
 class WebArenaSeedFailure(StrEnum):
-    """Reason sent in the /seed_session header and forwarded as /run's detail.code."""
+    """Compatibility codes in /run's detail; transport uses the shared failure report."""
 
     INITIAL_SETUP_FAILED = "webarena_initial_setup_failed"
     SEED_UNAVAILABLE = "webarena_seed_unavailable"
+
+    @property
+    def failure_kind(self) -> str:
+        """The namespaced kind in the shared Gym failure report."""
+        return f"cuagym:{self.name.lower()}"
 
 
 class WebArenaSeedSessionRequest(BaseModel):

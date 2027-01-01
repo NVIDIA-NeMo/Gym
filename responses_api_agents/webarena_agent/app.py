@@ -24,7 +24,7 @@ from nemo_gym.agents.context_management import (
 from nemo_gym.base_responses_api_agent import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
 from nemo_gym.config import TOKEN_CAPTURE_BLOCK
 from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
-from nemo_gym.core import VERIFIER_ERROR
+from nemo_gym.core import VERIFIER_ERROR, FailureHeader, failure_report_for
 from nemo_gym.openai_utils import (
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
@@ -35,7 +35,7 @@ from nemo_gym.openai_utils import (
 from nemo_gym.server_utils import get_response_json, raise_for_status
 from resources_servers.cuagym import schemas as webarena_schemas
 from resources_servers.cuagym.actions import decode_tool_arguments, validate_tool_arguments
-from resources_servers.cuagym.schemas import SEED_FAILURE_HEADER, WebArenaAgentRunRequest, WebArenaSeedFailure
+from resources_servers.cuagym.schemas import WebArenaAgentRunRequest, WebArenaSeedFailure
 
 
 logger = logging.getLogger(__name__)
@@ -130,10 +130,12 @@ class WebArenaRolloutError(RuntimeError):
 def _seed_failure(exc: Exception) -> WebArenaSeedFailure | None:
     if isinstance(exc, (aiohttp.ClientConnectionError, TimeoutError)):
         return WebArenaSeedFailure.SEED_UNAVAILABLE
-    if isinstance(exc, aiohttp.ClientResponseError) and exc.headers:
-        code = exc.headers.get(SEED_FAILURE_HEADER)
-        if code is not None and code in WebArenaSeedFailure:
-            return WebArenaSeedFailure(code)
+    if isinstance(exc, aiohttp.ClientResponseError):
+        report = FailureHeader.decode(exc.headers)
+        if report is not None and report.failure_id is not None:
+            event = report.events[report.failure_id]
+            if event.boundary == "resources_server" and event.operation == "seed_session" and event.stage == "seed":
+                return next((code for code in WebArenaSeedFailure if code.failure_kind == event.failure_kind), None)
     return None
 
 
@@ -857,10 +859,12 @@ class WebAgent(SimpleResponsesAPIAgent):
                     logical_rollout_id=_path_rollout_id(request) or self.rollout_id_from_run(body),
                 )
             except WebArenaRolloutError as error:
-                # Collection retains the /run body, not arbitrary response headers.
+                # Keep the response body for existing clients; Collection reads the shared failure report.
                 if error.seed_failure is not None:
                     raise HTTPException(
-                        status_code=422, detail={"code": error.seed_failure, "message": str(error)}
+                        status_code=422,
+                        detail={"code": error.seed_failure, "message": str(error)},
+                        headers=FailureHeader.encode(failure_report_for(error)),
                     ) from error
                 raise HTTPException(status_code=422, detail=repr(error)) from error
             termination_json = (rollout_response.metadata or {}).get("webarena_termination")
