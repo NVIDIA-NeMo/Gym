@@ -1,0 +1,22 @@
+Creative Commons Attribution 4.0 International (CC BY 4.0)
+
+Dataset: CodiEsp (Clinical Case Coding in Spanish, v1.4)
+Authors: Antonio Miranda-Escalada, Aitor Gonzalez-Agirre, Jordi Armengol-Estapé, and Martin Krallinger
+Venue: CLEF eHealth 2020 (Text Mining Unit, Barcelona Supercomputing Center)
+Source: https://doi.org/10.5281/zenodo.3837305 (https://zenodo.org/records/3837305)
+License: Creative Commons Attribution 4.0 International (https://creativecommons.org/licenses/by/4.0/)
+
+You are free to:
+- Share — copy and redistribute the material in any medium or format for any purpose, even commercially.
+- Adapt — remix, transform, and build upon the material for any purpose, even commercially.
+
+Under the following terms:
+- Attribution — You must give appropriate credit, provide a link to the license, and indicate if changes were made.
+- No additional restrictions — You may not apply legal terms or technological measures that legally restrict others
+  from doing anything the license permits.
+
+Full legal code: https://creativecommons.org/licenses/by/4.0/legalcode
+
+No CodiEsp source data is committed to this repository; `benchmarks/codiesp/prepare.py` downloads the pinned Zenodo
+v1.4 archive at preparation time and verifies its SHA-256 checksum. All code in `benchmarks/codiesp/` and
+`resources_servers/codiesp/` is original NVIDIA code licensed under Apache-2.0.

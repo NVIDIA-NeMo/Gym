@@ -178,6 +178,16 @@ modifications ([SOURCE_LICENSE](resources_servers/synthetic_hospital_summarizati
 hints and replacing lexical matching with deterministic sentence/word capping and a 4-way semantic + polarity-aware
 LLM judge.
 
+## CodiEsp ICD-10 diagnosis coding
+
+`benchmarks/codiesp/` and `resources_servers/codiesp/` evaluate medical diagnosis coding on the CodiEsp-D subtrack of
+[CodiEsp v1.4](https://doi.org/10.5281/zenodo.3837305) (Miranda-Escalada et al., CLEF eHealth 2020, Text Mining Unit,
+Barcelona Supercomputing Center), licensed under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/)
+([SOURCE_LICENSE](resources_servers/codiesp/SOURCE_LICENSE)). No CodiEsp data is committed to this repository;
+`benchmarks/codiesp/prepare.py` downloads the pinned Zenodo archive (`record 3837305`, `codiesp.zip`) at preparation
+time and verifies its SHA-256 checksum. All NeMo Gym preparation, prompt, and deterministic verification code is
+original NVIDIA code licensed under Apache-2.0.
+
 ## Python Package Dependencies
 
 | Component | Version | License | URL |
