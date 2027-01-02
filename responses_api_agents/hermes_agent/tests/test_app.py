@@ -81,6 +81,21 @@ class _FakeResponse:
         return json.dumps(self.payload).encode()
 
 
+def test_normalized_harness_options() -> None:
+    config = _config(
+        context_window=96000,
+        max_output_tokens=4096,
+        execution_timeout_seconds=120,
+        model_call_timeout_seconds=10,
+        image_input=True,
+    )
+    assert config.context_length == 96000
+    assert config.max_tokens == 4096
+    assert config.sandbox_runner_timeout_seconds == 120
+    assert config.model_call_timeout_seconds == 10
+    assert _config(max_tokens=32).max_tokens == 32
+
+
 def _config(**kwargs) -> HermesAgentConfig:
     return HermesAgentConfig(
         host="0.0.0.0",

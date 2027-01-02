@@ -37,7 +37,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException, Request
 from openai.types.responses.response import IncompleteDetails
-from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, model_validator
+from pydantic import AliasChoices, ConfigDict, Field, JsonValue, PrivateAttr, model_validator
 
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
@@ -918,7 +918,8 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     )
     system_prompt: Optional[str] = None
     system_prompt_mode: Literal["append", "replace"] = "append"
-    timeout: int = 900
+    timeout: int = Field(default=900, gt=0, validation_alias=AliasChoices("execution_timeout_seconds", "timeout"))
+    model_call_timeout_seconds: int | None = Field(default=None, gt=0)
     extra_args: list[str] = []
     opencode_config: dict[str, Any] = Field(default_factory=dict)
     context_window: int = 262144
@@ -1008,6 +1009,37 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # or tools.
     session_project_config: bool = False
 
+    def validate_sandbox(self, *, require_resolved: bool = False) -> None:
+        """Check the settings shared by owned and borrowed task sandboxes."""
+        if self.model_server is None:
+            raise ValueError("OpenCode sandbox execution requires model_server")
+        if self.context_window <= 0 or self.timeout <= 0:
+            raise ValueError("OpenCode context window and execution timeout must be positive")
+        if not 0 < self.max_output_tokens <= self.context_window:
+            raise ValueError("OpenCode sandbox max_output_tokens must be positive and not exceed context_window")
+        config_error = _session_opencode_config_error(self.opencode_config)
+        if config_error is not None:
+            raise ValueError(f"OpenCode sandbox config: {config_error}")
+        if self.env or self.extra_args or self.command != "opencode":
+            raise ValueError("env, extra_args and command overrides are supported only by local OpenCode")
+        # The supervisor resolves source pins and release selectors before seeding the session.
+        if not require_resolved and self._version_pending():
+            return
+        if not re.fullmatch(r"\d+\.\d+\.\d+", self.opencode_version):
+            raise ValueError("OpenCode sandbox execution requires an exact opencode_version")
+        buffer_name_error = _compaction_buffer_name_error(self.opencode_version, self.opencode_config)
+        if buffer_name_error is not None:
+            raise ValueError(f"OpenCode sandbox config: {buffer_name_error}")
+        compaction = self.opencode_config.get("compaction", {})
+        key = "buffer" if _is_opencode2(self.opencode_version) else "reserved"
+        # The allowlist made a set buffer a positive integer. OpenCode compacts once a call comes within the buffer of
+        # context_window, so a buffer of the whole window compacts after every call until the budget ends.
+        if compaction.get(key, 0) >= self.context_window:
+            raise ValueError(f"OpenCode sandbox config: compaction.{key} must be below context_window")
+
+    def _version_pending(self) -> bool:
+        return self.opencode_version == "latest" or bool(re.fullmatch(r"[0-9a-fA-F]{40}", self.opencode_version))
+
     @model_validator(mode="after")
     def _validate_model_sidecar(self) -> Self:
         if self.model_sidecar is not None and (self.model_server is None or self.model_server.name != "policy_model"):
@@ -1072,10 +1104,19 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
             if self.sandbox_executable_path or self.sandbox_executable_sha256:
                 raise ValueError("Unset sandbox_executable_path and sandbox_executable_sha256 for an OpenCode commit")
             self.opencode_version = version
+        if self.model_call_timeout_seconds is not None:
+            if self.model_server is None:
+                raise ValueError("model_call_timeout_seconds requires model_server")
+            if _is_opencode2(self.opencode_version):
+                raise ValueError("model_call_timeout_seconds requires OpenCode 1 provider options")
+        if self.sandbox_provider:
+            self.validate_sandbox()
         return self
 
     @model_validator(mode="after")
     def _validate_compaction_buffer_name(self) -> Self:
+        if self._version_pending():
+            return self
         # Refused when the config loads: a config that every seed would refuse stops the server at startup, and the
         # local path, which has no seed, does not hand OpenCode the other version's name. The seed checks again, for a
         # config changed after it loaded.
@@ -1283,6 +1324,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             nemo.setdefault("options", {}).update(
                 {"baseURL": self._resolve_model_base_url(rollout_id), "apiKey": "EMPTY"}  # pragma: allowlist secret
             )
+            if self.config.model_call_timeout_seconds is not None:
+                nemo["options"]["timeout"] = self.config.model_call_timeout_seconds * 1000
             model = nemo.setdefault("models", {}).get(self.config.model, {})
             if self.config.interleaved_reasoning_field is not None:
                 model.setdefault("interleaved", {"field": self.config.interleaved_reasoning_field})
@@ -2075,8 +2118,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> OpenCodeSandboxSession:
         """Prepare only the harness runtime; Resources owns borrowed task setup."""
-        if self.config.model_server is None:
-            raise HTTPException(422, "OpenCode sandbox execution requires model_server")
+        try:
+            self.config.validate_sandbox(require_resolved=True)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
         owns_sandbox = body.sandbox_access is None
         if self.config.model_sidecar is not None and self._token_id_capture_configured():
             raise AgentSeedRejectedError("OpenCode model_sidecar cannot export training-token capture")
@@ -2133,10 +2178,6 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 f"'-' as '_', so the grants {colliding[0]!r} and {colliding[1]!r} can give two tools one name, and the "
                 "later would replace the earlier: rename one of them",
             )
-        if not isinstance(self.config.opencode_version, str) or not re.fullmatch(
-            r"\d+\.\d+\.\d+", self.config.opencode_version
-        ):
-            raise HTTPException(422, "OpenCode sandbox execution requires an exact opencode_version")
         tested = [version for version in _CLASSIFIED_OPENCODE_VERSIONS if _is_opencode2(version) == self._opencode2]
         if self.config.opencode_version not in tested:
             LOG.warning(
@@ -2172,28 +2213,6 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     f"{', '.join(opencode1_only)} apply only to OpenCode 1; unset them for OpenCode 2"
                 )
         release_digests = await self._release_digests()
-        if self.config.context_window <= 0 or self.config.timeout <= 0:
-            raise HTTPException(422, "OpenCode context window and execution timeout must be positive")
-        if not 0 < self.config.max_output_tokens <= self.config.context_window:
-            raise HTTPException(
-                422, "OpenCode sandbox max_output_tokens must be positive and not exceed context_window"
-            )
-        config_error = _session_opencode_config_error(self.config.opencode_config)
-        if config_error is not None:
-            raise HTTPException(422, f"OpenCode sandbox config: {config_error}")
-        # The config refused the other version's name for the compaction buffer when it loaded; this refuses it in a
-        # config changed after that.
-        buffer_name_error = _compaction_buffer_name_error(self.config.opencode_version, self.config.opencode_config)
-        if buffer_name_error is not None:
-            raise AgentSeedRejectedError(f"OpenCode sandbox config: {buffer_name_error}")
-        compaction = self.config.opencode_config.get("compaction", {})
-        key = "buffer" if self._opencode2 else "reserved"
-        # The allowlist made a set buffer a positive integer. OpenCode compacts once a call comes within the buffer of
-        # context_window, so a buffer of the whole window compacts after every call until the budget ends.
-        if compaction.get(key, 0) >= self.config.context_window:
-            raise HTTPException(422, f"OpenCode sandbox config: compaction.{key} must be below context_window")
-        if self.config.env or self.config.extra_args or self.config.command != "opencode":
-            raise HTTPException(422, "env, extra_args and command overrides are supported only by local OpenCode")
         if not all(_is_sandbox_path(path) for path in self.config.plugins):
             raise AgentSeedRejectedError("OpenCode plugins must be absolute, normalized paths inside the sandbox")
         if self.config.export_dir is not None and (
@@ -3699,7 +3718,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     "options": {
                         "baseURL": base_url,
                         "apiKey": "dummy_key",
-                        "timeout": False,
+                        "timeout": self.config.model_call_timeout_seconds * 1000
+                        if self.config.model_call_timeout_seconds
+                        else False,
                     },  # pragma: allowlist secret
                     "models": {model_id: model},
                 }

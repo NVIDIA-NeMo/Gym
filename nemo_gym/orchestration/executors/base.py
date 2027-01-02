@@ -44,6 +44,14 @@ class UnsupportedOperationError(RuntimeError):
     """The executor does not implement this operation."""
 
 
+class SubmissionReplyLostError(RuntimeError):
+    """The scheduler may have accepted jobs. Use the saved submission ID to reconcile them."""
+
+    def __init__(self, message: str, *, gym_job_id: str) -> None:
+        super().__init__(message)
+        self.gym_job_id = gym_job_id
+
+
 class SchedulerRefusedError(RuntimeError):
     """The scheduler refused to queue a resubmitted job; ``detail`` holds its text verbatim and the job dir's state."""
 
@@ -71,12 +79,13 @@ class BaseExecutor(ABC):
     name: ClassVar[str]
 
     @abstractmethod
-    def run(self, config: SubmitConfig, *, dry_run: bool = False) -> SubmissionRecord | None:
+    def run(
+        self, config: SubmitConfig, *, dry_run: bool = False, validate_only: bool = False
+    ) -> SubmissionRecord | None:
         """Submit `config` and return the record describing it.
 
-        Returns None on a dry run, which renders the scripts and stops before
-        anything is submitted; every other path either returns a record or
-        raises.
+        A dry run displays the rendered jobs. Validation alone renders them in memory.
+        Both return None before submission. A real submission returns a record or raises.
         """
 
     def installed_commit(self) -> str | None:

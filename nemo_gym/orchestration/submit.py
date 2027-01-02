@@ -77,8 +77,7 @@ _EXECUTORS = {
 _EXECUTORS_BY_NAME = {executor.name: executor for executor in _EXECUTORS.values()}
 
 
-@experimental
-def submit(config: SubmitConfig, *, dry_run: bool = False) -> SubmissionRecord | None:
+def _submission_executor(config: SubmitConfig) -> BaseExecutor:
     compute = next(iter(config.compute.values()))
     executor_cls = _EXECUTORS[type(compute)]
 
@@ -90,7 +89,17 @@ def submit(config: SubmitConfig, *, dry_run: bool = False) -> SubmissionRecord |
                 "does not support resumable runs."
             )
 
-    return executor_cls().run(config, dry_run=dry_run)
+    return executor_cls()
+
+
+def validate_submission(config: SubmitConfig) -> None:
+    """Check executor support and render in memory before a sweep dispatches its first job."""
+    _submission_executor(config).run(config.model_copy(deep=True), validate_only=True)
+
+
+@experimental
+def submit(config: SubmitConfig, *, dry_run: bool = False) -> SubmissionRecord | None:
+    return _submission_executor(config).run(config, dry_run=dry_run)
 
 
 def _executor_for(record: SubmissionRecord) -> BaseExecutor:

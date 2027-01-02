@@ -47,14 +47,17 @@ if __name__ == "__main__":
 _AGENT_APP = """
 from typing import Any
 
-from pydantic import BaseModel, ValidationError, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
 
 class AgentConfig(BaseModel):
     name: str
     entrypoint: str
-    max_turns: int = 10
+    model: str = ""
+    api_key: str = ""
+    endpoint: str = ""
+    max_turns: int = Field(10, gt=0)
     capture_dir: int = 0
 
     @model_validator(mode="before")
@@ -110,6 +113,33 @@ def _validate(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, *a
         main()
     lines = capsys.readouterr().out.splitlines()
     return exit_info.value.code, [json.loads(line) for line in lines if line.startswith("{")]
+
+
+@pytest.mark.parametrize("policy", ["", "probe"])
+def test_describe_composed_server_defaults_and_schema(checkout, monkeypatch, capsys, policy) -> None:
+    _benchmark(
+        checkout,
+        endpoint="${oc.env:DEMO_ENDPOINT,local}",
+        model="${policy_model_name}",
+        api_key="${policy_api_key}",
+        max_turns=5,
+    )
+    monkeypatch.setenv("DEMO_ENDPOINT", "private-endpoint")
+    args = ["gym", "env", "describe", "--config-paths", "benchmark.yaml", "--json"]
+    if policy:
+        (checkout / "policy.yaml").write_text(f"policy_model_name: {policy}\n")
+        args.extend(["--config", "policy.yaml", "+policy_api_key=must-stay-private"])
+    monkeypatch.setattr(sys, "argv", args)
+    main()
+    output = capsys.readouterr().out
+    assert "must-stay-private" not in output and "private-endpoint" not in output
+    blocks = json.loads(output)
+    assert blocks["env.resources_servers.demo_check"]["defaults"]["domain"] == "math"
+    agent = blocks["agent.responses_api_agents.demo_agent"]
+    assert agent["defaults"]["endpoint"] == "local"
+    assert agent["defaults"]["model"] == policy
+    assert agent["defaults"]["max_turns"] == 5
+    assert agent["schema"]["properties"]["max_turns"]["exclusiveMinimum"] == 0
 
 
 def test_a_valid_config_exits_0_with_no_findings_and_writes_nothing(checkout, monkeypatch, capsys) -> None:

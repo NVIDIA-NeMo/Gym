@@ -43,7 +43,7 @@ from nemo_gym.orchestration.api import (
     SubmitConfig,
     VllmPDServiceConfig,
 )
-from nemo_gym.orchestration.executors.base import BaseExecutor, UnsupportedOperationError
+from nemo_gym.orchestration.executors.base import BaseExecutor, SubmissionReplyLostError, UnsupportedOperationError
 from nemo_gym.orchestration.executors.capabilities import Inspectable, LogReadable, Resubmittable, Terminable
 from nemo_gym.orchestration.executors.connection import (
     Connection,
@@ -179,7 +179,9 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
     supports_resumable = True
     name = "slurm"
 
-    def run(self, config: SubmitConfig, *, dry_run: bool = False) -> SubmissionRecord | None:
+    def run(
+        self, config: SubmitConfig, *, dry_run: bool = False, validate_only: bool = False
+    ) -> SubmissionRecord | None:
         compute = next(iter(config.compute.values()))
         cluster = next(iter(config.compute))
         submission_env = _submission_env_exports(compute) if not dry_run else []
@@ -199,9 +201,9 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         gym_job_id = new_gym_job_id(now)
         remote_run_dir = Path(config.job.output_path) / gym_job_id
 
-        if dry_run:
+        if dry_run or validate_only:
             ref_check.result()
-            self._dry_run(config, compute, remote_run_dir)
+            self._dry_run(config, compute, remote_run_dir, display=not validate_only)
             return None
 
         record = self._pending_record(
@@ -239,10 +241,11 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                 try:
                     output = conn.run([*submission_env, *token_export, *submits])
                 except Exception as error:
-                    raise RuntimeError(
+                    raise SubmissionReplyLostError(
                         f"Slurm's reply to submission {gym_job_id} was lost, so its jobs may be queued or running. "
                         f"Before submitting again, check `gym job status {gym_job_id}` and cancel what you do not "
-                        f"need. Its record is in {remote_run_dir}. Cause: {error}"
+                        f"need. Its record is in {remote_run_dir}. Cause: {error}",
+                        gym_job_id=gym_job_id,
                     ) from error
                 record = self._with_sbatch_results(record, output)
                 # Inside the connection, because that is the transport the write
@@ -458,19 +461,25 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
             benchmarks.append(job.model_copy(update={"job_id": job_id, "error": error}))
         return record.model_copy(update={"benchmarks": benchmarks})
 
-    def _dry_run(self, config: SubmitConfig, compute: SlurmComputeConfig, remote_run_dir: Path) -> None:
-        print(f"[dry-run] remote run dir: {remote_run_dir}")
+    def _dry_run(
+        self, config: SubmitConfig, compute: SlurmComputeConfig, remote_run_dir: Path, *, display: bool
+    ) -> None:
+        if display:
+            print(f"[dry-run] remote run dir: {remote_run_dir}")
         for name, benchmark in config.driver.benchmarks.items():
             script = build_sbatch_script(config, name, benchmark, compute, remote_run_dir / name)
+            collector = render_collector_config(config, name, remote_run_dir / name) if otel_active(config) else None
+            if not display:
+                continue
             print(f"\n{'=' * 60}")
             print(f"[dry-run] sbatch script for benchmark: {name}")
             print(f"{'=' * 60}")
             print(script)
-            if otel_active(config):
+            if collector is not None:
                 print(f"\n{'=' * 60}")
                 print(f"[dry-run] {COLLECTOR_DIR}/{COLLECTOR_CONFIG_NAME} for benchmark: {name}")
                 print(f"{'=' * 60}")
-                print(render_collector_config(config, name, remote_run_dir / name))
+                print(collector)
 
     def _stage(self, config: SubmitConfig, compute: SlurmComputeConfig, remote_run_dir: Path, staging: Path) -> Path:
         # rsync -a copies these modes to the cluster. The temp dir is created 0700, which would

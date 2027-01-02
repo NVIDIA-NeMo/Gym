@@ -15,7 +15,10 @@
 import argparse
 import json
 import re
+import subprocess
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -23,10 +26,11 @@ from hydra.errors import ConfigCompositionException
 from pytest import MonkeyPatch
 
 import nemo_gym.orchestration.submit as submit_module
-from nemo_gym.cli.main import _eval_submit, build_parser, main
+from nemo_gym.cli.main import _eval_submit, _eval_sweep, build_parser, main
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.orchestration.api import SlurmComputeConfig, SubmitConfig
 from nemo_gym.orchestration.executors.base import BaseExecutor
+from nemo_gym.orchestration.executors.kubernetes import executor as kubernetes
 from nemo_gym.orchestration.jobs import RESOLVED_CONFIG_NAME, BenchmarkJob, SubmissionRecord
 
 
@@ -58,6 +62,107 @@ def _capture_submit(monkeypatch: MonkeyPatch) -> dict:
 
     monkeypatch.setattr(submit_module, "submit", fake_submit)
     return captured
+
+
+def _kubernetes_config(tmp_path):
+    return {
+        "services": {},
+        "compute": {"cluster": {"type": "kubernetes", "namespace": "test", "pvc_name": "workspace"}},
+        "driver": DRIVER,
+        "job": {"output_path": str(tmp_path / "jobs")},
+        "otel": {"enabled": False},
+    }
+
+
+@pytest.mark.parametrize(
+    ("benchmarks", "telemetry", "message"),
+    [
+        ({"BAD": {}}, False, "Invalid benchmark name"),
+        ({"gsm8k": {}}, True, "otel is enabled"),
+        ({"gsm8k": {"resumable": True}}, False, "does not support resumable"),
+    ],
+)
+def test_sweep_rejects_invalid_second_cell_before_any_apply(
+    tmp_path, monkeypatch, capsys, benchmarks, telemetry, message
+) -> None:
+    apply = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(kubernetes, "_kubectl", apply)
+    monkeypatch.setattr(kubernetes.shutil, "which", lambda name: "/usr/bin/kubectl")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    base = _kubernetes_config(tmp_path)
+    (tmp_path / "valid.yaml").write_text(yaml.safe_dump(base))
+    invalid = dict(base, driver=dict(DRIVER, benchmarks=benchmarks), otel={"enabled": telemetry})
+    (tmp_path / "invalid.yaml").write_text(yaml.safe_dump(invalid))
+    manifest = tmp_path / "sweep.yaml"
+    manifest.write_text("cells:\n  first: {config: valid.yaml}\n  second: {config: invalid.yaml}\n")
+
+    with pytest.raises(SystemExit) as error:
+        _eval_sweep(_args(manifest), [])
+    assert error.value.code == 1
+    apply.assert_not_called()
+    assert not list(tmp_path.glob("sweep-*.jsonl"))
+    output = capsys.readouterr().out
+    assert "second" in output and message in output
+
+
+def test_sweep_distinguishes_a_kubernetes_timeout_from_a_refusal(tmp_path, monkeypatch) -> None:
+    apply = Mock(
+        side_effect=[
+            subprocess.TimeoutExpired(["kubectl", "apply"], timeout=60),
+            SimpleNamespace(returncode=1, stderr="forbidden"),
+        ]
+    )
+    monkeypatch.setattr(kubernetes, "_kubectl", apply)
+    monkeypatch.setattr(kubernetes.shutil, "which", lambda name: "/usr/bin/kubectl")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    (tmp_path / "submit.yaml").write_text(yaml.safe_dump(_kubernetes_config(tmp_path)))
+    manifest = tmp_path / "sweep.yaml"
+    manifest.write_text("cells:\n  first: {config: submit.yaml}\n  second: {config: submit.yaml}\n")
+
+    with pytest.raises(SystemExit) as error:
+        _eval_sweep(_args(manifest), [])
+
+    assert error.value.code == 1
+    (journal,) = tmp_path.glob("sweep-*.jsonl")
+    receipts = [json.loads(line) for line in journal.read_text().splitlines()]
+    outcomes = [row for row in receipts if row["status"] != "submitting"]
+    assert [(row["cell"], row["status"]) for row in outcomes] == [("first", "unknown"), ("second", "failed")]
+    assert len({row["gym_job_id"] for row in outcomes}) == 2
+
+
+def test_sweep_validates_before_dispatch_and_tracks_cells(tmp_path, monkeypatch: MonkeyPatch) -> None:
+    base = {"services": {"svc": SERVICE}, "compute": COMPUTE, "driver": DRIVER, "job": JOB}
+    base["otel"] = {"enabled": False}
+    (tmp_path / "base.yaml").write_text(yaml.safe_dump(base))
+    manifest = tmp_path / "sweep.yaml"
+    cells = {
+        "first": {"config": "base.yaml"},
+        "second": {"config": "base.yaml", "overrides": ["services.svc.model=other"]},
+    }
+    manifest.write_text(yaml.safe_dump({"cells": cells}))
+    seen = []
+
+    def submit(config):
+        seen.append(config.services["svc"].model)
+        return SimpleNamespace(gym_job_id=f"job-{len(seen)}", failed=[])
+
+    monkeypatch.setattr(submit_module, "submit", submit)
+    _eval_sweep(_args(manifest, resolve_only=True), [])
+    assert not seen
+    _eval_sweep(_args(manifest), [])
+    assert seen == ["org/model", "other"]
+    (journal,) = tmp_path.glob("sweep-*.jsonl")
+    receipts = [json.loads(line) for line in journal.read_text().splitlines()]
+    assert {row["sweep_id"] for row in receipts} == {journal.stem}
+    assert [(row["cell"], row["gym_job_id"]) for row in receipts if row["status"] == "submitted"] == [
+        ("first", "job-1"),
+        ("second", "job-2"),
+    ]
+    cells["second"]["select"] = "absent"
+    manifest.write_text(yaml.safe_dump({"cells": cells}))
+    with pytest.raises((ConfigError, SystemExit)):
+        _eval_sweep(_args(manifest), [])
+    assert seen == ["org/model", "other"]
 
 
 class TestEvalSubmitFlatConfig:
@@ -474,6 +579,26 @@ def _config_file(tmp_path):
     path = tmp_path / "submit.yaml"
     path.write_text(yaml.dump({"services": {"svc": SERVICE}, "compute": COMPUTE, "driver": DRIVER, "job": JOB}))
     return path
+
+
+@pytest.mark.parametrize("unanswered", [True, False])
+def test_sweep_preserves_the_job_id_for_reconciliation(tmp_path, monkeypatch, unanswered):
+    record = _record(failed=True)
+    if unanswered:
+        record.benchmarks[0].error = "sbatch: error: Batch job submission failed: Socket timed out on send/recv"
+    _returning(monkeypatch, record)
+    manifest = tmp_path / "sweep.yaml"
+    cell = {"config": _config_file(tmp_path).name, "overrides": ["+otel.enabled=false"]}
+    manifest.write_text(yaml.safe_dump({"cells": {"first": cell}}))
+
+    with pytest.raises(SystemExit) as exit_info:
+        _eval_sweep(_args(manifest), [])
+
+    assert exit_info.value.code != 0
+    (journal,) = tmp_path.glob("sweep-*.jsonl")
+    receipt = json.loads(journal.read_text().splitlines()[-1])
+    assert receipt["gym_job_id"] == record.gym_job_id
+    assert receipt["status"] == ("unknown" if unanswered else "failed")
 
 
 class TestEvalSubmitOutput:
