@@ -14,6 +14,7 @@ import yaml
 from pydantic import ValidationError
 
 from nemo_gym.config import AggregateMetricsRequest
+from nemo_gym.verification import judge_failsafe
 from resources_servers.voicebench.app import (
     VoiceBenchConfig,
     VoiceBenchServer,
@@ -24,7 +25,7 @@ from resources_servers.voicebench.scorers import bbh, mcq
 from resources_servers.voicebench.scorers.pedant import PortableLinearClassifier, load_pedant, pedant_correct
 from resources_servers.voicebench.scorers.reference_qa import ReferenceQAScorer
 from resources_servers.voicebench.tests.test_app import _global_config, candidate, request, server
-from resources_servers.voicebench.tests.test_judge import client, judge_settings
+from resources_servers.voicebench.tests.test_judge import client, http_response, judge_settings
 
 
 def reasoning_only(text: str = "so the answer is C"):
@@ -351,22 +352,30 @@ def test_message_mode_scores_the_last_message_not_a_commentary_before_it(tmp_pat
     assert result.scoring_answer == "The answer is B" and result.reward == 1
 
 
-def test_one_unparseable_judge_grade_costs_only_its_subset(tmp_path):
-    svc = all_server(tmp_path, {"alpacaeval": 1, "mmsu": 1}, replies=("Great answer",) * 3)
+def test_one_invalid_judge_grade_is_masked_and_costs_no_subset(tmp_path):
+    svc = all_server(tmp_path, {"alpacaeval": 2, "mmsu": 1}, replies=("8",) * 3)
+    masked = json.loads(
+        asyncio.run(judge_failsafe(svc.verify)(body=request("0", subset="alpacaeval", prompt="q"))).body
+    ) | {"_ng_task_index": 0, "_ng_rollout_index": 0}
+    assert masked["mask_sample"] and masked["failure_kind"] == "judge_unparseable"
+    svc.server_client.post.side_effect = None
+    svc.server_client.post.return_value = http_response(["4"] * 3)
     rows = [
-        verified(svc, 0, "alpacaeval"),
-        verified(svc, 1, "mmsu", response=candidate("The answer is C"), reference="C"),
+        masked,
+        verified(svc, 1, "alpacaeval", prompt="q"),
+        verified(svc, 2, "mmsu", response=candidate("The answer is C"), reference="C"),
     ]
-    assert not rows[0]["score_valid"] and rows[0]["legacy_scoring_error"]
     for aggregated in (
         svc.compute_metrics([rows]),
         asyncio.run(svc.aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))).agent_metrics,
     ):
-        assert "legacy VoiceBench evaluation failed" in aggregated["voicebench/alpacaeval/aggregation_error"]
-        assert not [key for key in aggregated if key.startswith("voicebench/alpacaeval/legacy/")]
-        assert aggregated["voicebench/mmsu/legacy/acc"] == 100 and aggregated["voicebench/mmsu/complete"]
-        assert "voicebench/mmsu/aggregation_error" not in aggregated
-    # A single-subset runtime still refuses, as the reference evaluator does.
+        assert not [key for key in aggregated if key.endswith("aggregation_error")]
+        assert (
+            aggregated["voicebench/alpacaeval/legacy/gpt"] == 4
+            and aggregated["voicebench/alpacaeval/invalid_scores"] == 1
+        )
+        assert aggregated["voicebench/mmsu/legacy/acc"] == 100
+    # An unscored row that carries a legacy scoring error still refuses a single-subset aggregate.
     single = server(tmp_path, expected=1)
     row = asyncio.run(single.verify(request(subset="alpacaeval_full"))).model_dump(mode="json")
     with pytest.raises(ValueError, match="legacy VoiceBench evaluation failed"):
