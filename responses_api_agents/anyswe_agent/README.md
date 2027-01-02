@@ -140,8 +140,10 @@ Before running an R2E-Gym image's `run_tests.sh`, the grader links the image's
 `/r2e_tests` into `/testbed`, as R2E-Gym's own runtime does.
 
 Resolved patches receive reward `1`; other completed attempts receive `0`.
-Agent timeouts, evaluation timeouts, sandbox failures, and accidental successes
-after max-iteration or context-window termination set `mask_sample=true`.
+Agent timeouts, evaluation timeouts, and sandbox failures set `mask_sample=true`
+and come first. A run that reached its iteration limit or context window and hit
+none of them was measured: its reward counts, resolved or not, and the row names
+the limit as its `failure_kind` (`agent_limit` or `model_context_limit`).
 
 Each rollout includes the trajectory, patch, reward, grading fields, and
 `mask_sample`.
