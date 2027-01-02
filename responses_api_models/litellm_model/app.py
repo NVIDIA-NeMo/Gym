@@ -162,13 +162,17 @@ def _normalize_to_response(data: Dict[str, Any]) -> Dict[str, Any]:
         "reasoning_output_tokens",
     )
 
+    selected_choice: Optional[Dict[str, Any]] = None
     output = data.get("output")
     if not isinstance(output, list) or not output:
         output = None
         for choice in data.get("choices", []):
+            if not isinstance(choice, dict):
+                continue
             message = choice.get("message")
             if not isinstance(message, dict):
                 continue
+            selected_choice = choice
             output = [
                 item.model_dump(exclude_none=True)
                 for item in _CHAT_COMPLETION_CONVERTER.postprocess_assistant_message_dict(message)
@@ -187,12 +191,24 @@ def _normalize_to_response(data: Dict[str, Any]) -> Dict[str, Any]:
             }
         ]
 
+    status = data.get("status")
+    incomplete_details = data.get("incomplete_details")
+    if status is None and incomplete_details is None:
+        finish_reason = selected_choice.get("finish_reason") if selected_choice is not None else None
+        if finish_reason == "length":
+            incomplete_details = {"reason": "max_output_tokens"}
+        elif finish_reason == "content_filter":
+            incomplete_details = {"reason": "content_filter"}
+        status = "incomplete" if incomplete_details is not None else "completed"
+
     return {
         "id": data.get("id", ""),
         "created_at": data.get("created_at", data.get("created", 0)),
         "model": data.get("model", ""),
         "object": "response",
         "output": output,
+        "status": status,
+        "incomplete_details": incomplete_details,
         "parallel_tool_calls": data.get("parallel_tool_calls", False),
         "tool_choice": data.get("tool_choice", "auto"),
         "tools": data.get("tools", []),
