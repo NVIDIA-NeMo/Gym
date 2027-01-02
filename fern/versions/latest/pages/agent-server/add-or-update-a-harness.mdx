@@ -911,8 +911,17 @@ upstream model request's status, not the agent endpoint's HTTP status. To read t
 outcome back from a response, call `reported_agent_outcome(response)` from
 `nemo_gym.agents`. It returns the `AgentOutcome`, or `None` when the response states no
 outcome or a malformed one. In an `incomplete` response the outcome names the limit that
-ended the turn, and in a `failed` response it names the cause of the failure. The
-`single_agent_turn` and `harbor` Environment Servers apply this default policy to classified
+ended the turn, and in a `failed` response it names the cause of the failure.
+
+On a failed response, `report_outcome` also makes the reply's `failure_report` select the reported
+failure. A report that already selects one keeps it. Otherwise, Gym adds and selects a `harness`
+event of the outcome's kind and status, using `agent_run_error` for `unknown`. Every original
+event keeps its ID. Only Gym's record of the model call establishes a `model_policy_response_timeout`.
+An adapter that builds its own failed response can call `attach_agent_outcome(response, outcome, failure=...)`
+with the `NgFailureEvent` it observed. For a sandbox OOM, use `report_sandbox_oom` to preserve the
+provider event as an observation without selecting it.
+
+The `single_agent_turn` and `harbor` environment servers apply this default policy to classified
 failed responses after closing the agent:
 
 | Reported cause | Verify | Eligible for episode retry |
@@ -925,9 +934,12 @@ failed responses after closing the agent:
 | Other failures, including 401/403/404 or malformed metadata | No | No |
 
 The environment server classifies and closes one attempt. Failed attempts retain their partial
-response and observations. On `harbor`, an excluded attempt whose cause is `model_request_rejected`
-reports that `failure_kind`. Other excluded causes remain environment failures. Responses without
-this metadata keep their existing grading behavior, and completed or incomplete responses remain gradable.
+response and observations. Both servers make the same decision (`decide_agent_turn`): an excluded
+attempt reports the `failure_kind` of the failure its reply's `failure_report` selects, and the
+episode failure is raised from that failure. A credential refusal (401 or 403) still reports
+`provider_credentials_rejected` so the collector can stop the run. A reply whose selected failure disagrees with its
+outcome fails without verification or retry. A failed response without this metadata is verified
+as before and recorded as scored despite failure; completed or incomplete responses remain gradable.
 
 The collector can redispatch an eligible episode on resume within its rollout attempt budget. A
 request retry inside a harness or the HTTP client has a separate scope. Dependency errors with

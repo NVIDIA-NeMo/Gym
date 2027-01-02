@@ -37,11 +37,12 @@ key is the score and the other keys are metrics; without one every key is a comp
 score, which is their sum, and the result names them as ``reward_components`` (keys that sum to
 ``reward``, the contract a trainer asserts). A missing or invalid reward file scores 0 with a
 ``failure_kind``. Only a Gym-side failure (sandbox lost, transfer failed) masks the sample. A
-failed agent response whose harness classified the cause (``ng_agent_outcome``) goes through
-``agent_outcome_policy`` before verification, as on ``single_agent_turn``: by default a
-transport or unknown cause is retried ungraded instead of scoring 0, and a request the endpoint refused for
-invalid run settings fails as ``model_request_rejected``. A single-turn episode whose sandbox the provider confirms
-killed at its memory limit during the agent's turn scores 0 without a verifier (``candidate_oom_outcome``). A task
+failed agent response goes through ``decide_agent_turn`` before verification, as on
+``single_agent_turn``: by default a transport or unknown cause is retried ungraded instead of scoring 0,
+a request the endpoint refused for invalid run settings fails as ``model_request_rejected``, and a failure
+the harness did not classify is graded and recorded as scored despite that failure. A single-turn episode
+whose sandbox the provider confirms killed at its memory limit during the agent's turn scores 0 without a
+verifier (``candidate_oom_outcome``). A task
 that cannot be set up is a handled episode failure: terminal when the task itself is at fault (unknown task, changed
 folder, unsupported settings), retryable when the sandbox provider failed.
 """
@@ -99,7 +100,6 @@ from nemo_gym.agents import (
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentContinuationRequirements,
-    AgentOutcome,
     AgentOutcomePolicyConfig,
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
@@ -107,7 +107,8 @@ from nemo_gym.agents import (
     ModelSidecarConfig,
     OutcomeAction,
     agent_outcome_credentials_rejected,
-    agent_outcome_policy,
+    decide_agent_turn,
+    observe_scored_agent_failure,
     reported_agent_outcome,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, raise_for_status
@@ -122,7 +123,6 @@ from nemo_gym.config import (
 )
 from nemo_gym.core import (
     EPISODE_FAILED,
-    MODEL_REQUEST_REJECTED,
     PROVIDER_OOM_KILLED,
     BaseEpisodeRequest,
     BaseEpisodeResponse,
@@ -132,6 +132,7 @@ from nemo_gym.core import (
     ModelCallSampling,
     NeMoGymResponse,
     NgFailureEvent,
+    RequestFailureLog,
     TaskId,
     classify_failure,
     failure_kinds,
@@ -1377,6 +1378,11 @@ class HarborEnvironmentServer(
             if response_cookies:
                 handle.cookies = response_cookies
             agent_response = NeMoGymResponse.model_validate(await get_response_json(agent_http_response))
+            # A graded turn still contributes the reply's events as observations. Only the episode selects a failure.
+            saved = (agent_response.model_extra or {}).get("failure_report")
+            log = RequestFailureLog.current()
+            if saved is not None and log is not None:
+                log.add_saved(saved)
             progress.response = agent_response
         except Exception as error:
             # The agent's evidence of the failed turn arrives with its session close.
@@ -1447,32 +1453,35 @@ class HarborEnvironmentServer(
             )
 
     def _route_failed_response(self, agent_response: NeMoGymResponse, handle: _AgentSessionHandle) -> None:
-        """A failed response whose harness classified the cause is routed by the deployment's policy before any
-        grading: a transport or unknown cause is retried ungraded, as on ``single_agent_turn``, instead of
-        handing test.sh a half-finished sandbox and recording a real 0. In a multi-step task this ends the
-        episode at the turn that failed; a verify cause is graded as before.
+        """A failed response is routed by the deployment's policy before any grading (``decide_agent_turn``), as on
+        ``single_agent_turn``: a transport or unknown cause is retried ungraded instead of handing test.sh a
+        half-finished sandbox and recording a real 0. In a multi-step task this ends the episode at the turn that
+        failed; a verify cause is graded as before, and a failure the harness did not classify is recorded as scored
+        despite that failure.
 
-        A request the endpoint refused for invalid run settings names ``model_request_rejected`` as its failure kind,
-        so the run summary and the dropped-rollout line say why the episode was not graded; any other cause stays
-        the environment-side failure it always was."""
-        action = agent_outcome_policy(agent_response, config=self.config.agent_outcome_policy)
-        if action != OutcomeAction.VERIFY:
-            cause = _reported_cause(agent_response)
+        The episode failure names the kind of the failure the reply selects and is raised from it, so the run summary
+        and the dropped-rollout line say why the episode was not graded (``model_request_rejected`` for a request the
+        endpoint refused for invalid run settings)."""
+        decision = decide_agent_turn(agent_response, config=self.config.agent_outcome_policy)
+        if decision.scored_despite_failure:
+            observe_scored_agent_failure(agent_response)
+        if decision.action != OutcomeAction.VERIFY:
+            cause = decision.cause
             raise self._failure(
                 stage="agent",
                 failure_reason=agent_response.error.message if agent_response.error else "Agent reported failure",
-                terminal=action == OutcomeAction.FAIL,
+                terminal=decision.action == OutcomeAction.FAIL,
                 partial_response=agent_response,
                 agent_observations=handle.observations,
                 trajectory=handle.trajectory,
                 failure_kind=(
                     failure_kinds.PROVIDER_CREDENTIALS_REJECTED
                     if agent_outcome_credentials_rejected(agent_response)
-                    else MODEL_REQUEST_REJECTED
-                    if cause is not None and cause.failure_kind == MODEL_REQUEST_REJECTED
+                    else cause.failure_kind
+                    if cause is not None
                     else None
                 ),
-            )
+            ) from cause
 
     async def _require_turn_continuation(self) -> None:
         """Refuse a ``turn_sessions: continue`` run before any sandbox when the harness cannot continue a session.
@@ -2242,13 +2251,6 @@ class HarborEnvironmentServer(
                 "trajectory": trajectory,
             },
         )
-
-
-def _reported_cause(response: NeMoGymResponse) -> AgentOutcome | None:
-    """The registered cause a failed response's harness reported (``ng_agent_outcome``), or ``None`` when it
-    reported none, an ``unknown`` one, or malformed metadata."""
-    outcome = reported_agent_outcome(response)
-    return outcome if outcome is not None and failure_kinds.is_registered(outcome.failure_kind) else None
 
 
 def candidate_oom_outcome(response: NeMoGymResponse) -> dict[str, Any] | None:

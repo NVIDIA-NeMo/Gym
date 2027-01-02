@@ -897,11 +897,15 @@ class HermesAgent(SimpleResponsesAPIAgent):
             n_input=len(payload["history"]) + 1,
             retain_provider_failure=True,
         )
-        response = self.report_outcome(response, result)
-        # A run that its context window or its time limit ended is incomplete, not failed, also when Hermes
-        # recorded an error while it was stopping: the work it kept is graded. ``hermes_error`` keeps the text.
-        if self.classify_outcome(result).failure_kind in (MODEL_CONTEXT_LIMIT, AGENT_TIMEOUT):
+        # Set the final status before reporting the outcome so a limit that raced an error does not select a
+        # failure for a gradable partial response. ``hermes_error`` keeps the text.
+        kind = self.classify_outcome(result).failure_kind
+        if kind in (MODEL_CONTEXT_LIMIT, AGENT_TIMEOUT):
             response = response.model_copy(update={"status": "incomplete", "error": None})
+        if kind == MODEL_CONTEXT_LIMIT:
+            response = self.report_context_limit(response)
+        else:
+            response = self.report_outcome(response, result)
         # Verifiers see Gym's MCP naming; the model's own names stay in the captured model calls.
         server_names = [access.name for access in mcp_accesses]
         for item in response.output:

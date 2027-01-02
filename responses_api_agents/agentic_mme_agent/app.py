@@ -17,7 +17,6 @@ from fastapi import HTTPException, Request, Response
 from pydantic import ConfigDict, Field, PrivateAttr
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
     AgentCloseSessionResponse,
     AgentOutcome,
     AgentSeedRejectedError,
@@ -27,6 +26,7 @@ from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig,
     Body,
     SimpleResponsesAPIAgent,
+    attach_agent_outcome,
 )
 from nemo_gym.agents.agent_outcome import policy_timeout_failure
 from nemo_gym.client import get_response_json, raise_for_status
@@ -184,19 +184,16 @@ class PolicyCallFailure:
         context-limit refusal as the model's own result and to fail any other rejected request (400, 413, 422)
         ungraded, as ``/run`` does; a transport failure or a retryable status such as 429 or 503 is retried.
         """
-        return NeMoGymResponse.model_validate(
+        failed = NeMoGymResponse.model_validate(
             response.model_dump()
             | {
                 "status": "failed",
                 "incomplete_details": None,
                 "error": {"code": "server_error", "message": self.message},
-                "metadata": {
-                    **(response.metadata or {}),
-                    AGENT_OUTCOME_METADATA_KEY: self.outcome.model_dump_json(exclude_none=True),
-                },
             }
             | ({"failure_report": self.failure_report} if self.failure_report is not None else {})
         )
+        return attach_agent_outcome(failed, self.outcome)
 
 
 @dataclass

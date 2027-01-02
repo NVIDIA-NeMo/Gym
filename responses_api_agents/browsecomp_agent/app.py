@@ -30,7 +30,6 @@ from fastapi import HTTPException, Request, Response
 from pydantic import ConfigDict, Field, JsonValue, ValidationError, model_validator
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
     AgentCloseSessionResponse,
     AgentOutcome,
     AgentSeedRejectedError,
@@ -43,6 +42,7 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
+    attach_agent_outcome,
 )
 from nemo_gym.artifacts import NG_FAILURE_CLASS_KEY, NG_NO_PERSIST_KEY
 from nemo_gym.client import NeMoGymAsyncOpenAI, get_response_json, raise_for_status
@@ -661,7 +661,7 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
         detail = content.decode(errors="replace") if isinstance(content, bytes) else str(content)
         # The rollout row carries this message, so an upstream error page stays bounded.
         detail = detail[:_ERROR_DETAIL_CHARS]
-        return NeMoGymResponse(
+        failed = NeMoGymResponse(
             id=f"resp_{uuid4().hex}",
             created_at=time.time(),
             model=body.model or self.config.model_server.name,
@@ -672,13 +672,9 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
             tools=body.tools,
             tool_choice=body.tool_choice,
             parallel_tool_calls=body.parallel_tool_calls,
-            metadata={
-                **(body.metadata or {}),
-                AGENT_OUTCOME_METADATA_KEY: AgentOutcome(
-                    failure_kind=MODEL_REQUEST_ERROR, status_code=error.status
-                ).model_dump_json(),
-            },
+            metadata=dict(body.metadata or {}),
         )
+        return attach_agent_outcome(failed, AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=error.status))
 
     async def _responses_impl(
         self,

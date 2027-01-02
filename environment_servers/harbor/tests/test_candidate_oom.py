@@ -90,12 +90,13 @@ async def test_an_oom_report_that_does_not_confirm_the_agents_kill_keeps_the_pol
     assert ran_test_sh(sandbox)
 
 
-async def test_a_policy_that_retries_an_oom_kill_still_wins(tmp_path, monkeypatch):
+@pytest.mark.parametrize("case", ["confirmed", "omitted"])
+async def test_a_policy_that_retries_an_oom_kill_still_wins(tmp_path, monkeypatch, case):
     server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
     server.config.agent_outcome_policy = AgentOutcomePolicyConfig(
         by_failure_kind={"provider_oom_killed": OutcomeAction.RETRY}
     )
-    server.server_client.turn_response = oom_turn()
+    server.server_client.turn_response = oom_turn(case)
 
     response = await run_episode(server, task)
 

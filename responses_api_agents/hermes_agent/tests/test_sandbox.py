@@ -1370,6 +1370,7 @@ async def test_context_limit_keeps_partial_work_verifiable(agent, state, capture
 
     assert episode.response.status == "incomplete"
     assert episode.response.error is None
+    assert "failure_report" not in (episode.response.model_extra or {})
     assert episode.response.output[-1].content[0].text == "Partial answer"
     assert json.loads(episode.response.metadata["ng_agent_outcome"])["failure_kind"] == "model_context_limit"
     assert agent_outcome_policy(episode.response) == OutcomeAction.VERIFY
@@ -1522,6 +1523,7 @@ async def test_a_deadline_that_races_an_error_is_incomplete_and_graded_by_defaul
     response = (await agent._run_sandbox_episode(body=body, agent_session_id="session", state=state)).response
 
     assert (response.status, response.error) == ("incomplete", None)
+    assert "failure_report" not in (response.model_extra or {})
     assert response.metadata["stop_reason"] == "wall_time"
     assert response.metadata["hermes_error"] == error
     assert json.loads(response.metadata["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
