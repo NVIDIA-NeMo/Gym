@@ -552,7 +552,7 @@ as `swebench/pro`, optionally followed by a run-local label such as a split (`:t
 harness route (`:opencode`) when one run sends the same tasks to two harnesses. Tasks
 scored separately get their own catalog name, not a label. A repository check
 (`tests/unit_tests/test_taskset_names.py`) holds every config a manifest points at, and every
-run preset beside it, to this rule. The normal
+run preset that runs a dataset file a manifest declares, to this rule. The normal
 `gym dataset collate` and `gym eval run --benchmark ...` paths then convert prepared
 flat rows to `task_id` and `task_input`; no separate conversion command is needed.
 Collation leaves task-owned fields flat inside `task_input`; each Environment Server
