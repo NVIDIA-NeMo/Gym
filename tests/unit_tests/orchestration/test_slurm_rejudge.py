@@ -32,16 +32,18 @@ def login_umask():
 
 
 @pytest.mark.parametrize(
-    "case", ["ok", "large", "first_allocation", "exhausted", "unknown", "incomplete", "stale", "live"]
+    "case", ["ok", "hosted", "large", "first_allocation", "exhausted", "unknown", "incomplete", "stale", "live"]
 )
 def test_cpu_rejudge_existing_accounting(tmp_path, monkeypatch, case, login_umask):
     from nemo_gym.eval.recovery.markers import NO_ELIGIBLE_RETRY_REASON
 
     large = case == "large"
+    hosted = case == "hosted"
+    endpoint = {"base_url": "https://example.com/v1", "model": "hosted", "api_key_env": "HOSTED_API_KEY"}
     # A judge failure in the chain's first allocation: no infra retry ran, so .gym_infra_retries was never written,
     # and the job ended its own chain with nothing eligible for another attempt.
     first_allocation = case == "first_allocation"
-    if large or first_allocation:
+    if large or first_allocation or hosted:
         case = "ok"
     job = tmp_path / "run" / "judge"
     (job / "artifacts").mkdir(parents=True)
@@ -59,6 +61,7 @@ def test_cpu_rejudge_existing_accounting(tmp_path, monkeypatch, case, login_umas
             },
             "driver": {
                 "gym_install": {"ref": "a" * 40},
+                "remote_endpoint": endpoint if hosted else None,
                 "benchmarks": {
                     "judge": {
                         "prepare": {"config_paths": ["fixture.yaml"]},
@@ -188,6 +191,10 @@ def test_cpu_rejudge_existing_accounting(tmp_path, monkeypatch, case, login_umas
             assert commands and all(_unrecognized_flags(words) == [] for words in commands), commands
             # Model-call capture as a submitted run's job.sh renders it, in the re-judge's own folder.
             [words] = [words for words in commands if words[:3] == ["gym", "eval", "reverify"]]
+            if hosted:
+                assert words[words.index("--model-type") + 1] == "openai_model"
+            else:
+                assert "--model-type" not in words
             assert "+observability_enabled=True" in words, words
             [capture] = [word for word in words if word.startswith("+model_call_capture_dir=")]
             assert "/reverification/" in capture and capture.endswith("/model-calls"), capture

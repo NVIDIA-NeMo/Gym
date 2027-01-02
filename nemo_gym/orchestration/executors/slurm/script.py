@@ -356,6 +356,8 @@ def _vllm_base_flags(service: VllmServiceConfig) -> str:
         cmd += f" --served-model-name {shlex.quote(service.served_model_name)}"
     if service.pipeline_parallel_size > 1:
         cmd += f" --pipeline-parallel-size {service.pipeline_parallel_size}"
+    if args := service.serving_args():
+        cmd += " " + shlex.join(args)
     if service.extra_args:
         cmd += " " + service.extra_args
     return cmd
@@ -483,14 +485,17 @@ def _build_vllm_ray_serve_command(
         f" --pipeline-parallel-size {service.pipeline_parallel_size}"
         f" --number-of-instances {service.number_of_instances}"
     )
+    if service.health_check is not None:
+        gateway_args += f" --health-check-timeout-seconds {service.health_check.timeout_seconds}"
     if gpus_per_node_values:
         gateway_args += f" --gpus-per-node {max(gpus_per_node_values)}"
     if service.trust_remote_code:
         gateway_args += " --trust-remote-code"
     if service.served_model_name:
         gateway_args += f" --served-model-name {shlex.quote(service.served_model_name)}"
-    if service.extra_args:
-        gateway_args += f" --extra-args {shlex.quote(service.extra_args)}"
+    extra_args = f"{shlex.join(service.serving_args())} {service.extra_args}".strip()
+    if extra_args:
+        gateway_args += f" --extra-args {shlex.quote(extra_args)}"
 
     # Embeds the gateway's source directly rather than git-cloning/installing nemo_gym into the
     # vLLM container - no driver.gym_install needed for this path.
@@ -1379,6 +1384,14 @@ def reverify_steps(benchmark: BenchmarkRunConfig, remote_bench_dir: Path) -> lis
     return steps
 
 
+def _policy_model_flags(config: SubmitConfig) -> list[str]:
+    # Reverification loads the same server references as collection, including the policy model.
+    policy_type = config.driver.policy_model_type
+    if (config.driver.policy_model or config.driver.remote_endpoint) and policy_type:
+        return [f"--model-type {shlex.quote(policy_type)}"]
+    return []
+
+
 def _command_env(benchmark: BenchmarkRunConfig, remote_bench_dir: Path) -> dict[str, str]:
     """Environment a `command` benchmark gets in place of `gym eval run` arguments.
 
@@ -1581,8 +1594,7 @@ def build_sbatch_script(
     # leaves nothing behind. Making the OUTPUT absolute is what keeps artifacts
     # in the job directory without constraining cwd.
     output_path = f"+output_jsonl_fpath={remote_bench_dir}/{ARTIFACTS_DIRNAME}/{ROLLOUTS_FILENAME}"
-    policy_type = config.driver.policy_model_type
-    extra_flags = [f"--model-type {shlex.quote(policy_type)}"] if config.driver.policy_model and policy_type else []
+    extra_flags = _policy_model_flags(config)
     driver_env = dict(config.driver.env)
     if instrumented:
         driver_env = {
@@ -1674,6 +1686,7 @@ def build_sbatch_script(
         ref=gi.ref if gi else None,
         prepare_cmd=prepare_cmd,
         command=benchmark.command,
+        policy_api_key_env=config.driver.remote_endpoint.api_key_env if config.driver.remote_endpoint else None,
         record_install_failure=resume is not None,
         extras=extras,
         export_tail=export_tail,

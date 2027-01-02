@@ -137,6 +137,7 @@ def _vllm_command(service: VllmServiceConfig, port: int) -> list[str]:
         cmd += ["--data-parallel-size", str(service.number_of_instances)]
     if service.trust_remote_code:
         cmd.append("--trust-remote-code")
+    cmd += service.serving_args()
     if service.extra_args:
         cmd += shlex.split(service.extra_args)
     return cmd
@@ -229,7 +230,9 @@ def _driver_command(
         output_path = f"+output_jsonl_fpath={run_dir}/{ARTIFACTS_DIRNAME}/{ROLLOUTS_FILENAME}"
         policy_type = config.driver.policy_model_type
         extra_flags = (
-            [f"--model-type {shlex.quote(policy_type)}"] if config.driver.policy_model and policy_type else []
+            [f"--model-type {shlex.quote(policy_type)}"]
+            if (config.driver.policy_model or config.driver.remote_endpoint) and policy_type
+            else []
         )
         # A task target goes first (`gym eval run` reads its first bare token as TARGET), and its rows live in the
         # run directory, not in the fresh checkout this job works in.
@@ -252,6 +255,7 @@ def _driver_command(
         ref=gi.ref if gi else None,
         prepare_cmd=prepare_cmd,
         command=benchmark.command,
+        policy_api_key_env=config.driver.remote_endpoint.api_key_env if config.driver.remote_endpoint else None,
         extras=("sandbox",),
     )
 

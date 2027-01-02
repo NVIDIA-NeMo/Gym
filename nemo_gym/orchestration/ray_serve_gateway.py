@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 HEALTH_PATH = "/health"
 HEALTH_POLL_INTERVAL_S = 5.0
-HEALTH_TIMEOUT_S = 900.0
+HEALTH_TIMEOUT_S = 1800
 # Each replica only proxies to its own vLLM, which batches and queues itself. Ray Serve's
 # default of 5 in-flight requests per replica would cap every instance at 5 concurrent requests.
 MAX_ONGOING_REQUESTS_PER_INSTANCE = 65536
@@ -63,6 +63,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
     parser.add_argument("--pipeline-parallel-size", type=int, default=1)
     parser.add_argument("--number-of-instances", type=int, default=1)
+    parser.add_argument("--health-check-timeout-seconds", type=int, default=HEALTH_TIMEOUT_S)
     parser.add_argument(
         "--gpus-per-node",
         type=int,
@@ -141,6 +142,24 @@ def build_instance_command(
     return cmd
 
 
+def _wait_until_healthy(process: subprocess.Popen[bytes], base_url: str, *, timeout_seconds: int) -> None:
+    # Blocking is deliberate: Serve won't route traffic to a replica until __init__ returns.
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        if process.poll() is not None:
+            raise RuntimeError(f"vLLM instance exited early with code {process.returncode}")
+        try:
+            with urllib.request.urlopen(f"{base_url}{HEALTH_PATH}", timeout=5) as resp:
+                if resp.status == 200:
+                    logger.info("vLLM instance (%s) is healthy.", base_url)
+                    return
+        except (urllib.error.URLError, TimeoutError):
+            pass
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"vLLM instance ({base_url}) did not become healthy in time")
+        time.sleep(HEALTH_POLL_INTERVAL_S)
+
+
 app = FastAPI()
 
 
@@ -157,6 +176,8 @@ class VLLMInstance:
         trust_remote_code: bool,
         served_model_name: str | None = None,
         extra_args: str = "",
+        *,
+        health_check_timeout_seconds: int = HEALTH_TIMEOUT_S,
     ) -> None:
         port = free_local_port()
         self._base_url = f"http://localhost:{port}"
@@ -168,24 +189,7 @@ class VLLMInstance:
         self._proc = subprocess.Popen(cmd, env=env)
         # limit=0 lifts aiohttp's default 100-connection cap; max_ongoing_requests already bounds in-flight requests.
         self._session = aiohttp.ClientSession(timeout=PROXY_TIMEOUT, connector=aiohttp.TCPConnector(limit=0))
-        self._wait_until_healthy()
-
-    def _wait_until_healthy(self) -> None:
-        # Blocking is deliberate: Serve won't route traffic to a replica until __init__ returns.
-        deadline = time.monotonic() + HEALTH_TIMEOUT_S
-        while True:
-            if self._proc.poll() is not None:
-                raise RuntimeError(f"vLLM instance exited early with code {self._proc.returncode}")
-            try:
-                with urllib.request.urlopen(f"{self._base_url}{HEALTH_PATH}", timeout=5) as resp:
-                    if resp.status == 200:
-                        logger.info("vLLM instance (%s) is healthy.", self._base_url)
-                        return
-            except (urllib.error.URLError, TimeoutError):
-                pass
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"vLLM instance ({self._base_url}) did not become healthy in time")
-            time.sleep(HEALTH_POLL_INTERVAL_S)
+        _wait_until_healthy(self._proc, self._base_url, timeout_seconds=health_check_timeout_seconds)
 
     def check_health(self) -> None:
         # Raising here marks this replica unhealthy if the vLLM subprocess has died.
@@ -231,6 +235,7 @@ def main(argv: list[str] | None = None) -> None:
         trust_remote_code=args.trust_remote_code,
         served_model_name=args.served_model_name,
         extra_args=args.extra_args,
+        health_check_timeout_seconds=args.health_check_timeout_seconds,
     )
     serve.start(http_options={"host": "0.0.0.0", "port": args.port})
     serve.run(deployment)

@@ -14,7 +14,8 @@
 # limitations under the License.
 
 import socket
-from unittest.mock import call, patch
+from contextlib import nullcontext
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -28,6 +29,7 @@ from nemo_gym.orchestration.ray_serve_gateway import (  # noqa: E402
     COLLECTOR_HTTP_PORT_ENV,
     MAX_ONGOING_REQUESTS_PER_INSTANCE,
     PROXY_TIMEOUT,
+    _wait_until_healthy,
     build_instance_command,
     deployment_options,
     free_local_port,
@@ -48,6 +50,7 @@ def test_parse_args_required_fields():
     assert args.tensor_parallel_size == 1
     assert args.pipeline_parallel_size == 1
     assert args.number_of_instances == 1
+    assert args.health_check_timeout_seconds == 1800
     assert args.trust_remote_code is False
 
 
@@ -64,12 +67,15 @@ def test_parse_args_all_fields():
             "2",
             "--number-of-instances",
             "4",
+            "--health-check-timeout-seconds",
+            "1200",
             "--trust-remote-code",
         ]
     )
     assert args.tensor_parallel_size == 8
     assert args.pipeline_parallel_size == 2
     assert args.number_of_instances == 4
+    assert args.health_check_timeout_seconds == 1200
     assert args.trust_remote_code is True
 
 
@@ -95,6 +101,21 @@ def test_parse_args_missing_required_raises():
 def test_parse_args_accepts_gpus_per_node_for_caller_compatibility():
     args = parse_args(["--model", "org/model", "--port", "8000", "--gpus-per-node", "8"])
     assert args.gpus_per_node == 8
+
+
+@pytest.mark.parametrize("timeout_seconds", [900, 1200])
+def test_replica_startup_respects_the_configured_timeout(timeout_seconds):
+    process = Mock()
+    process.poll.return_value = None
+    with (
+        patch("nemo_gym.orchestration.ray_serve_gateway.time") as clock,
+        patch("urllib.request.urlopen") as health,
+    ):
+        # The model is still loading after 15 minutes, then becomes ready on the next poll.
+        clock.monotonic.side_effect = [0, 905]
+        health.side_effect = [TimeoutError(), nullcontext(Mock(status=200))]
+        with pytest.raises(TimeoutError, match="did not become healthy") if timeout_seconds == 900 else nullcontext():
+            _wait_until_healthy(process, "http://localhost:8001", timeout_seconds=timeout_seconds)
 
 
 # ---------------------------------------------------------------------------

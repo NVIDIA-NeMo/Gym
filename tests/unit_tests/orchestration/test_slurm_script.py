@@ -540,6 +540,7 @@ def test_build_vllm_ray_command_dp_head_and_worker_branches():
 def test_build_vllm_ray_serve_command_single_node_no_ray_bootstrap(vllm_service):
     cmd = _build_vllm_ray_serve_command(vllm_service, total_nodes=1, gpus_per_node_values=[])
     assert "ray_serve_gateway.py" in cmd
+    assert "--health-check-timeout-seconds 1800" in cmd
     assert "base64 -d" in cmd
     assert "git clone" not in cmd  # no gym_install needed - the gateway's source is embedded
     assert "ray symmetric-run" not in cmd
@@ -689,6 +690,7 @@ def test_build_vllm_ray_serve_command_passes_flags():
         pipeline_parallel_size=2,
         number_of_instances=2,
         trust_remote_code=True,
+        health_check={"timeout_seconds": 1200},
     )
     cmd = _build_vllm_ray_serve_command(service, total_nodes=4, gpus_per_node_values=[8])
     assert "--model org/model" in cmd
@@ -696,6 +698,7 @@ def test_build_vllm_ray_serve_command_passes_flags():
     assert "--tensor-parallel-size 8" in cmd
     assert "--pipeline-parallel-size 2" in cmd
     assert "--number-of-instances 2" in cmd
+    assert "--health-check-timeout-seconds 1200" in cmd
     assert "--trust-remote-code" in cmd
 
 
@@ -2189,6 +2192,15 @@ def test_a_command_is_told_where_to_write_and_how_to_reach_the_policy(tmp_path):
     assert "NEMO_GYM_POLICY_BASE_URL=http://localhost:8000/v1" in script
     assert "NEMO_GYM_POLICY_MODEL_NAME=super" in script
     assert "NEMO_GYM_POLICY_API_KEY=dummy" in script
+
+
+def test_hosted_command_reads_the_key_only_inside_the_driver(tmp_path, monkeypatch):
+    endpoint = {"base_url": "https://example.com/v1", "model": "hosted", "api_key_env": "HOSTED_API_KEY"}
+    monkeypatch.setenv("HOSTED_API_KEY", "submitter-value")
+    script = _render_command(tmp_path, "harness", policy_model=None, remote_endpoint=endpoint)
+    assert "submitter-value" not in script
+    assert "oc.env:HOSTED_API_KEY" not in script
+    assert 'export NEMO_GYM_POLICY_API_KEY="${HOSTED_API_KEY:?}"' in script
 
 
 def test_a_command_keeps_the_driver_env_the_config_declared(tmp_path):

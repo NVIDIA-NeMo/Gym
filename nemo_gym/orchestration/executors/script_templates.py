@@ -375,6 +375,7 @@ def render_driver_entrypoint(
     prepare_cmd: str | None,
     command: str | None = None,
     *,
+    policy_api_key_env: str | None = None,
     extras: tuple[str, ...] = (),
     cleanup: bool = False,
     record_install_failure: bool = False,
@@ -495,6 +496,10 @@ def render_driver_entrypoint(
 
     # No GYM_CMD array to hand over: the command IS the final statement, so there
     # is nothing to `exec "$@"` and no trailing `-- "${GYM_CMD[@]}"`.
+    if policy_api_key_env is not None:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", policy_api_key_env):
+            raise ValueError("Invalid policy API key environment variable name")
+        preamble.append(f'export NEMO_GYM_POLICY_API_KEY="${{{policy_api_key_env}:?}}"')
     body = "\n    ".join(["set -euo pipefail", *preamble, command])
     body = escape_for_single_quoted_block(body)
     return f"bash -c '\n    {body}\n'"

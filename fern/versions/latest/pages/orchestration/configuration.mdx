@@ -57,10 +57,17 @@ A vLLM server, started with `vllm serve`.
 | `number_of_instances` | `1` | Data-parallel replicas. Must be at least 1. |
 | `trust_remote_code` | `false` | Adds `--trust-remote-code`. |
 | `use_ray_serve` | `false` | Force the [Ray Serve gateway](/orchestration/how-to/multi-node-vllm#ray-serve-gateway) to manage instances and routing. |
-| `extra_args` | `""` | Raw flags appended verbatim to `vllm serve`, for example `--max-model-len 8192`. |
+| `reasoning_parser` | `null` | vLLM reasoning parser. A policy with this option defaults to `vllm_model` and rejects `uses_reasoning_parser: false`. |
+| `tool_call_parser` | `null` | Parser for tool calls. |
+| `enable_auto_tool_choice` | `null` | Enable automatic tool choice. Requires a tool call parser when true. |
+| `max_model_len` | `null` | Positive maximum sequence length in tokens. |
+| `chat_template` | `null` | Chat template or template path available to the service. |
+| `extra_args` | `""` | Raw flags appended to `vllm serve`. Omit flags already set through typed fields. |
 | `data_parallel_rpc_port` | `13345` | Port the data-parallel ranks of a multi-node service coordinate on. |
 
-If `health_check` is not set, it defaults to `/health` on `port`. If it is set without a `port`, the service's `port` is used.
+The vLLM health check uses `/health` on the service port by default. The startup timeout defaults to
+1,800 seconds for model loading. Set `health_check.timeout_seconds` to override it. With Ray Serve,
+each replica also uses this timeout when waiting for its vLLM process to become healthy.
 
 ### type: vllm_pd
 
@@ -190,6 +197,7 @@ The driver runs the benchmarks against the services.
 | `container` | `python:3.12` | Image the driver runs in. |
 | `gym_install` | `null` | `repo` (default `https://github.com/NVIDIA-NeMo/gym`) and `ref` (required; a git tag or commit). When set, the driver installs Gym from that checkout into a fresh virtual environment, with `uv`, before running. When unset, the image must already contain Gym. The install includes the `ray` extra, which `gym` needs to start a server that declares `ray_enabled = True`. |
 | `policy_model` | `null` | Name of a service to use as the policy model. See [Policy wiring](#policy-wiring). |
+| `remote_endpoint` | `null` | Hosted policy with `base_url`, `model` and `api_key_env`. Omit `policy_model` when using it. |
 | `policy_host` | `localhost` | Host used in the injected `policy_base_url`. Use an address routable from elsewhere when an agent runs remotely, for example `${oc.env:HEAD_NODE_IP}`, which is resolved when the driver runs. |
 | `policy_model_type` | `openai_model` | The `responses_api_models` asset passed to `gym eval run` as `--model-type`. Set it to `""` to pass none, for a benchmark whose own config already declares a complete policy model. |
 | `benchmarks` | required | Mapping from benchmark name to its [run config](#benchmarks). |
@@ -205,6 +213,47 @@ When `policy_model` names a `vllm` or `vllm_pd` service, each benchmark's `run` 
 - `policy_api_key`: a dummy value (vLLM does not require authentication)
 
 If a benchmark's `run` already sets one of these keys to a different value, validation fails: remove one or the other. A key set to the value `policy_model` gives is accepted, so these keys no longer conflict once submit has filled them in. `policy_model` must name an existing service.
+
+To serve a policy in the job, point the driver at its service. Keep your compute, job, driver container
+and Gym installation settings. This example prepares GSM8K and runs its verifier in OpenSandbox.
+Make `OPENSANDBOX_DOMAIN` and `OPENSANDBOX_API_KEY` available inside the driver container, or replace
+the OpenSandbox config with your sandbox provider's config.
+
+```yaml
+services:
+  policy:
+    type: vllm
+    container: vllm/vllm-openai:latest
+    model: Qwen/Qwen3-8B
+    reasoning_parser: qwen3
+    tool_call_parser: hermes
+    enable_auto_tool_choice: true
+    max_model_len: 8192
+driver:
+  policy_model: policy
+  benchmarks:
+    gsm8k:
+      prepare:
+        config_paths: [benchmarks/gsm8k/config.yaml]
+      run:
+        config_paths:
+          - benchmarks/gsm8k/config.yaml
+          - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
+        split: benchmark
+```
+
+To use a hosted policy, keep `driver.benchmarks` and replace `driver.policy_model` with the
+`remote_endpoint` block below. Remove the policy service and set `services: {}` if no other services
+remain. Make `HOSTED_API_KEY` available **inside the driver container**. The submit config stores the
+variable name. A custom `command` receives the value through `NEMO_GYM_POLICY_API_KEY` when it runs.
+
+```yaml
+driver:
+  remote_endpoint:
+    base_url: https://example.com/v1
+    model: hosted-model
+    api_key_env: HOSTED_API_KEY
+```
 
 ## benchmarks
 

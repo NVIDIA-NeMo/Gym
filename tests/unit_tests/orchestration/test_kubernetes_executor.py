@@ -501,11 +501,34 @@ def test_benchmark_command_gets_policy_and_bench_dir_env_vars(tmp_path, command)
     assert env["NEMO_GYM_POLICY_API_KEY"] == "dummy"
 
 
+def test_hosted_command_sees_the_runtime_key_without_hydra(tmp_path):
+    from nemo_gym.orchestration.executors.kubernetes.script import _driver_command
+
+    raw = _submit_config(tmp_path, ["bench_a"]).model_dump(mode="json")
+    raw["driver"]["remote_endpoint"] = {
+        "base_url": "https://example.com/v1",
+        "model": "hosted",
+        "api_key_env": "HOSTED_API_KEY",
+    }
+    raw["driver"]["benchmarks"]["bench_a"] = {"command": 'test "$NEMO_GYM_POLICY_API_KEY" = "driver value"'}
+    config = SubmitConfig.model_validate(raw)
+    benchmark = config.driver.benchmarks["bench_a"]
+    command = _driver_command(config, "bench_a", benchmark, str(tmp_path), [])
+    assert "policy_api_key" not in benchmark.run
+    subprocess.run(command, env={"HOSTED_API_KEY": "driver value"}, check=True)
+    assert subprocess.run(command, env={}, capture_output=True).returncode != 0
+
+
 def test_initial_manifest_and_local_record_share_observed_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("SOURCE_KEY", "test-private-value")
     raw = _submit_config(tmp_path, ["bench_a"]).model_dump(mode="json")
     raw["driver"]["env"] = {"API_KEY": "host:SOURCE_KEY"}
+    raw["driver"]["remote_endpoint"] = {
+        "base_url": "https://example.com/v1",
+        "model": "hosted",
+        "api_key_env": "API_KEY",
+    }
     config = SubmitConfig.model_validate(raw)
     fake = _FakeKubectl([(0, "created", "")])
     _install(monkeypatch, fake)
@@ -513,6 +536,8 @@ def test_initial_manifest_and_local_record_share_observed_environment(tmp_path, 
     observed = []
 
     def capture(*args, **kwargs):
+        assert "test-private-value" not in kwargs["resolved_config"]
+        assert "host:SOURCE_KEY" in kwargs["resolved_config"]
         observed.append(SubmissionRecord.load(json.loads(kwargs["manifest"])))
         return build(*args, **kwargs)
 
