@@ -158,3 +158,22 @@ code instead:
 | A verifier query fails (unknown column, or the table is on the task's other gym) | 3 | Unpassable; `evaluation_completed: false` |
 | A selected tool is not served by the images | 2 | The task runs without it |
 | The email image's `create_send_as_alias` fails with an internal server error for some inputs | 5 | As upstream |
+| Declared verifiers contradict on the same primary key (masked by upstream name overwrites; exposed when every verifier counts) | 4 | Unpassable (`ad65c160`, `6413728a`, `559da326`, `c1c6ffc8`) |
+| Declared verifiers require a zero count and two positive subsets of the same event | 1 | Unpassable (`50ccd164`), even after numeric normalization |
+| A selected tool name is served by both gyms of a Hybrid task | 6 | As upstream: first gym in `gym_servers` wins (e.g. `e08c84a3` routes `list_changes` to Drive for an ITSM request) |
+| Context key `x_auth_token` maps to `x-x-auth-token`, which the Drive server ignores | 21 | As upstream (18 have no alternate auth header; see `prepare.py`) |
+| Calendar watch verifiers check `params.ttl` while the server sets a 24-hour expiration | 6 | As upstream: effective watch lifetime is not checked |
+| A Teams verifier uses a rolling `datetime('now', '-60 days')` window over static seed call records | 1 | As upstream: `19d263cd` check 3 depends on wall-clock date |
+| Mandatory HR policy format (`Service:/Subject:/Detail:`) conflicts with a `Product:` SQL prefix | 1 | As upstream (`6caf1a47`) |
+| An email verifier requires a per-user `IMPORTANT` label UUID while `selected_tools` omits `list_labels` | 1 | As upstream (`1b848fdd`; `list_labels` is present in HF `+10`/`+15`) |
+
+### Verifier scope
+
+The SQL verifiers check targeted postconditions, not full database diffs or transcript obligations. In SQLite checks on
+the pinned queries, `reward == 1` still accepts swapped service/offering owners (`5817d09a`), excluded calendar
+attendees (`03eb353c`), extra notification recipients (`43cd2d47`), extra private-channel members (`2e02dcf0`),
+collateral mailbox deletions (`9e81ad1b`), and 24-hour watch expirations when `params.ttl` matches (`cc1636ad`).
+
+This benchmark pins the eight-domain v1 `oracle` release (`c8e538e`, 649 tasks) for continuity with
+`EnterpriseOps-Gym-AA`; ServiceNow's Harbor `v1.1` release (`servicenow-ai-org/enterpriseops-gym-v1-1`) revises 296
+public tasks across CSM, ITSM, and HR only.
