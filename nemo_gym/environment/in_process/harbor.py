@@ -40,6 +40,10 @@ from nemo_gym.environment.assets import asset_config_path
 from nemo_gym.environment.benchmark_preparation import read_jsonl_rows
 
 
+# Only the in-process plan needs a local selector when TaskRunner is constructed from its rows.
+HARBOR_TASK_FOLDER = "_ng_harbor_task_folder"
+
+
 @dataclass(frozen=True)
 class HarborRun:
     """What preparing a Harbor-backed benchmark produced, beyond the rows.
@@ -107,8 +111,8 @@ def prepare_harbor_run(
 ) -> PreparedHarborRun:
     """Resolve the benchmark's Harbor target into rows and write the run config in a new directory under `work_dir`.
 
-    `task_ids` selects tasks by exact id (None: every task); an empty selection is a `ConfigError`, raised before
-    anything is prepared. `overrides` and `sandbox` play the roles of the command-line overrides and `--sandbox NAME`
+    `task_ids` selects by exact ID or folder name. Pass None for all tasks. An empty selection raises
+    `ConfigError` before preparation. `overrides` and `sandbox` play the roles of the command-line overrides and `--sandbox NAME`
     of `gym eval run`: the `builds:`, sandbox and Compose overlay settings preparation reads come from the `--sandbox`
     provider file, the benchmark's config, `env.yaml` and `overrides`, the last winning as a command-line override
     does. `overrides` cannot set `config_paths` or `harbor_target` (`checked_harbor_overrides`).
@@ -155,7 +159,11 @@ def prepare_harbor_run(
         config_paths=tuple(str(path) for path in config_paths),
         skipped=dict(prepared.skipped),
     )
-    return PreparedHarborRun(run=run, rows=read_jsonl_rows(prepared.rows_path), taskset=prepared.taskset)
+    rows = read_jsonl_rows(prepared.rows_path)
+    for row, task in zip(rows, prepared.tasks, strict=True):
+        if task.task_id != task.path.name:
+            row[HARBOR_TASK_FOLDER] = task.path.name
+    return PreparedHarborRun(run=run, rows=rows, taskset=prepared.taskset)
 
 
 def checked_harbor_overrides(benchmark: HarborBenchmark, overrides: Mapping[str, Any]) -> None:
@@ -178,7 +186,8 @@ def _require_selection(prepared: PreparedTaskset, task_ids: Sequence[str] | None
     left_out = {task_id: prepared.skipped[task_id] for task_id in task_ids if task_id in prepared.skipped}
     if left_out:
         raise ValueError(f"{len(left_out)} selected task(s) could not be prepared:{_listed(left_out)}")
-    unknown = sorted(set(task_ids) - {task.task_id for task in prepared.tasks})
+    selectors = {name for task in prepared.tasks for name in (task.task_id, task.path.name)}
+    unknown = sorted(set(task_ids) - selectors)
     if unknown:
         raise ValueError(f"no tasks with ids {unknown}")
 

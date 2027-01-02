@@ -177,6 +177,10 @@ def _entry(folder: Path) -> DatasetEntry:
 
 
 def _committed_folder(name: str) -> Path | None:
+    return committed_entry_folder(name, roots=_roots())
+
+
+def committed_entry_folder(name: str, *, roots: list[Path]) -> Path | None:
     """The folder ``environments/harbor/<name>`` of the first search root that has one, or ``None``.
 
     The copy a pull placed there for an entry committed in a later root (:func:`_pull_copy`: the working root's
@@ -185,7 +189,7 @@ def _committed_folder(name: str) -> Path | None:
     """
     if not _ENTRY_NAME.fullmatch(name):
         return None
-    for root in _roots():
+    for root in roots:
         folder = root / ENTRIES_SUBDIR / name
         if folder.is_dir() and not _pull_copy(folder):
             return folder

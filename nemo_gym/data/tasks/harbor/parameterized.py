@@ -54,7 +54,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from nemo_gym.data.tasks.harbor.dataset_config import DATASET_FILE
+from nemo_gym.data.tasks.harbor.dataset_config import DATASET_FILE, TASKSET_FILE
 from nemo_gym.data.tasks.harbor.digest import GITIGNORE, is_ignored
 from nemo_gym.data.tasks.harbor.errors import HarborTaskError
 from nemo_gym.data.tasks.harbor.hub import validate_task_name
@@ -72,7 +72,7 @@ DATASET_FILES = (DATASET_FILE, TASK_DATA_MODULE, VERIFIER_FILE)
 # What prepare records at the dataset root, here the rendered folder: kept across renders (with their lock files).
 RECORD_FILES = (MANIFEST_FILE, IMAGE_CONFIGS_FILE, BUILT_IMAGES_FILE)
 # Files of the template folder that are neither a task file nor a dataset file.
-SKIPPED_FILES = (TASKS_FILE, "README.md", *RECORD_FILES)
+SKIPPED_FILES = (TASKS_FILE, TASKSET_FILE, "README.md", *RECORD_FILES)
 # Names a rendered task folder cannot take: everything else that lives at the rendered dataset root.
 RESERVED_TASK_IDS = frozenset(
     (TASKS_FILE, *DATASET_FILES, *RECORD_FILES, *(name + RECORD_LOCK_SUFFIX for name in RECORD_FILES))

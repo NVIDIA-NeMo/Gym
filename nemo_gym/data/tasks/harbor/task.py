@@ -145,8 +145,9 @@ class HarborTurn:
 class HarborTask:
     """A task folder read into memory.
 
-    ``task_id`` is the folder name: ``[task].name`` is an ``org/name`` label that is
-    not unique across a dataset. ``folder_digest`` is the folder's content hash alone
+    ``load_task`` and ``discover_tasks`` set ``task_id`` to the folder name. For a cataloged taskset,
+    ``prepare_target`` sets it to the unique ``[task].name`` when declared. ``path.name`` always
+    identifies the folder for dataset overrides and builds. ``folder_digest`` is the folder's content hash alone
     (:func:`~nemo_gym.data.tasks.harbor.digest.content_hash`, what ``manifest.toml`` records per task and
     a fetch verifies); ``digest`` is the one rows carry and the server checks, that hash plus the
     ``dataset.toml`` settings applied to the task (:func:`task_digest`), equal to ``folder_digest``

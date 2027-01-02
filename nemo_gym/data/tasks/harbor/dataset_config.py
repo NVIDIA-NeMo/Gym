@@ -30,6 +30,7 @@ from nemo_gym.data.tasks.harbor.models import HarborArtifact, HarborEnvironment,
 
 
 DATASET_FILE = "dataset.toml"
+TASKSET_FILE = "taskset.yaml"
 GYM_TABLE = "gym"
 # Gym's existing dataset splits, plus `benchmark`: evaluates, never enters a training split.
 DatasetSplit = Literal["train", "validation", "example", "benchmark"]
@@ -78,7 +79,7 @@ class GymDatasetConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # Versioned identity emitted in dataset entries and rollout task_source; routing keeps the entry folder name.
+    # Versioned identity emitted in dataset entries and rollout task_source; routing uses the taskset name.
     name: str | None = Field(default=None, pattern=r"^\S(?:.*\S)?$")
     # One of Gym's dataset license values; required for the `train` and `validation` splits, Gym's rule
     # for every dataset. A hub dataset without one evaluates as a benchmark and never enters training.
