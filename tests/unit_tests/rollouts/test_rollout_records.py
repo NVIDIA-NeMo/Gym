@@ -345,8 +345,24 @@ def test_large_tail_repair_scans_a_linear_amount_of_data(tmp_path, monkeypatch, 
 def test_interior_corruption_is_rejected(tmp_path):
     path = tmp_path / "records.jsonl"
     path.write_bytes(b'{"a": 1}\n{bad}\n{"a": 2}\n')
-    with pytest.raises(ConfigError, match="line 2"):
+    with pytest.raises(ConfigError, match="Malformed JSON .* line 2"):
         list(read_records(path))
+
+
+def test_record_too_large_to_parse_is_not_reported_as_malformed(tmp_path, monkeypatch):
+    path = tmp_path / "records.jsonl"
+    path.write_bytes(b'{"a": 1}\n{"a": 2}\n')
+    original_loads = orjson.loads
+
+    def loads(raw):
+        if raw == b'{"a": 2}\n':
+            raise orjson.JSONDecodeError("Not enough memory to allocate buffer for parsing", "", 0)
+        return original_loads(raw)
+
+    monkeypatch.setattr(orjson, "loads", loads)
+    with pytest.raises(ConfigError, match=r"Not enough memory to parse the record \(9 bytes\) .* at line 2") as error:
+        list(read_records(path))
+    assert "Malformed" not in str(error.value)
 
 
 @pytest.mark.parametrize("artifact", ["payload", "materialized"])

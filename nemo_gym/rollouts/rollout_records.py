@@ -373,6 +373,14 @@ def _read_row(file: BinaryIO, limit: int | None, skip_keys: frozenset[str]) -> t
     return value, consumed
 
 
+def _parse_error(path: Path, line: int, error: orjson.JSONDecodeError, size: int | None = None) -> ConfigError:
+    """Tell a record too large to parse in memory apart from malformed JSON: orjson reports both as a decode error."""
+    if str(error).startswith("Not enough memory to allocate buffer for parsing"):
+        size_note = f" ({size} bytes)" if size is not None else ""
+        return ConfigError(f"Not enough memory to parse the record{size_note} in {path} at line {line}: {error}")
+    return ConfigError(f"Malformed JSON in {path} at line {line}: {error}")
+
+
 class _IncompleteRow(Exception):
     def __init__(self, consumed: int) -> None:
         self.consumed = consumed
@@ -402,7 +410,7 @@ def _indexed_records(
                     warnings.warn(f"Ignoring incomplete final record in {path} at line {number + 1}.", stacklevel=2)
                     return
                 except orjson.JSONDecodeError as error:
-                    raise ConfigError(f"Malformed JSON in {path} at line {number + 1}: {error}") from error
+                    raise _parse_error(path, number + 1, error) from error
                 if not length:
                     break
                 number += 1
@@ -425,7 +433,7 @@ def _indexed_records(
                     if not raw.endswith(b"\n"):
                         warnings.warn(f"Ignoring incomplete final record in {path} at line {number}.", stacklevel=2)
                         return
-                    raise ConfigError(f"Malformed JSON in {path} at line {number}: {error}") from error
+                    raise _parse_error(path, number, error, len(raw)) from error
             if not isinstance(value, dict):
                 raise ConfigError(f"Expected an object in {path} at line {number}.")
             yield record, value
