@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Move a frozen task filesystem between isolated sandboxes through shared storage."""
 
+import asyncio
+import hashlib
 import json
 from pathlib import Path
 from shlex import quote
@@ -15,6 +17,9 @@ from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, read_text
 
 
 TRANSFER_TIMEOUT_S = 600
+WORKER = Path(__file__).with_name("submission_worker.py")
+# A judge failure keeps the sealed archive beside its manifest in the episode's artifact directory.
+KEPT_ARCHIVE = "state.tar.gz"
 RESOURCE_PROBE = "cat /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory.peak 2>&1; df -k -- " + quote(SUBMISSION_ROOT)
 
 
@@ -54,6 +59,26 @@ def record_command(
         )
 
 
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+async def kept_submission(directory: Path) -> dict:
+    """The manifest of the archive a judge failure kept in ``directory``, after checking the archive against it."""
+    archive = directory / KEPT_ARCHIVE
+    if not archive.is_file():
+        raise JudgeMeasurementError(
+            "submission_not_kept", f"{directory} holds no kept archive: only a judge failure after the seal keeps one"
+        )
+    manifest = json.loads((directory / "manifest.json").read_text())
+    if await asyncio.to_thread(file_sha256, archive) != manifest["archive_sha256"]:
+        raise JudgeMeasurementError(
+            "submission_not_kept", f"The kept archive in {directory} differs from its manifest"
+        )
+    return manifest
+
+
 async def run_transfer(sandbox: AsyncSandbox, command: str, *, action: str, artifact_dir: Path) -> SandboxExecResult:
     """Run a freeze or restore step; after a failure, keep timing, memory and disk state as kill evidence."""
     started = monotonic()
@@ -82,14 +107,17 @@ async def replicate_submission(
     artifact_dir: Path,
     storage: RuntimeProvisioner,
     session_id: str,
+    sealed: dict | None = None,
 ) -> dict:
-    """Freeze after agent close, seal through shared storage, and restore in a fresh sandbox."""
+    """Freeze after agent close, seal through shared storage, and restore in a fresh sandbox.
+
+    ``sealed`` receives the manifest once the archive is sealed, so a caller whose restore fails can still keep it.
+    """
     roots = task_roots(roots)
     artifact_dir.mkdir(parents=True, exist_ok=True)
     remote = "/tmp/gym-swet-submission-" + uuid4().hex + ".py"
-    worker = Path(__file__).with_name("submission_worker.py")
     try:
-        await candidate.upload(worker, remote)
+        await candidate.upload(WORKER, remote)
         command = " ".join(
             quote(value) for value in [PYTHON, "-I", remote, "freeze", SUBMISSION_ROOT, json.dumps(roots)]
         )
@@ -100,25 +128,45 @@ async def replicate_submission(
             raise ValueError("Frozen submission roots differ from the requested task roots")
         (artifact_dir / "manifest.json").write_text(raw)
         await storage.seal_submission(session_id, manifest)
-        await judge.upload(worker, remote)
-        result = await run_transfer(
-            judge,
-            " ".join(quote(value) for value in [PYTHON, "-I", remote, "restore", SUBMISSION_ROOT]),
-            action="restore",
-            artifact_dir=artifact_dir,
-        )
-        receipt = json.loads(result.stdout.strip().splitlines()[-1])
-        if receipt["archive_sha256"] != manifest["archive_sha256"]:
-            raise ValueError("Restored submission checksum differs")
-        receipt["transfer"] = "shared_storage"
-        receipt["bytes"] = manifest["bytes"]
-        (artifact_dir / "restore.json").write_text(json.dumps(receipt, indent=2))
-        return receipt
+        if sealed is not None:
+            sealed.update(manifest)
+        return await _restore(judge, remote, manifest, artifact_dir)
     finally:
         # Per-episode shared directories are removed by their owner after both sandboxes stop.
         for role, sandbox in (("candidate", candidate), ("judge", judge)):
-            try:
-                result = await sandbox.exec("rm -f -- " + quote(remote), timeout_s=15)
-                record_command(result, action="cleanup-" + role, artifact_dir=artifact_dir)
-            except Exception:
-                pass
+            await _remove_worker(sandbox, role, remote, artifact_dir)
+
+
+async def restore_submission(judge: AsyncSandbox, *, manifest: dict, artifact_dir: Path) -> dict:
+    """Restore the archive sealed into the judge's mount, for a re-judge whose candidate is gone."""
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    remote = "/tmp/gym-swet-submission-" + uuid4().hex + ".py"
+    try:
+        return await _restore(judge, remote, manifest, artifact_dir)
+    finally:
+        await _remove_worker(judge, "judge", remote, artifact_dir)
+
+
+async def _restore(judge: AsyncSandbox, remote: str, manifest: dict, artifact_dir: Path) -> dict:
+    await judge.upload(WORKER, remote)
+    result = await run_transfer(
+        judge,
+        " ".join(quote(value) for value in [PYTHON, "-I", remote, "restore", SUBMISSION_ROOT]),
+        action="restore",
+        artifact_dir=artifact_dir,
+    )
+    receipt = json.loads(result.stdout.strip().splitlines()[-1])
+    if receipt["archive_sha256"] != manifest["archive_sha256"]:
+        raise ValueError("Restored submission checksum differs")
+    receipt["transfer"] = "shared_storage"
+    receipt["bytes"] = manifest["bytes"]
+    (artifact_dir / "restore.json").write_text(json.dumps(receipt, indent=2))
+    return receipt
+
+
+async def _remove_worker(sandbox: AsyncSandbox, role: str, remote: str, artifact_dir: Path) -> None:
+    try:
+        result = await sandbox.exec("rm -f -- " + quote(remote), timeout_s=15)
+        record_command(result, action="cleanup-" + role, artifact_dir=artifact_dir)
+    except Exception:
+        pass

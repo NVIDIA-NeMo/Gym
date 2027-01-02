@@ -37,6 +37,7 @@ from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import ATTEMPT_INDEX_KEY_NAME, ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
 from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
 from nemo_gym.core.episode_types import EpisodeId
+from nemo_gym.core.evaluation_exclusion import accepted_evaluation_exclusion
 from nemo_gym.core.failure_kinds import (
     AGENT_TIMEOUT_INFRASTRUCTURE,
     ROLLOUT_ALLOCATION_ENDED,
@@ -551,6 +552,14 @@ def is_parsed_judge_abstention(result: dict) -> bool:
     )
 
 
+def is_accepted_exclusion(result: dict) -> bool:
+    """Whether ``result`` is a valid benchmark-accepted evaluation exclusion (``accepted_evaluation_exclusion``)."""
+    try:
+        return accepted_evaluation_exclusion(result) is not None
+    except ValueError:
+        return False
+
+
 def _same_saved_answer(saved: object, judged: object) -> bool:
     """Whether ``judged`` carries the saved answer ``saved``.
 
@@ -579,8 +588,13 @@ def is_rejudgment_of(failure: dict, result: dict, *, failure_record: RolloutReco
         and result.get("_ng_failure_class") is None
         and type(result.get("reward")) in (int, float)
         and math.isfinite(result["reward"])
-        and result.get("evaluation_completed") is not False
-        and (not result.get("mask_sample") or is_parsed_judge_abstention(result))
+        and (
+            is_accepted_exclusion(result)
+            or (
+                result.get("evaluation_completed") is not False
+                and (not result.get("mask_sample") or is_parsed_judge_abstention(result))
+            )
+        )
         and result.get(RUN_ID_KEY) == failure.get(RUN_ID_KEY)
         and result.get(ATTEMPT_INDEX_KEY_NAME, 0) == failure.get(ATTEMPT_INDEX_KEY_NAME, 0)
         and result.get(REJUDGED_FAILURE_ID_KEY) is not None

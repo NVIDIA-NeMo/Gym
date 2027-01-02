@@ -49,6 +49,7 @@ from nemo_gym.rollouts.rollout_records import (
     RolloutRecords,
     _indexed_records,
     coverage_path_for,
+    is_accepted_exclusion,
     is_interruption_failure,
     is_rejudgment_failure_of,
     is_rejudgment_of,
@@ -509,7 +510,9 @@ class RolloutStore:
                 old_ids = {item.invocation_id for item in prior.verifier_invocations}
                 if not actual or len(ids) != len(set(ids)) or old_ids.intersection(ids):
                     raise ValueError("missing or reused verifier invocation")
-                if not result.get("_ng_failure_class") and any(item.status != "completed" for item in actual):
+                # An accepted exclusion is unmeasured: its verifier ends incomplete, as the verify boundary records it.
+                expected = "incomplete" if is_accepted_exclusion(result) else "completed"
+                if not result.get("_ng_failure_class") and any(item.status != expected for item in actual):
                     raise ValueError("successful rejudge lacks completed verifier evidence")
                 prior_judge_calls = {
                     ref.model_call_id for item in prior.verifier_invocations for ref in item.model_calls

@@ -12,10 +12,12 @@ import pytest
 
 from nemo_gym import rollout_reverification
 from nemo_gym.config.config_types import ConfigError
+from nemo_gym.core.evaluation_exclusion import accepted_evaluation_exclusion
 from nemo_gym.eval.rollout_reverification import (
     OutputPaths,
     RolloutReverificationConfig,
     _prepare_payloads,
+    _ungraded_reverification,
     bind_judge_failures,
     due_judge_failures,
     rejudge_saved_judge_failures,
@@ -353,6 +355,27 @@ def test_a_judge_failure_of_either_class_binds_its_rejudgment_and_a_repeat_failu
     assert not is_rejudgment_failure_of(classless, again)  # a classless saved result is not a judge failure
 
 
+# A judge refusal that the benchmark's refusal policy excludes from the score: unmeasured, but decided.
+EXCLUDED = {
+    "reward": 0.0,
+    "mask_sample": True,
+    "evaluation_completed": False,
+    "failure_kind": None,
+    "judge_failure_cause": "judge_refused",
+    "evaluation_exclusion": {"reason": "judge_refused", "policy": "swe_together.accept_judge_refusals"},
+}
+
+
+def test_an_accepted_exclusion_settles_a_judge_failure_and_a_contradictory_one_does_not(tmp_path):
+    _, (first, *_) = _run(tmp_path, judge_failures=1)
+    failure = first | {"_ng_run_id": "run-1", "_ng_attempt_index": 0}
+    excluded = {k: v for k, v in failure.items() if not k.startswith("_ng_failure")} | EXCLUDED
+    excluded["_ng_rejudged_failure_id"] = failure["_ng_failure_id"]
+    assert is_rejudgment_of(failure, excluded) and not _ungraded_reverification(excluded)
+    contradictory = excluded | {"judge_failure_cause": "judge_error"}
+    assert not is_rejudgment_of(failure, contradictory) and _ungraded_reverification(contradictory)
+
+
 # A saved answer with usage, as the response schema of the collecting run wrote it.
 USAGE_ANSWER = ANSWER | {
     "usage": {"input_tokens": 3, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 2}
@@ -536,6 +559,86 @@ async def test_the_real_reverify_path_settles_a_saved_judge_failure_without_any_
     # Running the pass again judges nothing: the settled failure is not due any more.
     assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 0
     assert len(posted) == 1
+
+
+async def test_an_environment_server_that_judges_itself_settles_its_saved_judge_failure(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    output, failures = _run(tmp_path, judge_failures=1, failure_fields={"_ng_environment_server": "swe_together"})
+    posted: list[tuple[str, str]] = []
+
+    async def post(*, server_name, url_path, json, **kwargs):
+        posted.append((server_name, url_path))
+        reply = MagicMock()
+        reply.verified = json | {"reward": 1.0}
+        return reply
+
+    # The run's config, as SWE-Together's: no resources server, and agents that name none.
+    config = {
+        "agent": {"responses_api_agents": {"opencode_agent": {"resources_server": None}}},
+        "swe_together": {"environment_servers": {"swe_together": {"agent_server": {"name": "agent"}}}},
+    }
+    client = MagicMock(global_config_dict=config, post=post)
+    monkeypatch.setattr("nemo_gym.eval.rollout_reverification.setup_server_client", lambda: client)
+    monkeypatch.setattr("nemo_gym.eval.rollout_reverification.raise_for_status", AsyncMock())
+    monkeypatch.setattr(
+        "nemo_gym.eval.rollout_reverification.get_response_json", AsyncMock(side_effect=lambda reply: reply.verified)
+    )
+
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
+
+    assert posted == [("swe_together", "/verify")]
+    store = RolloutStore.read(output, import_legacy=False)
+    settled = {logical_rollout_id(r): r for r in store.selected("success")}[logical_rollout_id(failures[0])]
+    assert settled["reward"] == 1.0 and settled["_ng_rejudged_failure_id"] == "judge-0"
+    assert due_judge_failures(output) == []
+
+
+async def test_a_rejudged_refusal_the_benchmark_excludes_settles_its_saved_judge_failure(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    trajectory = {
+        "task_id": "t",
+        "rollout_id": "0-0",
+        "model_calls": [],
+        "verifier_invocations": [
+            {"invocation_id": "old-verifier", "status": "failed", "failure_kind": "judge_failed"}
+        ],
+    }
+    fields = {"_ng_environment_server": "swe_together", "ng_trajectory": trajectory}
+    output, [failure] = _run(tmp_path, judge_failures=1, failure_fields=fields)
+    attempts = RolloutStore.read(output, import_legacy=False).manifest.next_attempt
+
+    async def post(*, server_name, url_path, json, **kwargs):
+        reply = MagicMock()
+        # The verify boundary records an unmeasured result's invocation as incomplete.
+        invocation = {"invocation_id": "new-verifier", "status": "incomplete"}
+        reply.verified = json | EXCLUDED | {"ng_verifier_invocations": [invocation]}
+        return reply
+
+    config = {
+        "agent": {"responses_api_agents": {"opencode_agent": {"resources_server": None}}},
+        "swe_together": {"environment_servers": {"swe_together": {"agent_server": {"name": "agent"}}}},
+    }
+    monkeypatch.setattr(
+        "nemo_gym.eval.rollout_reverification.setup_server_client",
+        lambda: MagicMock(global_config_dict=config, post=post),
+    )
+    monkeypatch.setattr("nemo_gym.eval.rollout_reverification.raise_for_status", AsyncMock())
+    monkeypatch.setattr(
+        "nemo_gym.eval.rollout_reverification.get_response_json", AsyncMock(side_effect=lambda reply: reply.verified)
+    )
+
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
+
+    store = RolloutStore.read(output, import_legacy=False)
+    settled = {logical_rollout_id(r): r for r in store.selected("success")}[logical_rollout_id(failure)]
+    assert accepted_evaluation_exclusion(settled).reason == "judge_refused"
+    assert settled["_ng_rejudged_failure_id"] == "judge-0" and "_ng_failure_class" not in settled
+    assert settled["ng_trajectory"]["verifier_invocations"][0]["status"] == "incomplete"
+    # Settled in place: no new attempt, and nothing left to judge.
+    assert store.manifest.next_attempt == attempts and store.manifest.pending_rejudge == {}
+    assert due_judge_failures(output) == []
 
 
 def _verifier(monkeypatch, reply) -> list[int]:
