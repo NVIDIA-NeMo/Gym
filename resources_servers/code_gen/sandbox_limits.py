@@ -7,6 +7,11 @@ import resource
 MEMORY_POLICY = "address-space-above-baseline-v1"
 
 
+def task_deadline_s(time_limit_s: float, num_tests: int) -> float:
+    """Each fresh process can spend one time limit initializing and one running its test."""
+    return (2 * time_limit_s + 1) * num_tests + 5
+
+
 def address_space_bytes() -> int:
     """This process's mapped address space: the total RLIMIT_AS is checked against (statm's first field)."""
     with open("/proc/self/statm") as statm:

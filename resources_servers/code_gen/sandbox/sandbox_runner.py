@@ -17,10 +17,11 @@
 
 Usage: ``python sandbox_runner.py REQUEST_JSON RESULT_JSON``
 
-Grades one candidate with ``check_correctness``, so the time,
-memory and process limits come from the harness itself rather than from the provider. A
-candidate failure is a normal result; the runner exits nonzero only when grading itself
-could not run, which the server treats as an infrastructure failure.
+Runs one candidate on its unit tests' inputs with ``run_tests`` and writes each test's outcome, its output or
+failure, for the server to grade: the request carries no expected outputs. Assertion tests are graded here with
+``check_assertions``. The time, memory and process limits come from the harnesses rather than from the provider.
+A candidate failure is a normal result; the runner exits nonzero only when the tests themselves could not run,
+which the server treats as an infrastructure failure.
 """
 
 import json
@@ -31,11 +32,11 @@ from pathlib import Path
 
 import numpy as np
 from assertion_harness.check import check_assertions
-from lcb_integration.correctness import check_correctness
+from lcb_integration.correctness import run_tests
 
 
 def _normalize_result_entry(entry: object) -> bool | int:
-    # run_test can append numpy scalars or one-element arrays (call-based `prediction == gt_out`).
+    # A candidate shares the assertion harness's process, so its result entries are checked here.
     if isinstance(entry, np.ndarray):
         entry = entry.item(0)
     if isinstance(entry, np.generic):
@@ -58,7 +59,7 @@ def _disable_core_dumps() -> None:
 
 def main(request_path: Path, result_path: Path) -> None:
     request = json.loads(request_path.read_text(encoding="utf-8"))
-    # The request holds every expected output, and candidates run in this directory with a real open().
+    # Candidates run in this directory with a real open(); an assertion request holds the tests.
     request_path.unlink()
     if request.get("format") == "assertions":
         result, metadata = check_assertions(
@@ -68,16 +69,17 @@ def main(request_path: Path, result_path: Path) -> None:
             memory_limit_mb=request["memory_limit_mb"],
             deadline_s=request["deadline_s"],
         )
+        payload = {"result": [_normalize_result_entry(entry) for entry in result], "metadata": metadata}
     else:
-        result, metadata = check_correctness(
-            request["sample"],
+        payload = run_tests(
             request["generation"],
+            request["inputs"],
+            request["fn_name"],
             timeout=request["timeout"],
             debug=request["debug"],
             memory_limit_mb=request.get("memory_limit_mb"),
             deadline_s=request.get("deadline_s"),
         )
-    payload = {"result": [_normalize_result_entry(entry) for entry in result], "metadata": metadata}
     # Publish atomically so the server never reads a partially written result.
     pending = result_path.with_name(result_path.name + ".pending")
     pending.write_text(json.dumps(payload, default=_jsonable_metadata), encoding="utf-8")

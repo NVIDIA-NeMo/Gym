@@ -13,12 +13,20 @@ from __future__ import annotations
 import sys
 
 import pytest
+from lcb_integration.correctness import run_tests
+from lcb_integration.grading import UnitTestRun, grade_outcomes
 from lcb_integration.testing_util import (
     Capturing,
-    grade_call_based,
     import_string,
     values_are_close,
 )
+
+
+def grade_call_based(code: str, all_inputs: list[str], all_outputs: list[str], fn_name: str, timeout: float):
+    """Run *code* on each input in its own process, then grade the returned values as the server does."""
+    run = UnitTestRun.model_validate(run_tests(code, all_inputs, fn_name, timeout=timeout))
+    in_outs = {"inputs": all_inputs, "outputs": all_outputs, "fn_name": fn_name}
+    return grade_outcomes(in_outs, run.outcomes, memory=run.memory)
 
 
 class TestStdoutCaptureSupportsBuffer:
