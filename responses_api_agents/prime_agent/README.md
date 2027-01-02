@@ -6,6 +6,13 @@ On the host path, Prime Agent must be on `PATH`. The adapter installs `prime_age
 the official installer on the first host request when the default command is missing; agent
 sessions install Prime Agent inside the task sandbox instead (see below).
 
+On hosts where the installer (`app.primeintellect.ai`) or release host
+(`pub-728493de92a943e2a9b2d17b4719f318.r2.dev`) is blocked by DNS or web filtering, preinstall
+the configured `prime_agent_version` binary onto `PATH` or at `~/.local/bin/prime-agent` before
+the first host request. The adapter detects and version-checks the existing binary and skips the
+remote installer. Alternatively, set `command` to an absolute path to a preinstalled binary (this
+skips both the remote installer and the `prime_agent_version` check).
+
 Set `policy_base_url`, `policy_api_key`, and `policy_model_name` in `env.yaml`.
 
 ```bash
