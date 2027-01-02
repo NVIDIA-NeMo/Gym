@@ -64,10 +64,27 @@ def test_compute_corpus_bleu_single_and_mixed_tokenizers():
     [
         ("Explanation... Rating: 4", (True, 4.0)),
         ("rating: 2.5", (False, 2.5)),
-        ("Rating: 9", (True, 5.0)),  # clamped to 5
+        ("Rating: 9", (False, 0.0)),  # off the 0-5 scale, so not a pass
+        ("Rating: 8/10", (False, 0.0)),  # a different scale, not 5/5
+        ("Rating: 4/5", (True, 4.0)),
+        ("Rating: **3**", (True, 3.0)),
+        ("At first Rating: 5, but on reflection Rating: 1", (False, 1.0)),
         ("Judgement: Yes", (True, 5.0)),
+        ("Judgement: [Yes]", (True, 5.0)),
         ("judgement: no", (False, 0.0)),
-        ("I think yes, it matches", (True, 5.0)),
+        ("Judgement: Yes. Rechecking the audio, Judgement: No", (False, 0.0)),
+        ("Rating: 5. Rechecking the audio, Judgement: No", (False, 0.0)),
+        ("Judgement: No. Rechecking the audio, Rating: 4", (True, 4.0)),
+        ("Rating: **4**/10", (False, 0.0)),  # off the scale after closing bold
+        ("Rating: 4/**10**", (False, 0.0)),  # a bold denominator is still read
+        ("Rating: 4/-10", (False, 0.0)),  # a negative scale is not 5
+        ("Rating: 4/ten", (False, 0.0)),  # an unreadable scale is not 5
+        ("Rating: 4 / 5", (True, 4.0)),  # spaced 5-point scale
+        ("Rating: 4/5e1", (False, 0.0)),  # the whole denominator is read
+        ("Rating: 4/5.", (True, 4.0)),  # a full stop after the scale
+        ("At first Rating: 5, but on reflection Rating: -1", (False, 0.0)),
+        ("Rating: __4__", (True, 4.0)),
+        ("I think yes, it matches", (False, 0.0)),  # no labelled verdict
         ("clearly no match", (False, 0.0)),
         ("unclear", (False, 0.0)),
     ],
