@@ -215,7 +215,8 @@ The skills path is resolved like `input_jsonl_fpath` (relative paths check the w
 - `turns_used` counts assistant messages, not tool calls.
 - Token usage covers every model call the CLI made, its subagents' included. Input counts the
   prompt cache's reads and writes, and `cached_tokens` is the cache reads, or null when no cache
-  count was reported; `reasoning_tokens` is null, since Anthropic reports none. A run that ends on
+  count was reported; `reasoning_tokens` is null, since Claude Code's totals state a zero where a call
+  reported no reasoning count. A run that ends on
   its own takes it from the result event's `modelUsage` (its `usage` covers the main conversation
   only). A run cut off at the timeout has no result event; it counts each call once by message id,
   from Claude Code's session transcripts and its stream: a call that finished counts its final
@@ -225,7 +226,8 @@ The skills path is resolved like `input_jsonl_fpath` (relative paths check the w
   it out of its transcripts (each compaction is one call over the whole context, about 0.5% of a
   long run's input).
 - With model-call capture, a sandbox activation and the agent's own `/run` take their usage from the
-  captured calls that their observations name. These are the calls of the assistant records and the
+  captured calls that their observations name, `reasoning_tokens` included where every one of those calls
+  reported a count. These are the calls of the assistant records and the
   summary calls of the compactions: the call whose answer is the persisted summary, and the requests
   for a summary whose answers Claude Code did not use. A run cut off at the timeout then counts its
   compactions too. The usage stays Claude Code's own count, and the observations hold the gap

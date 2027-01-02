@@ -273,6 +273,46 @@ def test_extract_token_stats_anthropic_cache_fold():
     assert stats["cache_creation_tokens"] == 30
 
 
+def test_extract_token_stats_anthropic_thinking_tokens():
+    from nemo_gym.trajectory.model_call_record import extract_token_stats
+
+    # Anthropic Messages names the reasoning part of the output ``output_tokens_details.thinking_tokens``.
+    usage = {"input_tokens": 100, "output_tokens": 50}
+    stats = extract_token_stats({**usage, "output_tokens_details": {"thinking_tokens": 30}})
+    assert (stats["tokens_out"], stats["tokens_reasoning"], stats["tokens_total"]) == (50, 30, 150)
+    # A reported zero is a count; a usage that reports none leaves the count unknown.
+    assert extract_token_stats({**usage, "output_tokens_details": {"thinking_tokens": 0}})["tokens_reasoning"] == 0
+    assert extract_token_stats(usage)["tokens_reasoning"] is None
+    assert extract_token_stats({**usage, "output_tokens_details": None})["tokens_reasoning"] is None
+
+
+def test_build_model_call_record_reads_thinking_tokens_of_a_messages_call():
+    exchange = {
+        "model_call_id": "call-1",
+        "dialect": "messages",
+        "request": {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]},
+        "response": {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "m",
+            "content": [
+                {"type": "thinking", "thinking": "ponder", "signature": ""},
+                {"type": "text", "text": "ok"},
+            ],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 100,
+                "cache_read_input_tokens": 20,
+                "output_tokens": 50,
+                "output_tokens_details": {"thinking_tokens": 30},
+            },
+        },
+    }
+    rec = build_model_call_record(exchange, call_index=0)
+    assert (rec.tokens_in, rec.tokens_out, rec.tokens_total, rec.tokens_reasoning) == (120, 50, 170, 30)
+
+
 def test_extract_token_stats_anthropic_fully_cached_zero_base():
     from nemo_gym.trajectory.model_call_record import extract_token_stats
 

@@ -93,6 +93,7 @@ from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.claude_code_agent.observability import (
     ClaudeCodeTranscripts,
     associate_claude_code_compaction_calls,
+    associate_claude_code_error_calls,
     captured_claude_code_usage,
     extract_claude_code_observations,
     read_transcripts,
@@ -804,7 +805,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             )
 
         input_tokens = run_metadata.get("input_tokens", 0)
-        # None when no cache count was reported; Anthropic reports no separate reasoning-token count.
+        # None when no cache count was reported.
         cached_tokens = run_metadata.get("cached_tokens")
         output_tokens = run_metadata.get("output_tokens", 0)
 
@@ -832,6 +833,9 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 input_tokens=input_tokens,
                 input_tokens_details=NeMoGymResponseInputTokensDetails(cached_tokens=cached_tokens),
                 output_tokens=output_tokens,
+                # Unknown here: Claude Code's totals state a zero where a call reported no reasoning count, which a
+                # consumer would read as measured. The usage reconciled against the model server's captured calls
+                # replaces this one and carries the count that those calls reported.
                 output_tokens_details=NeMoGymResponseOutputTokensDetails(reasoning_tokens=None),
                 total_tokens=input_tokens + output_tokens,
             ),
@@ -1252,6 +1256,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             )
             calls = [call for call in calls if call.model_ref == self.config.model_server]
             observations = associate_claude_code_compaction_calls(observations, calls)
+            associate_claude_code_error_calls(observations, calls)
             if response is not None:
                 usage = captured_claude_code_usage(observations, calls)
                 if usage is not None:

@@ -259,8 +259,10 @@ includes a gap to show the complete shape. The `gaps` field is omitted when ther
 ```
 
 `metrics.num_calls` is the number of captured calls. Token and latency totals include only values
-reported by the provider; a `null` value means unknown, not zero. For example, Anthropic does not
-report reasoning-token usage, so `tokens_reasoning` is `null` for that dialect.
+reported by the provider; a `null` value means unknown, not zero. For example, `tokens_reasoning` is
+`null` for a call whose usage reports no reasoning count. Gym reads the count from
+`output_tokens_details.reasoning_tokens` (Responses), `completion_tokens_details.reasoning_tokens`
+(Chat Completions) or `output_tokens_details.thinking_tokens` (Anthropic Messages).
 
 Each call's `tokens_in` is the whole prompt size. When the provider reports prompt caching, the call
 also carries `cached_tokens` (tokens read from the cache) and `cache_creation_tokens` (tokens written
