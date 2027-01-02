@@ -1,0 +1,3 @@
+# MolDraft benchmark (arXiv 2611.25041): 300 drawings, one attempt each, pass rate over 300.
+config_paths:
+  - resources_servers/moldraft/configs/moldraft.yaml
