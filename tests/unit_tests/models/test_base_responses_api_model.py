@@ -28,11 +28,17 @@ from pydantic import BaseModel, Field
 
 from nemo_gym.agents.base_responses_api_agent import SimpleResponsesAPIAgent
 from nemo_gym.client.server_client import ServerClient, apply_rollout_prefix, rollout_path_prefix
-from nemo_gym.config.global_config import NEMO_GYM_RESERVED_TOP_LEVEL_KEYS, ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
+from nemo_gym.config.global_config import (
+    NEMO_GYM_RESERVED_TOP_LEVEL_KEYS,
+    ROLLOUT_INDEX_KEY_NAME,
+    TASK_INDEX_KEY_NAME,
+    TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME,
+)
 from nemo_gym.core.episode_context import VERIFIER_INVOCATION_HEADER
 from nemo_gym.core.model_call_sampling import model_sampling_context
 from nemo_gym.core.responses_api_types import (
     NeMoGymChatCompletion,
+    NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
@@ -43,6 +49,7 @@ from nemo_gym.models.base_responses_api_model import (
     _orjson_dispatch_response,
     _request_messages,
 )
+from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
 from nemo_gym.models.model_call_capture import (
     CaptureStore,
     ModelCallCaptureConfig,
@@ -717,7 +724,7 @@ def test_invalid_request_body_does_not_drop_capture(tmp_path, request_bytes):
 
 def test_capture_drops_token_metadata_that_history_resends(tmp_path):
     """litellm-based harnesses re-send each answer's token metadata in ``provider_specific_fields``.
-    The capture keeps it once, in the answer's own response."""
+    The capture keeps it once, in the answer's own response, and at the top level only on the last message."""
     token_metadata = {"prompt_token_ids": [1, 2], "generation_token_ids": [3], "generation_log_probs": [-0.5]}
     answer = {"role": "assistant", "content": "done", **token_metadata}
     received = []
@@ -734,9 +741,10 @@ def test_capture_drops_token_metadata_that_history_resends(tmp_path):
         "content": "ls",
         "provider_specific_fields": {**token_metadata, "routed_experts": None, "refusal": None},
     }
-    # The training message form carries token metadata the model server reads, so it stays.
+    # The model server reads at most the last top-level copy, as the next prompt's prefix, so only that one stays.
+    earlier = {"role": "assistant", "content": "cd /", **token_metadata}
     training = {"role": "assistant", "content": "pwd", **token_metadata}
-    request = {"model": "m", "messages": [{"role": "user", "content": "go"}, resent, training]}
+    request = {"model": "m", "messages": [{"role": "user", "content": "go"}, earlier, resent, training]}
     assert TestClient(app).post("/ng-rollout/resent/v1/chat/completions", json=request).status_code == 200
 
     assert received == [request]
@@ -745,11 +753,185 @@ def test_capture_drops_token_metadata_that_history_resends(tmp_path):
         "model": "m",
         "messages": [
             {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "cd /"},
             {"role": "assistant", "content": "ls", "provider_specific_fields": {"refusal": None}},
             training,
         ],
     }
     assert exchange["response"]["choices"][0]["message"] == answer
+
+
+def test_capture_keeps_only_the_last_resent_token_metadata_on_the_responses_route(tmp_path):
+    """A Responses harness re-sends earlier output items with their token metadata at the top level.
+    The model server reads at most the last of these, so the capture keeps only that one."""
+
+    def function_call(call: int) -> dict:
+        return {
+            "type": "function_call",
+            "call_id": f"call_{call}",
+            "name": "bash",
+            "arguments": "{}",
+            "prompt_token_ids": [call],
+            "generation_token_ids": [call + 1],
+            "generation_log_probs": [-0.5],
+            "routed_experts": None,
+        }
+
+    answer = {**function_call(3), "id": "fc_3"}
+    received = []
+    app = FastAPI()
+
+    @app.post("/v1/responses")
+    async def _responses(body: dict = Body()) -> dict:
+        received.append(body)
+        return {"id": "resp-3", "object": "response", "output": [answer]}
+
+    _install_capture(app, tmp_path)
+    history = [
+        {"role": "user", "content": "go"},
+        function_call(1),
+        {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+        function_call(2),
+        {"type": "function_call_output", "call_id": "call_2", "output": "ok"},
+    ]
+    request = {"model": "m", "input": history}
+    assert TestClient(app).post("/ng-rollout/responses/v1/responses", json=request).status_code == 200
+
+    assert received == [request]
+    [exchange] = CaptureStore(tmp_path).read("responses")
+    first = {"type": "function_call", "call_id": "call_1", "name": "bash", "arguments": "{}"}
+    assert exchange["request"] == {"model": "m", "input": [history[0], first, *history[2:]]}
+    assert exchange["response"]["output"] == [answer]
+
+
+def _chat_prefix_token_ids(request: dict) -> list[int] | None:
+    """The prefix the model server derives for a Responses request it converts to chat: the last echoed turn."""
+    converter = ChatCompletionsConverter(return_token_id_information=True)
+    params = NeMoGymResponseCreateParamsNonStreaming.model_validate(request)
+    chat = converter.responses_to_chat_completion_create_params(params).model_dump(exclude_none=True)
+    for message in reversed(chat["messages"]):
+        if "prompt_token_ids" in message:
+            return message["prompt_token_ids"] + message["generation_token_ids"]
+    return None
+
+
+def test_capture_keeps_the_token_metadata_the_prefix_comes_from(tmp_path):
+    """The chat conversion takes the prefix from the last assistant item and drops a trailing user message's tokens.
+    The capture drops only earlier assistant copies, so the stored request converts to the same prefix."""
+
+    def tokens(prompt: list[int]) -> dict:
+        return {"prompt_token_ids": prompt, "generation_token_ids": [prompt[-1] + 1], "generation_log_probs": [-0.5]}
+
+    app = FastAPI()
+
+    @app.post("/v1/responses")
+    async def _responses(body: dict = Body()) -> dict:
+        return {"id": "resp-2", "object": "response", "output": []}
+
+    _install_capture(app, tmp_path)
+    history = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "one", **tokens([1])},
+        {"role": "user", "content": "more"},
+        {"role": "assistant", "content": "two", **tokens([1, 2, 3])},
+        {"role": "user", "content": "again", **tokens([9])},
+    ]
+    request = {"model": "m", "input": history}
+    assert TestClient(app).post("/ng-rollout/prefix/v1/responses", json=request).status_code == 200
+
+    [exchange] = CaptureStore(tmp_path).read("prefix")
+    assert exchange["request"]["input"] == [history[0], {"role": "assistant", "content": "one"}, *history[2:]]
+    assert _chat_prefix_token_ids(exchange["request"]) == _chat_prefix_token_ids(request) == [1, 2, 3, 4]
+
+
+def test_capture_keeps_the_top_level_token_metadata_of_a_rejected_request(tmp_path):
+    """Replaying the stored request of a call that validation rejected reproduces the same error."""
+    app = FastAPI()
+
+    @app.post("/v1/chat/completions")
+    async def _chat(body: NeMoGymChatCompletionCreateParamsNonStreaming = Body()) -> dict:
+        raise AssertionError("validation rejects every request this test sends")
+
+    _install_capture(app, tmp_path)
+    complete = {"prompt_token_ids": [1, 2], "generation_token_ids": [3], "generation_log_probs": [-0.5]}
+    request = {
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "cd /", "prompt_token_ids": [1]},
+            {"role": "assistant", "content": "pwd", **complete},
+        ],
+    }
+    client = TestClient(app)
+    rejected = client.post("/ng-rollout/rejected/v1/chat/completions", json=request)
+    assert rejected.status_code == 422
+    assert "missing: generation_log_probs, generation_token_ids" in rejected.text
+
+    [exchange] = CaptureStore(tmp_path).read("rejected")
+    assert exchange["request"] == request
+    replayed = client.post("/ng-rollout/replayed/v1/chat/completions", json=exchange["request"])
+    assert (replayed.status_code, replayed.json()) == (422, rejected.json())
+
+
+def test_capture_keeps_the_top_level_token_metadata_of_a_streamed_request(tmp_path):
+    """The streaming routes clean a request's history up before converting it, so a streamed call keeps its copies."""
+    from fastapi.responses import StreamingResponse
+
+    response = {"id": "resp_1", "object": "response", "status": "completed", "output": []}
+    app = FastAPI()
+
+    @app.post("/v1/responses")
+    async def _stream(body: dict = Body()) -> StreamingResponse:
+        completed = _sse("response.completed", {"type": "response.completed", "response": response})
+        return StreamingResponse(iter([completed]), media_type="text/event-stream")
+
+    _install_capture(app, tmp_path)
+    tokens = {"prompt_token_ids": [1], "generation_token_ids": [2], "generation_log_probs": [-0.5]}
+    # The cleanup drops the call without a name, so the prefix comes from the assistant message before it.
+    history = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "one", **tokens},
+        {"type": "function_call", "call_id": "call_1", "arguments": "{}", **tokens},
+    ]
+    request = {"model": "m", "stream": True, "input": history}
+    assert TestClient(app).post("/ng-rollout/streamed/v1/responses", json=request).status_code == 200
+
+    [exchange] = CaptureStore(tmp_path).read("streamed")
+    assert exchange["error_category"] is None
+    assert exchange["request"] == request
+
+
+def test_token_ids_in_all_trajectory_fields_does_not_restore_captured_request_copies(tmp_path):
+    """The option keeps token metadata in stored rollouts. The capture still leaves the earlier request copies out."""
+
+    class EchoModel(SimpleResponsesAPIModel):
+        async def chat_completions(self, request, body):
+            raise NotImplementedError
+
+        async def responses(self, body):
+            return {"id": "response-1", "output": []}
+
+    config = BaseResponsesAPIModelConfig(host="localhost", port=8000, entrypoint="app.py", name="policy")
+    server_client = MagicMock(spec=ServerClient)
+    server_client.global_config_dict = {
+        "observability_enabled": True,
+        "model_call_capture_dir": str(tmp_path),
+        TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME: True,
+    }
+    server_client.assistant_message_header.return_value = None
+    app = EchoModel(config=config, server_client=server_client).setup_webserver()
+
+    tokens = {"prompt_token_ids": [1], "generation_token_ids": [2], "generation_log_probs": [-0.5]}
+    history = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "one", **tokens},
+        {"role": "user", "content": "more"},
+        {"role": "assistant", "content": "two", **tokens},
+    ]
+    assert TestClient(app).post("/ng-rollout/all-fields/v1/responses", json={"input": history}).status_code == 200
+
+    [record] = read_model_call_records(CaptureStore(tmp_path), "all-fields")
+    assert record.request["input"] == [history[0], {"role": "assistant", "content": "one"}, *history[2:]]
 
 
 def test_per_rollout_url_prefix_correlates_and_is_openai_compatible(tmp_path):
