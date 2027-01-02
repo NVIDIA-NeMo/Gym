@@ -515,6 +515,16 @@ async def test_a_timeout_and_a_lost_connection_are_tried_again():
     assert client.post.await_count == 3
 
 
+async def test_a_reply_cut_off_mid_body_is_tried_again():
+    from aiohttp import ClientPayloadError
+
+    cut_off = _http_reply(200)
+    cut_off.read.side_effect = ClientPayloadError("Response payload is not completed")
+    client = _judge(cut_off, _http_reply(200, b'{"verdict": "CORRECT"}'))
+    assert (await _call(client)).verdict == "CORRECT"
+    assert client.post.await_count == 2
+
+
 async def test_an_unparseable_reply_is_not_tried_again():
     client = _judge(_http_reply(200, b'{"no": "verdict"}'), _http_reply(200, b'{"verdict": "CORRECT"}'))
     with pytest.raises(NgFailureEvent, match="ValidationError"):
