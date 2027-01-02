@@ -20,6 +20,7 @@ import pickle
 import shutil
 import signal
 import sys
+import threading
 import time
 import warnings
 import weakref
@@ -18905,6 +18906,25 @@ async def test_run_status_is_written_without_a_manifest_and_recovers_on_resume(
     assert member["failures_by_class"] == {}
 
 
+@pytest.mark.parametrize(
+    "status",
+    [None, {"schema_version": "1", "tracking": "disabled", "reason": "ConfigError", "members": {}}],
+    ids=["no-status", "disabled-status"],
+)
+def test_recounting_run_status_leaves_a_run_without_live_status_alone(tmp_path: Path, status) -> None:
+    """A run that kept no status gets none, and a disabled one keeps the reason it was disabled."""
+    from nemo_gym.rollouts.rollout_collection import refresh_run_status
+
+    output = tmp_path / "rollouts.jsonl"
+    status_fpath = tmp_path / "rollouts_batch_status.json"
+    if status is not None:
+        status_fpath.write_bytes(orjson.dumps(status))
+
+    refresh_run_status(output)
+
+    assert (orjson.loads(status_fpath.read_bytes()) if status_fpath.exists() else None) == status
+
+
 async def test_run_status_ends_current_when_a_step_after_collection_fails(tmp_path, empty_global_config, monkeypatch):
     """Results persisted inside the write throttle reach the status file even when aggregation fails afterwards."""
     import nemo_gym.rollouts.batch_status as batch_status
@@ -19151,6 +19171,28 @@ class TestRunStatusFiles:
         assert "Could not update the run status" in caplog.text
         second = orjson.loads((tmp_path / "rollouts-rs1_batch_status.json").read_bytes())
         assert second["members"]["a"]["aggregation_status"] == "error"
+
+    def test_aggregation_skips_a_status_a_stalled_writer_keeps_locked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The status is best-effort, so aggregation stops waiting for a stalled writer and leaves the status as is."""
+        shard = tmp_path / "rollouts-rs0.jsonl"
+        status_fpath = tmp_path / "rollouts-rs0_batch_status.json"
+        status_fpath.write_bytes(orjson.dumps({"tracking": "enabled", "members": {"a": {"aggregation_status": "x"}}}))
+        before = status_fpath.read_bytes()
+        monkeypatch.setattr(nemo_gym.rollouts.batch_status, "RUN_STATUS_LOCK_TIMEOUT_SECONDS", 0.3)
+        aggregating = threading.Thread(
+            target=nemo_gym.rollouts.rollout_collection._refresh_shard_status_aggregation, args=([str(shard)], None)
+        )
+
+        with nemo_gym.rollouts.batch_status.run_status_lock(status_fpath):
+            aggregating.start()
+            aggregating.join(timeout=10)
+            stalled = aggregating.is_alive()
+        aggregating.join(timeout=10)
+
+        assert not stalled
+        assert status_fpath.read_bytes() == before
 
 
 async def test_run_status_keeps_results_persisted_inside_the_throttle_when_the_run_fails(
