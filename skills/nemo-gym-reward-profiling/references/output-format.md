@@ -42,6 +42,7 @@ A task with no measured rollout:
 - `mean/reward`, `median/reward`, `min/reward`, `max/reward`, `std/reward`: over all measured rollouts of the agent, each rollout counted once. Tasks with more measured repeats weigh more.
 - `mean_across_repeats/mean/reward` and its `median_`, `std_`, `se_`, `min_`, `max_`, `ci_low_95_` and `ci_high_95_` variants: statistics of the per-repeat mean reward, each repeat counted once. Read the key from the outside in: `se_across_repeats/mean/reward` is the standard error, across repeats, of each repeat's mean reward. `mean_across_repeats/mean/reward` equals `mean/reward` when every repeat has the same number of measured rollouts.
 - `coverage/measured_rollouts`, `coverage/masked_rollouts`, `coverage/measured_tasks`, `coverage/fully_masked_tasks`: present only when the environment masked some results, and counted only for rows that name an agent. Masked results are saved but are not measurements: they are left out of every statistic and every per-task count, while the completion line that `gym eval profile` prints still counts them.
+- `coverage/planned_rollouts`, `coverage/saved_rollouts`, `coverage/missing_rollouts`: present only when some of the agent's planned rollouts were not saved. An agent with no saved rollout still gets an entry, holding only `agent_ref` and these three keys.
 
 ## Per-repeat entries: `<stem>_repeat_level_metrics.json`
 
