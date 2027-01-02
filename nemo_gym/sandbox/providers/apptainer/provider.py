@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
+import anyio
+
 from nemo_gym.core.run_session_secrets import without_run_session_secrets
 from nemo_gym.sandbox.providers.base import (
     SandboxCapabilities,
@@ -33,8 +35,8 @@ from nemo_gym.sandbox.providers.base import (
     SandboxSpec,
     SandboxStatus,
 )
+from nemo_gym.sandbox.providers.utils import REAP_TIMEOUT_S, kill_cancelled_command
 from nemo_gym.sandbox.providers.utils import coerce_config as _coerce_config
-from nemo_gym.sandbox.providers.utils import kill_cancelled_command
 from nemo_gym.sandbox.providers.utils import path_under_mount as _path_under_mount
 from nemo_gym.sandbox.providers.utils import remove_writable_tree as _remove_writable_tree
 
@@ -289,6 +291,22 @@ def _serialize_env_file(env: Mapping[str, str]) -> bytes:
             raise ValueError("Apptainer environment variable values must be UTF-8 encodable") from None
         assignments.append(f"{key}={shlex.quote(value)}")
     return ("\n".join(assignments) + "\n").encode("utf-8") if assignments else b""
+
+
+def _replace_file_script(source: str, partial: str, target: str) -> str:
+    """Shell script that copies ``source`` to ``partial``, beside ``target``, and renames the finished copy into place.
+
+    Without ``--contain``, sandboxes on one host share its ``/tmp``. Two that upload the same file would otherwise
+    race to create it, and one could read the file while the other rewrites it. An overwritten file keeps its mode.
+    A plain ``cp`` still handles a symbolic link, a directory, and a file that cannot be renamed over, such as a
+    bind-mounted one.
+    """
+    source, partial, target = shlex.quote(source), shlex.quote(partial), shlex.quote(target)
+    return (
+        f"if [ ! -L {target} ] && {{ [ -f {target} ] || [ ! -e {target} ]; }} && "
+        f"{{ [ ! -e {target} ] || cp -p {target} {partial}; }} && cp {source} {partial} && mv -f {partial} {target}; "
+        f"then :; else rm -f {partial}; cp {source} {target}; fi"
+    )
 
 
 @contextlib.contextmanager
@@ -759,7 +777,7 @@ class ApptainerProvider:
 
         Fast path (target under the bind mount): write directly to the host side
         of the shared folder. Fallback (arbitrary path): stage into the shared
-        folder, then cp inside the container.
+        folder, then copy and rename into place inside the container.
         """
         inst = handle.raw
 
@@ -776,10 +794,21 @@ class ApptainerProvider:
         try:
             container_tmp = f"{inst.mount_point.rstrip('/')}/{tmp_name}"
             parent = posixpath.dirname(target_path)
-            script = f"mkdir -p {shlex.quote(parent)} && cp {shlex.quote(container_tmp)} {shlex.quote(target_path)}"
-            result = await self.exec(handle, script, user="root")
-            if result.return_code != 0:
-                raise RuntimeError(f"apptainer upload to {target_path!r} failed: {result.stderr}")
+            partial = f"{target_path}.{tmp_name}"
+            script = f"mkdir -p {shlex.quote(parent)} && {_replace_file_script(container_tmp, partial, target_path)}"
+            try:
+                result = await self.exec(handle, script, user="root")
+                if result.return_code != 0:
+                    raise RuntimeError(f"apptainer upload to {target_path!r} failed: {result.stderr}")
+            except BaseException:
+                # A cancellation or a timeout kills the shell before it can remove its own partial copy.
+                with (
+                    anyio.CancelScope(shield=True),
+                    anyio.move_on_after(REAP_TIMEOUT_S),
+                    contextlib.suppress(Exception),
+                ):
+                    await self.exec(handle, f"rm -f {shlex.quote(partial)}", user="root")
+                raise
         finally:
             host_tmp.unlink(missing_ok=True)
 

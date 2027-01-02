@@ -17,6 +17,9 @@ import json
 import shlex
 import shutil
 import socket
+import tempfile
+import time
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 from unittest.mock import AsyncMock
@@ -845,6 +848,129 @@ async def test_upload_fallback_error(fake_binary: str, monkeypatch: pytest.Monke
     src.write_bytes(b"payload")
     with pytest.raises(RuntimeError, match="upload"):
         await provider.upload_file(handle, src, "/etc/app.conf")
+    assert list(staging.iterdir()) == []
+
+
+@pytest.fixture
+def upload_outside_mount(fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Upload from a sandbox of its own to a path outside its mount, running the provider's script with ``sh``."""
+    provider = apptainer_provider.ApptainerProvider()
+
+    start_at = 0.0
+
+    async def run_script(h: SandboxHandle, command: str, *, user: Any = None, **_: Any) -> SandboxExecResult:
+        # Every shell of one round is up before the first copy, so that the copies overlap.
+        wait = f"while [ $(date +%s%N) -lt {int(start_at * 1e9)} ]; do :; done; "
+        done = await anyio.run_process(["sh", "-c", wait + command], check=False)
+        return SandboxExecResult(stdout="", stderr=done.stderr.decode(), return_code=done.returncode)
+
+    monkeypatch.setattr(provider, "exec", run_script)
+
+    async def upload(payload: bytes, target: Path, *, at: float = 0.0) -> None:
+        nonlocal start_at
+        start_at = at
+        staging = Path(tempfile.mkdtemp(dir=tmp_path))
+        source = staging / "source"
+        source.write_bytes(payload)
+        await provider.upload_file(_make_handle(staging, mount=str(staging)), source, str(target))
+
+    return upload
+
+
+@requires_sh
+async def test_sandboxes_sharing_a_folder_can_upload_the_same_file_at_once(upload_outside_mount, tmp_path) -> None:
+    payload = b"x" * 200_000
+    for attempt in range(10):
+        target = tmp_path / "shared" / str(attempt) / "runner.py"
+        upload = partial(upload_outside_mount, payload, target, at=time.time() + 0.1)
+        async with anyio.create_task_group() as group:
+            for _ in range(16):
+                group.start_soon(upload)
+        assert target.read_bytes() == payload
+        assert [path.name for path in target.parent.iterdir()] == ["runner.py"]
+
+
+@requires_sh
+async def test_upload_never_changes_a_file_that_is_being_read(upload_outside_mount, tmp_path) -> None:
+    target = tmp_path / "shared" / "runner.py"
+    await upload_outside_mount(b"first version", target)
+    target.chmod(0o750)
+    with target.open("rb") as reader:
+        await upload_outside_mount(b"second", target)
+        assert reader.read() == b"first version"
+    assert target.read_bytes() == b"second"
+    assert target.stat().st_mode & 0o777 == 0o750
+
+
+@requires_sh
+async def test_upload_to_a_symbolic_link_writes_the_linked_file(upload_outside_mount, tmp_path) -> None:
+    linked, link = tmp_path / "linked.txt", tmp_path / "link.txt"
+    linked.write_bytes(b"old")
+    link.symlink_to(linked)
+    await upload_outside_mount(b"new", link)
+    assert link.is_symlink()
+    assert linked.read_bytes() == b"new"
+
+
+@requires_sh
+async def test_upload_falls_back_to_cp_when_the_file_cannot_be_renamed_over(
+    upload_outside_mount, monkeypatch, tmp_path
+) -> None:
+    # Renaming over a bind-mounted file such as /etc/hosts fails with EBUSY.
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "mv").write_text("#!/bin/sh\necho 'mv: Device or resource busy' >&2\nexit 1\n")
+    (tools / "mv").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools), prepend=":")
+    target = tmp_path / "etc" / "hosts"
+    target.parent.mkdir()
+    target.write_bytes(b"old")
+    await upload_outside_mount(b"new", target)
+    assert target.read_bytes() == b"new"
+    assert [path.name for path in target.parent.iterdir()] == ["hosts"]
+
+
+@requires_sh
+@pytest.mark.parametrize("ended_by", ["cancellation", "timeout"])
+async def test_upload_killed_while_copying_leaves_no_partial_copy(
+    fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ended_by: str
+) -> None:
+    tools, staging, shared = tmp_path / "bin", tmp_path / "staging", tmp_path / "shared"
+    for folder in (tools, staging, shared):
+        folder.mkdir()
+    partial_seen = tmp_path / "partial-seen"
+    # Runs the command that follows the instance name, as `apptainer exec` does.
+    (tools / "apptainer").write_text(
+        '#!/bin/sh\nwhile case "$1" in instance://*) false;; esac; do shift; done\nshift\nexec "$@"\n'
+    )
+    # A copy that has written the partial file and is still running when the upload ends.
+    (tools / "cp").write_text(
+        f'#!/bin/sh\nfor last; do :; done\necho part > "$last"\nls {shared} > {partial_seen}\nsleep 60\n'
+    )
+    for tool in tools.iterdir():
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools), prepend=":")
+    provider = apptainer_provider.ApptainerProvider(exec={"default_timeout_s": 1 if ended_by == "timeout" else 30})
+    monkeypatch.setattr(provider, "_binary", str(tools / "apptainer"))
+    source = tmp_path / "source"
+    source.write_bytes(b"payload")
+    upload = partial(
+        provider.upload_file, _make_handle(staging, mount=str(staging)), source, str(shared / "runner.py")
+    )
+
+    if ended_by == "timeout":
+        with pytest.raises(RuntimeError, match="timed out"):
+            await upload()
+    else:
+        with anyio.fail_after(20):
+            async with anyio.create_task_group() as group:
+                group.start_soon(upload)
+                while not (partial_seen.exists() and partial_seen.read_text()):
+                    await anyio.sleep(0.01)
+                group.cancel_scope.cancel()
+
+    assert partial_seen.read_text().startswith("runner.py.")
+    assert list(shared.iterdir()) == []
     assert list(staging.iterdir()) == []
 
 
