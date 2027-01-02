@@ -569,6 +569,7 @@ class TavilySearchAIOHTTPClient(BaseModel):
             "data": content,
             "timeout": ClientTimeout(total=self.request_timeout_seconds),
             "_max_connection_retries": _PROVIDER_MAX_ATTEMPTS,
+            "_read_body": True,  # a reply cut off mid-body is sent again within that limit
         }
 
         max_num_tries = _PROVIDER_MAX_ATTEMPTS
@@ -650,6 +651,7 @@ class ExaAIOHTTPClient(BaseModel):
             "data": json.dumps(body),
             "timeout": ClientTimeout(total=self.request_timeout_seconds),
             "_max_connection_retries": _PROVIDER_MAX_ATTEMPTS,
+            "_read_body": True,  # a reply cut off mid-body is sent again within that limit
         }
 
         max_num_tries = _PROVIDER_MAX_ATTEMPTS

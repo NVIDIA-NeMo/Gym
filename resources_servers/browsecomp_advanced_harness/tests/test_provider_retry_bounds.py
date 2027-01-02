@@ -10,10 +10,11 @@ Every attempt also carries a total timeout and a cap on connection-error retries
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from aiohttp import ClientTimeout
+from aiohttp import ClientPayloadError, ClientSession, ClientTimeout, web
+from aiohttp.test_utils import TestServer
 
 import resources_servers.browsecomp_advanced_harness.app as app_module
 from nemo_gym.client import ServerClient
@@ -139,6 +140,55 @@ class TestProviderRetryBounds:
         kwargs = fake_request.await_args.kwargs
         assert kwargs["timeout"] == ClientTimeout(total=45.0)
         assert kwargs["_max_connection_retries"] == 3
+
+
+@pytest.fixture
+async def cut_replies():
+    """A real HTTP provider that cuts off its first ``cuts`` replies in the middle of a chunked body."""
+    state = SimpleNamespace(cuts=0, requests=0, url="")
+
+    async def reply(request: web.Request) -> web.StreamResponse:
+        state.requests += 1
+        await request.read()
+        if state.requests > state.cuts:
+            return web.json_response({"results": [{"url": "https://example.com"}]})
+        response = web.StreamResponse(headers={"Content-Type": "application/json"})
+        response.enable_chunked_encoding()
+        await response.prepare(request)
+        await response.write(b'{"results": [')
+        request.transport.close()
+        return response
+
+    server_app = web.Application()
+    server_app.router.add_post("/search", reply)
+    async with TestServer(server_app) as server:
+        state.url = str(server.make_url("")).rstrip("/")
+        async with ClientSession() as session:
+            with patch("nemo_gym.client.http_client.get_global_aiohttp_client", return_value=session):
+                yield state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("make_client", "call"), CLIENTS)
+class TestReplyCutOffMidBody:
+    async def test_it_is_requested_again(self, cut_replies, make_client, call) -> None:
+        cut_replies.cuts = 2
+        client = make_client().model_copy(update={"base_url": cut_replies.url})
+
+        reply = await call(client)
+
+        data = reply if isinstance(reply, dict) else reply.json()
+        assert data == {"results": [{"url": "https://example.com"}]}
+        assert cut_replies.requests == 3
+
+    async def test_the_third_cut_reply_ends_the_call(self, cut_replies, make_client, call) -> None:
+        cut_replies.cuts = 10
+        client = make_client().model_copy(update={"base_url": cut_replies.url})
+
+        with pytest.raises(ClientPayloadError):
+            await call(client)
+
+        assert cut_replies.requests == 3
 
 
 _EXCLUDE_DOMAINS_FILE = str(Path(__file__).parent / "dummy_exclude_domains_file.json")
