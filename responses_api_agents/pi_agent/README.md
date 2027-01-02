@@ -340,7 +340,9 @@ the adapter copies back (`events_exclude`). Pi's raw stdout in the session direc
 ## Results and limits
 
 Responses retain thinking text, tool calls/results, and Pi-reported usage, including cached
-input tokens and the summary call of each compaction, which Pi reports when the compaction ends. Model limits and
+input tokens and the summary call of each compaction, which Pi reports when the compaction ends. Pi splits each
+call's prompt into uncached input, cache reads and cache writes; input tokens count all three, and cached input
+tokens count the cache reads. Model limits and
 timeouts preserve gradable partial work after successful agent close. Such a run is returned `incomplete` with the
 limit as its cause in `metadata.ng_agent_outcome`: `agent_timeout` when `timeout` stopped a run that was still
 working, `model_output_limit` when a length stop reaches the effective output cap, or `model_context_limit` for

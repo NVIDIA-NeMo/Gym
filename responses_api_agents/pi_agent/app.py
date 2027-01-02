@@ -308,14 +308,15 @@ def _compaction_usage(event: Mapping[str, Any]) -> dict[str, int]:
 
     A compaction that an extension supplied, that failed, or that was aborted reports none, which counts as zero. A
     summary call the backend served without cache details reports a zero ``cacheRead``, which leaves the cached
-    tokens of the run's other calls as they are.
+    tokens of the run's other calls as they are. The usage is the summary call's own, so its prompt is split like
+    any call's: uncached ``input``, ``cacheRead`` and ``cacheWrite``.
     """
     result = event.get("result")
     usage = result.get("usage") if isinstance(result, Mapping) else None
     usage = usage if isinstance(usage, Mapping) else {}
     return {
         key: value if type(value := usage.get(key)) is int and value > 0 else 0
-        for key in ("input", "output", "cacheRead")
+        for key in ("input", "output", "cacheRead", "cacheWrite")
     }
 
 
@@ -342,7 +343,7 @@ def parse_pi_events(stdout: str | bytes) -> tuple[list[Any], dict[str, int | Non
         if event.get("type") == "compaction_end":
             # Pi makes a compaction's summary call outside any assistant message and reports its usage here.
             usage = _compaction_usage(event)
-            input_tokens += usage["input"] + usage["cacheRead"]
+            input_tokens += usage["input"] + usage["cacheRead"] + usage["cacheWrite"]
             output_tokens += usage["output"]
             if cache_measured and usage["cacheRead"]:
                 cached_tokens = (cached_tokens or 0) + usage["cacheRead"]
@@ -363,8 +364,11 @@ def parse_pi_events(stdout: str | bytes) -> tuple[list[Any], dict[str, int | Non
                 usage = {}
             cache_read = usage.get("cacheRead")
             input_tokens += int(usage.get("input") or 0)
-            if type(cache_read) is int and cache_read >= 0:
-                input_tokens += cache_read
+            # Pi splits a call's prompt into uncached `input`, cache reads and cache writes (its Chat Completions
+            # parser subtracts both cache counts from prompt_tokens), so the prompt tokens are all three.
+            for cache_count in (cache_read, usage.get("cacheWrite")):
+                if type(cache_count) is int and cache_count >= 0:
+                    input_tokens += cache_count
             # Pi also emits zero when backend cache details are absent; zero has no measured provenance.
             if type(cache_read) is not int or cache_read <= 0:
                 cache_measured = False
