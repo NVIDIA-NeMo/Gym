@@ -310,9 +310,9 @@ class AsyncSandboxCompose:
                 not isinstance(entry, Mapping) or set(entry) != {"source", "target"} for entry in uploads
             ):
                 raise ValueError(f"Service {name!r}: x-sandbox.uploads requires a list of source/target mappings")
-            if uploads and self.upload_root is None:
-                raise ValueError(f"Service {name!r}: x-sandbox.uploads need an upload_root to read sources from")
             for entry in uploads:
+                if self.upload_root is None:
+                    raise ValueError(f"Service {name!r}: x-sandbox.uploads need an upload_root to read sources from")
                 source, target = entry["source"], entry["target"]
                 if not isinstance(source, str) or not Path(source).exists():
                     raise ValueError(f"Service {name!r}: upload source {source!r} does not exist")
@@ -567,11 +567,17 @@ class AsyncSandboxCompose:
         mounts that provider's storage, so its directories are made and cleaned there."""
         helper = self._volume_helpers.get(id(provider))
         if helper is None:
+            # timeout_s bounds startup only. Every helper removes its volumes after the whole group stops,
+            # so keep the cleanup margin beyond the longest explicit service lifetime, across providers.
+            lifetime_s = self.timeout_s
+            for name, spec in self.service_specs.items():
+                if name in self._plans and spec.ttl_s is not None:
+                    lifetime_s = max(lifetime_s, spec.ttl_s)
             helper = AsyncSandbox(
                 provider,
                 SandboxSpec(
                     image=self.volume_init_image,
-                    ttl_s=self.timeout_s + 3600,
+                    ttl_s=lifetime_s + 3600,
                     entrypoint=["sh", "-c", "while :; do sleep 3600; done"],
                     metadata={**provider.shared_volume_metadata(), PLACEMENT_GROUP_KEY: self.placement_group},
                     provider_options=provider.shared_volume_options(None, root),
