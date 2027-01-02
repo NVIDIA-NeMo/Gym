@@ -54,7 +54,9 @@ When `spec.image` is unset, the gateway's configured default image is used
 | `metadata` | gateway sandbox labels (values are sanitized client-side so the gateway never rejects them: invalid characters become `_`, at most 63 characters; keys pass through, and the gateway rejects an invalid key with `INVALID_ARGUMENT`) |
 | `workdir` | default `workdir` for every exec (no create-time equivalent) |
 | `resources.gpu` | `ResourceRequirements.gpu.count` |
-| `resources.cpu/memory_mib/disk_gib/gpu_type` | not mapped by this provider; OpenShell exposes driver-specific limits through `SandboxTemplate.resources` — pass `provider_options.template_resources` (a warning notes the redirection) |
+| `resources.cpu` | `SandboxTemplate.resources.limits.cpu`, in cores |
+| `resources.memory_mib` | `SandboxTemplate.resources.limits.memory`, as `<value>Mi` |
+| `resources.disk_gib/gpu_type` | not mapped by this provider: OpenShell has no portable field for them (logs a warning) |
 | `ttl_s` | not enforced (sandboxes live until `close()`); logs a warning |
 | `entrypoint` | unsupported; raises (the OpenShell supervisor owns the entrypoint) |
 | `provider_options.providers` | OpenShell credential-provider names attached to the sandbox |
@@ -64,6 +66,11 @@ When `spec.image` is unset, the gateway's configured default image is used
 
 Unknown `provider_options` keys raise `ValueError`; wrong-typed values raise `TypeError`.
 
+- The gateway's Docker, Podman and Kubernetes drivers enforce the CPU and memory limits. The microVM driver ignores
+  them and sizes sandboxes from its own configuration.
+- On Kubernetes the limits also become the pod's requests, unless `template_resources.requests` sets them. They take
+  precedence over the resources in `driver_config.kubernetes.containers.agent`.
+- Setting the same limit in `resources` and in `provider_options.template_resources.limits` raises `ValueError`.
 - `exec(user=...)` is ignored with a warning: the OpenShell exec API has no user field, so
   commands run as the sandbox's default user (non-root in the default sandbox image).
 - The SDK has no file-transfer API. `upload_file` streams bytes through exec stdin

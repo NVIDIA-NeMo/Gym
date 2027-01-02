@@ -38,6 +38,7 @@ from nemo_gym.sandbox.providers.base import (
     SandboxExecResult,
     SandboxHandle,
     SandboxProviderOptionTypeError,
+    SandboxResources,
     SandboxSpec,
     SandboxStatus,
 )
@@ -100,6 +101,38 @@ def _coerce_config(value: Any, config_cls: type[Any]) -> Any:
 def _normalize_image(image: str) -> str:
     prefix = "docker://"
     return image[len(prefix) :] if image.startswith(prefix) else image
+
+
+def _merge_resource_limits(resources: SandboxResources, template_resources: Mapping[str, Any]) -> dict[str, Any]:
+    """Add ``cpu`` and ``memory_mib`` to ``template_resources["limits"]``, where the gateway reads them.
+
+    The gateway only accepts these quantities as strings. Requests stay unset: the Docker driver rejects them, and the
+    Kubernetes driver copies them from the limits.
+    """
+    limits: dict[str, str] = {}
+    if resources.cpu is not None:
+        if not math.isfinite(resources.cpu) or resources.cpu <= 0:
+            raise ValueError(f"resources.cpu must be a finite number > 0, got {resources.cpu}")
+        limits["cpu"] = f"{resources.cpu:g}"
+    if resources.memory_mib is not None:
+        if resources.memory_mib <= 0:
+            raise ValueError(f"resources.memory_mib must be > 0, got {resources.memory_mib}")
+        limits["memory"] = f"{resources.memory_mib}Mi"
+    if not limits:
+        return dict(template_resources)
+
+    template_limits = template_resources.get("limits") or {}
+    if not isinstance(template_limits, Mapping):
+        raise SandboxProviderOptionTypeError(
+            f"provider_options['template_resources']['limits'] must be a mapping, got {type(template_limits).__name__}"
+        )
+    conflicts = sorted(set(limits) & set(template_limits))
+    if conflicts:
+        raise ValueError(
+            f"{', '.join(conflicts)} set in both resources and provider_options['template_resources']['limits']; "
+            "set each limit in one place"
+        )
+    return {**template_resources, "limits": {**template_limits, **limits}}
 
 
 @functools.cache
@@ -635,12 +668,14 @@ class OpenShellProvider:
         from openshell._proto import openshell_pb2
 
         kwargs: dict[str, Any] = {"environment": {str(k): str(v) for k, v in spec.env.items()}}
-        if image or options.template_resources or options.driver_config:
+        resources = spec.resources
+        template_resources = _merge_resource_limits(resources, options.template_resources)
+        if image or template_resources or options.driver_config:
             template = openshell_pb2.SandboxTemplate()
             if image:
                 template.image = image
-            if options.template_resources:
-                template.resources.update(options.template_resources)
+            if template_resources:
+                template.resources.update(template_resources)
             if options.driver_config:
                 template.driver_config.update(options.driver_config)
             kwargs["template"] = template
@@ -648,7 +683,6 @@ class OpenShellProvider:
             kwargs["policy"] = self._build_policy(options.policy)
         if options.providers:
             kwargs["providers"] = options.providers
-        resources = spec.resources
         if resources.gpu:
             kwargs["resource_requirements"] = openshell_pb2.ResourceRequirements(
                 gpu=openshell_pb2.GpuResourceRequirements(count=resources.gpu)
@@ -656,8 +690,6 @@ class OpenShellProvider:
         ignored = [
             key
             for key, value in (
-                ("cpu", resources.cpu),
-                ("memory_mib", resources.memory_mib),
                 ("disk_gib", resources.disk_gib),
                 ("gpu_type", resources.gpu_type),
             )
@@ -665,8 +697,8 @@ class OpenShellProvider:
         ]
         if ignored:
             LOGGER.warning(
-                "%s resource requests are not mapped by this provider; OpenShell exposes driver-specific "
-                "limits through SandboxTemplate.resources — pass provider_options.template_resources instead.",
+                "%s resource requests are not mapped by this provider; OpenShell has no portable field for them — "
+                "pass driver-specific settings through provider_options instead.",
                 ", ".join(ignored),
             )
         return openshell_pb2.SandboxSpec(**kwargs)

@@ -41,6 +41,7 @@ pytestmark = pytest.mark.sandbox
 pytest.importorskip("openshell", reason="openshell optional dependency is not installed")
 
 import grpc  # noqa: E402  (grpcio ships with the openshell SDK)
+from google.protobuf import json_format  # noqa: E402
 from openshell import SandboxError, SandboxRef, SandboxStatusRef, TlsConfig
 from openshell._proto import openshell_pb2  # noqa: E402
 from openshell.mutations import DeletionOutcome, DeletionResult  # noqa: E402
@@ -585,12 +586,73 @@ async def test_create_unknown_provider_option_raises(make_provider, fake_client:
     assert not fake_client.create_calls
 
 
+@pytest.mark.parametrize(
+    ("resources", "limits"),
+    [
+        ({"cpu": 2, "memory_mib": 1024}, {"cpu": "2", "memory": "1024Mi"}),
+        ({"cpu": 0.5}, {"cpu": "0.5"}),
+        ({"cpu": 10}, {"cpu": "10"}),
+        ({"memory_mib": 512}, {"memory": "512Mi"}),
+    ],
+)
+async def test_create_maps_cpu_and_memory_limits(
+    make_provider, fake_client: FakeClient, caplog, resources: dict[str, Any], limits: dict[str, str]
+) -> None:
+    provider = make_provider()
+    with caplog.at_level("WARNING"):
+        await provider.create(SandboxSpec(resources=resources))
+    template = fake_client.create_calls[0]["spec"].template
+    assert json_format.MessageToDict(template.resources) == {"limits": limits}
+    assert "not mapped by this provider" not in caplog.text
+
+
+async def test_create_merges_limits_with_template_resources(make_provider, fake_client: FakeClient) -> None:
+    template_resources = {"requests": {"cpu": "1"}, "limits": {"memory": "4Gi"}}
+    provider = make_provider()
+    await provider.create(
+        SandboxSpec(resources={"cpu": 2, "gpu": 1}, provider_options={"template_resources": template_resources})
+    )
+    pb_spec = fake_client.create_calls[0]["spec"]
+    assert json_format.MessageToDict(pb_spec.template.resources) == {
+        "requests": {"cpu": "1"},
+        "limits": {"cpu": "2", "memory": "4Gi"},
+    }
+    assert pb_spec.resource_requirements.gpu.count == 1
+    assert template_resources == {"requests": {"cpu": "1"}, "limits": {"memory": "4Gi"}}
+
+
+@pytest.mark.parametrize(
+    ("resources", "template_limits", "error", "match"),
+    [
+        ({"cpu": 2}, {"cpu": "2"}, ValueError, "cpu set in both"),
+        ({"cpu": 2, "memory_mib": 512}, {"cpu": "1", "memory": "1Gi"}, ValueError, "cpu, memory set in both"),
+        ({"cpu": 2}, "4Gi", TypeError, "limits"),
+        ({"cpu": 0}, {}, ValueError, "resources.cpu must be a finite number > 0"),
+        ({"cpu": float("nan")}, {}, ValueError, "resources.cpu must be a finite number > 0"),
+        ({"memory_mib": -1}, {}, ValueError, "resources.memory_mib must be > 0"),
+    ],
+)
+async def test_create_rejects_bad_limits(
+    make_provider,
+    fake_client: FakeClient,
+    resources: dict[str, Any],
+    template_limits: Any,
+    error: type[Exception],
+    match: str,
+) -> None:
+    provider = make_provider()
+    with pytest.raises(error, match=match):
+        await provider.create(
+            SandboxSpec(resources=resources, provider_options={"template_resources": {"limits": template_limits}})
+        )
+    assert not fake_client.create_calls
+
+
 async def test_create_warns_on_unmapped_resources(make_provider, fake_client: FakeClient, caplog) -> None:
     provider = make_provider()
     with caplog.at_level("WARNING"):
-        await provider.create(SandboxSpec(resources={"cpu": 2, "memory_mib": 1024}))
-    assert "not mapped by this provider" in caplog.text
-    assert "template_resources" in caplog.text
+        await provider.create(SandboxSpec(resources={"cpu": 2, "disk_gib": 10, "gpu_type": "a100"}))
+    assert "disk_gib, gpu_type resource requests are not mapped by this provider" in caplog.text
 
 
 async def test_create_entrypoint_raises(make_provider, fake_client: FakeClient) -> None:
