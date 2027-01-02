@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for ``benchmarks/birdbench/config.yaml`` and its manifest."""
+"""Tests for ``benchmarks/birdbench/config.yaml`` and its manifest.
+
+CI runs the copy in ``tests/unit_tests/benchmarks/test_birdbench_config.py``, not this file. Keep the two in step.
+"""
 
 import re
 from pathlib import Path

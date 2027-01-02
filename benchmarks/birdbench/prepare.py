@@ -275,8 +275,10 @@ def column_description_block(description_dir: Path) -> str:
 def schema_only_context(databases_dir: Path, db_id: str) -> str:
     """``sql_context`` for ``prompt_format="schema_only"``: the schema dump, then the column descriptions.
 
-    Adapted from auto-ontology-eval (https://github.com/NVIDIA/auto-ontology-eval, ``ontology_sql_eval/gym/ddl.py``
-    at e727e4d6e, Apache-2.0), so its schema-only runs and Gym's send the same prompt.
+    Adapted from auto-ontology-eval (https://github.com/NVIDIA/auto-ontology-eval at commit
+    e727e4d6e1e198355099de4803590bb3681793a4, Apache-2.0): the schema dump from ``ontology_sql_eval/gym/ddl.py``,
+    for the prompt in ``ontology_sql_eval/gym/tasks.py`` (``prompts/schema_only_sqlite.yaml`` here), so its schema-only
+    runs and Gym's send the same prompt.
     """
     dump = sqlite_schema_dump(databases_dir / db_id / f"{db_id}.sqlite")
     block = column_description_block(databases_dir / db_id / "database_description")
