@@ -26,6 +26,8 @@ from tests.unit_tests.orchestration.test_fresh_restart import REASON, _cut_befor
 
 # Like the real sacct, the fake answers only for the ids it is asked about.
 _SACCT = """#!/bin/bash
+# Like the real one, it lists its fields for --helpformat (Gym probes for the Restarts field).
+if [[ $1 == --helpformat ]]; then echo "JobIDRaw State ElapsedRaw Restarts"; exit 0; fi
 while [[ $# -gt 0 ]]; do [[ $1 == -j ]] && ids=$2; shift; done
 echo "$ids" >> "$(dirname "$0")/sacct_ids"
 IFS=, read -ra want <<< "$ids"
