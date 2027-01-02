@@ -1,0 +1,4 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# OpenSpiel 1.4 source builds on Linux ARM64 need pre-4.0 CMake.
+cmake==3.29.6

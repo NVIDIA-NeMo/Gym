@@ -1,0 +1,15 @@
+vs_bench_task_image: ${oc.env:VS_BENCH_TASK_IMAGE,}
+vs_bench_verifier_image: ${oc.env:VS_BENCH_VERIFIER_IMAGE,}
+vs_bench_author_source_variant: ${oc.env:VS_BENCH_AUTHOR_SOURCE_VARIANT,upstream}
+vs_bench_author_root: ${oc.env:VS_BENCH_AUTHOR_ROOT,/opt/vs-bench/author}
+vs_bench_author_python: ${oc.env:VS_BENCH_AUTHOR_PYTHON,python3}
+vs_bench_max_response_tokens: ${oc.env:VS_BENCH_MAX_RESPONSE_TOKENS,8192}
+vs_bench_max_reasoning_tokens: ${oc.env:VS_BENCH_MAX_REASONING_TOKENS,32000}
+
+vs_bench_reference_resources_server:
+  resources_servers:
+    vs_bench_reference:
+      entrypoint: app.py
+      domain: other
+      verified: false
+      author_source_variant: ${vs_bench_author_source_variant}
