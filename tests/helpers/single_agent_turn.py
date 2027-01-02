@@ -190,3 +190,19 @@ def _request() -> SingleAgentTurnRequest:
             ),
         ),
     )
+
+
+async def _graded_trajectory(trajectory, *, capture_key=None):
+    """Carry an adapter close receipt through the real SAT verification handoff."""
+    from nemo_gym.core.episode_types import EpisodeId
+
+    server, client = _environment_server(token_capture=True)
+    request = _request().model_copy(
+        update={"episode_id": EpisodeId.from_capture_key(capture_key or trajectory.rollout_id)}
+    )
+    close = orjson.loads(client.responses[3].body)
+    close["trajectory"] = trajectory.model_dump(mode="json")
+    client.responses[3] = _Response(close)
+    episode = await server.run_request(request)
+    assert episode.failure is None, episode.failure
+    return orjson.loads(episode.model_dump_json())["result"]
