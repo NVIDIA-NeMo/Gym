@@ -929,6 +929,38 @@ Duplicate config paths:
 
         return server_instance_configs
 
+    def warn_on_ignored_server_overrides(
+        self,
+        override_names: List[str],
+        global_config_dict: DictConfig,
+        server_instance_configs: List[ServerInstanceConfig],
+    ) -> None:
+        """Warn about server settings from the command line that no server takes, e.g. under a mistyped name.
+
+        Config files are not checked: one may set a server's settings for another config to define.
+        """
+        for name in override_names:
+            if name in NEMO_GYM_RESERVED_TOP_LEVEL_KEYS:
+                continue
+            value = global_config_dict.get(name)
+            # A block with an `entrypoint` is a server, or `detect_and_report_almost_servers` reports it.
+            if not isinstance(value, DictConfig) or is_almost_server(value):
+                continue
+            server_type = next((key for key in SERVER_TYPE_KEYS if key in value), None)
+            if server_type is None:
+                continue
+            same_type_names = [config.name for config in server_instance_configs if config.SERVER_TYPE == server_type]
+            suggestions = get_close_matches(name, same_type_names, n=3, cutoff=0.6)
+            if suggestions:
+                hint = "Did you mean: " + ", ".join(repr(s) for s in suggestions) + "?"
+            else:
+                available = ", ".join(repr(n) for n in sorted(same_type_names)) or "(none)"
+                hint = f"Available {server_type}: {available}"
+            logger.warning(
+                f"Ignoring the command-line {server_type} settings under '{name}': "
+                f"no server with that name is configured. {hint}"
+            )
+
     def raise_on_no_server_instances(self, global_config_dict: DictConfig) -> None:
         """Fail fast if a run has no server instances to start.
 
@@ -1991,6 +2023,8 @@ For example, on the command line:
         selected_agent = None
         selected_instances: List[_AgentInstance] = []
         selected_config_path = cli_global_config_dict.pop("_selected_agent_config", None)
+        # Taken before agent overrides are held back from the command line dict below.
+        cli_top_level_names = list(cli_global_config_dict)
         if selected_config_path:
             selected_instances = self._agent_instances(_load_config_yaml(selected_config_path))
             if any(instance.agent_type == "langgraph_agent" for instance in selected_instances):
@@ -2117,6 +2151,7 @@ Found global config dict yaml:
                 raise AlmostServerError(error_msg)
 
         server_instance_configs = self.filter_for_server_instance_configs(global_config_dict)
+        self.warn_on_ignored_server_overrides(cli_top_level_names, global_config_dict, server_instance_configs)
         self.raise_on_unsupported_model_pairings(global_config_dict)
 
         with open_dict(global_config_dict):
