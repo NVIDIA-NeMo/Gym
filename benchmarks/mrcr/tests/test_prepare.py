@@ -10,7 +10,7 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 from transformers import PreTrainedTokenizerFast
 
-from benchmarks.mrcr import prepare
+from benchmarks.mrcr import prepare, prepare_n3_1m, prepare_n3_128k
 
 
 @pytest.fixture
@@ -67,7 +67,7 @@ def _prepare_in_daemon(tokenizer_path, cap, output_path):
 @pytest.mark.parametrize("cap", [None, 2])
 def test_outer_daemon_worker_preserves_serial_output(monkeypatch, tmp_path, tokenizer_path, cap):
     monkeypatch.setattr(prepare, "load_dataset", lambda *args, **kwargs: source_rows())
-    serial = prepare.prepare(tokenizer_path, cap, tmp_path / "serial.jsonl")
+    serial = prepare.prepare(tokenizer_path, cap, tmp_path / "serial.jsonl", num_workers=1)
     output = tmp_path / "daemon.jsonl"
     process = get_context("spawn").Process(target=_prepare_in_daemon, args=(tokenizer_path, cap, output), daemon=True)
     process.start()
@@ -79,3 +79,24 @@ def test_outer_daemon_worker_preserves_serial_output(monkeypatch, tmp_path, toke
             process.terminate()
             process.join()
     assert output.read_bytes() == serial.read_bytes()
+
+
+@pytest.mark.parametrize("wrapper", [prepare_n3_128k, prepare_n3_1m])
+@pytest.mark.parametrize("cap", [None, 2])
+def test_n3_wrappers_default_parallel_matches_serial(monkeypatch, tmp_path, tokenizer_path, wrapper, cap):
+    monkeypatch.setattr(prepare, "load_dataset", lambda *args, **kwargs: source_rows())
+    monkeypatch.setattr(wrapper, "TOKENIZER_NAME", tokenizer_path)
+    monkeypatch.setattr(wrapper, "MAX_CONTEXT_TOKENS", cap)
+    monkeypatch.setattr(wrapper, "default_num_workers", lambda: 2)
+
+    serial_path = tmp_path / "serial.jsonl"
+    parallel_path = tmp_path / "parallel.jsonl"
+    monkeypatch.setattr(wrapper, "OUTPUT_FPATH", serial_path)
+    wrapper.prepare(num_workers=1)
+    monkeypatch.setattr(wrapper, "OUTPUT_FPATH", parallel_path)
+    wrapper.prepare()
+
+    assert parallel_path.read_bytes() == serial_path.read_bytes()
+    rows = [json.loads(line) for line in parallel_path.read_text().splitlines()]
+    assert [row["expected_answer"] for row in rows] == (["0", "1", "2"] if cap is None else ["1", "2"])
+    assert [row["n_tokens"] for row in rows] == ([1000, 2, 2] if cap is None else [2, 2])
