@@ -420,7 +420,8 @@ for what an agent server reports and when.
 }
 ```
 
-- `rollouts`: rollouts with a saved row. A rollout that failed without a row has no response and is not counted here.
+- `rollouts`: rows in the rollout file. A rollout that failed without a row is not counted here, including one whose
+  judge failed and whose failure row keeps the agent's response.
 - `reported`: rollouts whose response states a readable agent outcome. A run that ended normally states none, so this
   is the number of rollouts whose agent reported anything other than success.
 - `ended_on_limit`: rollouts whose agent outcome names a limit. `total` is their number, and the other keys name the
@@ -439,7 +440,8 @@ is not counted. An agent that cannot determine the cause states `unknown`, which
 `other_failure_kinds`. A run that a limit ended is not counted when its agent names no limit: an `incomplete` response
 alone is not an agent outcome. A
 limit that a component other than the agent enforces, such as an environment server's episode deadline or a
-verifier's time limit, is not an agent outcome and is not counted here; see `run.stats.timeouts`.
+verifier's time limit, is not an agent outcome and is not counted here; see `run.stats.timeouts`, which also counts
+every rollout counted here under `agent_timeout`.
 
 ### Timeouts
 
@@ -453,17 +455,22 @@ It is a report only and changes no score or verdict.
 
 Scope of this section:
 
-- Coverage is partial. Only the components listed below record timeout evidence. A rollout stopped by any other
-  limit, or by a component that records none of these fields, is counted in `failed_without_signal` if it failed, and
-  not at all if it landed.
-- It does not read the agent outcome. A run that its agent ended at its own time limit and reported as
-  `agent_timeout` is counted in `run.stats.agent_outcomes`, and here only when one of the fields below is also set.
+- Coverage is partial. Only the components listed below, and an agent that reports `agent_timeout` in its agent
+  outcome, record timeout evidence. A rollout stopped by any other limit, or by a component that records none of this
+  evidence, is counted in `failed_without_signal` if it failed, and not at all if it landed.
+- It counts every rollout that `run.stats.agent_outcomes` counts under `agent_timeout`, so `timed_out` is at least
+  `ended_on_limit.agent_timeout`. It can be larger: it also counts a time limit that a component other than the agent
+  enforces, a rollout whose agent set one of the fields below and stated no outcome, and a rollout that failed without
+  a row, including one whose judge failed after its agent stated `agent_timeout` (see `agent_outcome` below). The
+  other limits counted under `ended_on_limit` (`agent_limit`, `model_output_limit` and `model_context_limit`) are not
+  time limits and are not counted here.
 - It counts final outcomes. A rollout that timed out and then landed on a retry counts by its landed row, so the
   earlier timed-out attempt is not counted.
 - Saved observability that keeps every failure event of a rollout, including attempts followed by a successful retry,
   is follow-up work. These counts report final outcomes only and do not need to match it.
 
-A rollout counts as timed out on one of two kinds of evidence:
+A rollout counts as timed out on one of three kinds of evidence, read in this order. A rollout with more than one
+kind is counted once, under the first:
 
 1. `typed`: a timeout record in the row's `timeouts` list. The component that enforces a limit attaches it to the
    row; the operation records in `ng_trajectory` have no field for it. Each record has `event_id`, `limit`,
@@ -474,16 +481,24 @@ A rollout counts as timed out on one of two kinds of evidence:
 
    | Signal | Set by |
    |---|---|
-   | `_ng_failure_class=agent_timeout` | GDPval |
+   | `failure_kind=agent_timeout` | GDPval, and any other component that keeps this failure kind on the row |
    | `_ng_failure_class=timeout_exceeded` | PinchBench |
    | `_ng_failure_message=Episode timed out` | an environment server's episode deadline |
    | `agent_timed_out` | the Codex agent |
    | `agent_timeout_error` | the Harbor agent |
+   | `opencode_error_type=timeout` | the sandboxed OpenCode agent |
    | `failure_kind=harbor:verifier_timeout` | the Harbor environment server’s verifier deadline |
    | `eval_timed_out` | SWE-bench Pro's verification |
    | `verifier_timeout_s` | DeepSWE's verification, when the tests hit the task's limit |
    | `timed_out` | BrowseComp's per-rollout limit (`rollout_timeout_s`) |
+   | `response.metadata.terminus2_outcome=timeout` | the sandboxed Terminus 2 agent's run budget |
    | `termination.reason=timeout` | Terminal-Bench's agent termination record |
+3. `agent_outcome`: the agent outcome in the row's response names the agent's time limit, `agent_timeout`. It is the
+   outcome that `run.stats.agent_outcomes` counts, read the same way, and `by_limit` names it
+   `agent_outcome=agent_timeout`. The failure row of a rollout that failed without a row keeps the agent's reply only
+   as evidence, not as its response, so its agent outcome is not read. A rollout whose judge failed is the exception:
+   its failure row keeps the response so that it can be judged again, and an `agent_timeout` stated there counts here.
+   `run.stats.agent_outcomes` reads saved rows only and does not count that rollout.
 
 How long a rollout took never makes it count as timed out. A failed rollout with no evidence is counted in
 `failed_without_signal`: it is not known to be a timeout, and not known not to be.
@@ -492,10 +507,10 @@ How long a rollout took never makes it count as timed out. A failed rollout with
 "timeouts": {
   "rollouts": 200,
   "timed_out": 12,
-  "by_evidence": {"typed": 8, "legacy": 4},
-  "by_limit": {"default_episode_timeout_seconds": 8, "_ng_failure_class=timeout_exceeded": 4},
-  "by_enforcer": {"gym.environment_server": 8},
-  "events": 8,
+  "by_evidence": {"typed": 2, "legacy": 4, "agent_outcome": 6},
+  "by_limit": {"run_timeout_secs": 2, "_ng_failure_class=timeout_exceeded": 4, "agent_outcome=agent_timeout": 6},
+  "by_enforcer": {"remote_agent": 2},
+  "events": 2,
   "invalid_events": 0,
   "failed_without_signal": 3,
   "elapsed_s": {"p50": 1790.2, "p95": 1801.4},
