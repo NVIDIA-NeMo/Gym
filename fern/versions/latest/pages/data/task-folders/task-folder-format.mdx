@@ -84,7 +84,7 @@ need a named user. A `uid:gid` pair runs only on Docker.
 | `environment_mode` | `shared` | `shared` runs `test.sh` in the agent's sandbox, `separate` in a fresh one. |
 | `environment` | none | A `[verifier.environment]` table with the keys of `[environment]`. Selects separate mode. |
 | `collect` | `[]` | `[[verifier.collect]]` hooks, run before `test.sh` and any artifact collection: `command`, `service` (`main`), `timeout_sec` (`60`) and `user` (unset: the service's default, in `main` the task's agent user). A hook that fails, times out or names a missing service only logs a warning; one the sandbox cannot run masks the sample. |
-| `network_mode`, `allowed_hosts` | `public`, none | `no-network`, or `allowlist` with `allowed_hosts`. Needs OpenSandbox and separate mode, on every step of a multi-step task. Unset, a single-step task's `[verifier.environment]` restriction applies; set next to one, it must be that same policy. An allowlist fails at seed if the deployment's `network_policy` denies by default. |
+| `network_mode`, `allowed_hosts` | `public`, none | `no-network`, or `allowlist` with `allowed_hosts`. Docker supports `no-network` with `--network none`. `allowlist` requires OpenSandbox. Both require separate mode on every step of a multi-step task. Unset, a single-step task's `[verifier.environment]` restriction applies; set next to one, it must be that same policy. An allowlist fails at seed if the deployment's `network_policy` denies by default. |
 
 ### [solution]
 

@@ -63,12 +63,11 @@ def _egress_target(host: str) -> str:
 def phase_network_policy(
     provider_name: str | None, network_mode: str | None, allowed_hosts: Sequence[str] | None = None
 ) -> dict[str, object] | None:
-    """The provider's create-time network policy for one Harbor phase; ``None`` when the phase is public.
+    """Validate a Harbor phase's network mode and return its OpenSandbox egress policy, if any.
 
-    ``no-network`` denies every destination, ``allowlist`` denies all but ``allowed_hosts`` (host names,
-    ``*.domain`` wildcards and bare IP literals as Harbor spells them, in order and without repeats). Like
-    :func:`restricted_network_policy`, it fails closed: a provider other than OpenSandbox cannot enforce
-    an egress policy, and an entry the policy cannot express is refused rather than dropped.
+    ``no-network`` denies every destination. On Docker it uses the provider's ``no_network`` rule and this
+    function returns ``None``. ``allowlist`` requires OpenSandbox and denies all but ``allowed_hosts``
+    (host names, ``*.domain`` wildcards and bare IP literals, in order and without repeats).
     """
     if network_mode in (None, "public"):
         if allowed_hosts:
@@ -76,12 +75,15 @@ def phase_network_policy(
         return None
     if network_mode not in ("no-network", "allowlist"):
         raise ValueError(f"Unknown network_mode {network_mode!r}; expected public, no-network or allowlist")
-    if provider_name != "opensandbox":
+    docker_no_network = provider_name == "docker" and network_mode == "no-network"
+    if provider_name != "opensandbox" and not docker_no_network:
         raise ValueError(
             f"network_mode={network_mode!r} requires the OpenSandbox network-policy provider "
             f"(the task runs on {provider_name or 'an unknown provider'!r})"
         )
     if network_mode == "no-network" and allowed_hosts:
         raise ValueError("allowed_hosts is only valid when network_mode='allowlist'")
+    if docker_no_network:
+        return None
     targets = list(dict.fromkeys(_egress_target(host) for host in (allowed_hosts or ())))
     return {"defaultAction": "deny", "egress": [{"action": "allow", "target": target} for target in targets]}
