@@ -138,6 +138,11 @@ class CaptureContext:
     allow_system_suffix: bool = False
     # Record the served call's last output item on its ledger row in every mode.
     record_last_output_item: bool = False
+    # How the model server lifts a Chat reply on its Responses route: whether it parses reasoning in <think>
+    # tags, and whether this request asks for structured (JSON) output. A ledger row's last output item
+    # lifts a served Chat reply the same way.
+    parse_think_tags: bool = False
+    structured_output: bool = False
     match_chat_tool_reasoning: bool = False
     match_hermes_parallel_tool_ids: bool = False
     # Stamped once when the middleware admits the call. The ledger row reuses

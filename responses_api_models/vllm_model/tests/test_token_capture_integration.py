@@ -250,6 +250,86 @@ def test_external_staging_resolves_served_reasoning_history(
 
 
 @pytest.mark.parametrize(
+    "uses_reasoning_parser,engine_message,output_format,text",
+    [
+        (True, {"reasoning_content": "plan", "content": "answer"}, None, "answer"),
+        (False, {"content": "<think>plan</think>answer"}, None, "<think>plan</think>answer"),
+        (
+            True,
+            {"reasoning_content": "plan", "content": '{"quote": "<think>x</think>"}'},
+            {"type": "json_object"},
+            '{"quote": "<think>x</think>"}',
+        ),
+    ],
+    ids=["reasoning_parser", "reasoning_parser_off", "structured_output"],
+)
+def test_chat_and_responses_record_the_same_last_output_item(
+    tmp_path, uses_reasoning_parser, engine_message, output_format, text
+) -> None:
+    """A Chat reply's row holds the last item that the Responses reply of the same generation ends with."""
+
+    class Sink:
+        def stage(self, record, *, attachments=None):
+            return StageResult(ok=True, staging_key=f"{record.capture_key}/{record.model_call_id}")
+
+    capture = RolloutTokenCapture(sink=Sink(), weight_version_fn=lambda: 7)
+
+    async def complete(**body):
+        admission = CaptureAdmission.model_validate(body[NG_CAPTURE_FIELD])
+        coords = capture.complete_call(
+            capture.begin_call(admission, prefix_token_ids=[]),
+            prompt_token_ids=[10],
+            generated_token_ids=[100],
+            generated_logprobs=[-0.1],
+        )
+        payload = _completion([], [], "")
+        payload["choices"][0]["message"].update(engine_message)
+        payload[NG_COMMIT_COORDS_FIELD] = coords.model_dump(mode="json")
+        return payload
+
+    backend = MagicMock(spec=NeMoGymAsyncOpenAI)
+    backend.create_chat_completion = AsyncMock(side_effect=complete)
+    model = _model(
+        backend,
+        return_token_id_information=False,
+        supply_prefix_token_ids=False,
+        uses_reasoning_parser=uses_reasoning_parser,
+    )
+    model._external_capture_handler = VLLMWorkerCaptureHandler()
+    ledger = FileLineageStore(tmp_path)
+    app = _CaptureMiddleware(
+        model.setup_webserver(),
+        store=None,
+        model_server_name="vllm_model",
+        lineage_store=ledger,
+        external_staging=True,
+        token_capture_enabled=True,
+        record_last_output_item=True,
+    )
+    question = [{"role": "user", "content": "question"}]
+    format_fields = {"chat": {}, "responses": {}}
+    if output_format is not None:
+        format_fields = {"chat": {"response_format": output_format}, "responses": {"text": {"format": output_format}}}
+    requests = {
+        "chat": ("chat/completions", {"messages": question, **format_fields["chat"]}),
+        "responses": ("responses", {"input": question, **format_fields["responses"]}),
+    }
+    try:
+        with TestClient(app) as client:
+            for rollout_id, (endpoint, body) in requests.items():
+                response = client.post(f"/ng-rollout/{rollout_id}/training-token-capture/v1/{endpoint}", json=body)
+                assert response.status_code == 200, response.text
+        items = {
+            rollout_id: asyncio.run(ledger.manifest(rollout_id))["records"][0]["last_output_item"]
+            for rollout_id in requests
+        }
+    finally:
+        asyncio.run(ledger.close())
+    expected = {"type": "message", "content": [{"text": text}]}
+    assert items == {"chat": expected, "responses": expected}
+
+
+@pytest.mark.parametrize(
     "endpoint,failure",
     [("responses", "conversion"), ("messages", "conversion")]
     + [(endpoint, "serialization") for endpoint in ("responses", "chat/completions", "messages")],

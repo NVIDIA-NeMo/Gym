@@ -319,31 +319,62 @@ async def test_record_last_output_item_persists_only_the_last_item_in_fingerprin
 
 @HANDLER_CLASSES
 @pytest.mark.parametrize(
-    ("message", "expected"),
+    ("parse_think_tags", "structured_output", "message", "expected"),
     [
         (
+            True,
+            False,
             {"content": "<think>private reasoning</think>answer"},
             {"type": "message", "content": [{"text": "answer"}]},
         ),
         (
+            True,
+            False,
             {"reasoning_content": "private reasoning", "content": "answer"},
             {"type": "message", "content": [{"text": "answer"}]},
         ),
         (
+            True,
+            False,
             {"content": "<think>private reasoning</think>"},
             {"type": "reasoning", "summary": [{"text": "private reasoning"}]},
         ),
         (
+            True,
+            False,
             {"reasoning_content": "private reasoning", "content": None},
             {"type": "reasoning", "summary": [{"text": "private reasoning"}]},
         ),
+        (
+            False,
+            False,
+            {"content": "<think>plan</think>answer"},
+            {"type": "message", "content": [{"text": "<think>plan</think>answer"}]},
+        ),
+        (
+            True,
+            True,
+            {"content": '<think>plan</think>{"quote": "<think>x</think>"}'},
+            {"type": "message", "content": [{"text": '{"quote": "<think>x</think>"}'}]},
+        ),
     ],
-    ids=["inline", "separate_field", "inline_reasoning_only", "separate_field_reasoning_only"],
+    ids=[
+        "inline",
+        "separate_field",
+        "inline_reasoning_only",
+        "separate_field_reasoning_only",
+        "reasoning_parser_off",
+        "structured_output",
+    ],
 )
-async def test_record_last_output_item_reads_chat_think_tags_as_reasoning(handler_cls, message, expected, tmp_path):
+async def test_record_last_output_item_lifts_chat_reasoning_as_the_model_server_does(
+    handler_cls, parse_think_tags, structured_output, message, expected, tmp_path
+):
     store = FileLineageStore(tmp_path)
     context = _root_context(store)
     context.record_last_output_item = True
+    context.parse_think_tags = parse_think_tags
+    context.structured_output = structured_output
     handler = handler_cls()
     token = set_token_sink(context)
     try:

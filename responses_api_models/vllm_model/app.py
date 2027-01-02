@@ -1231,6 +1231,14 @@ class VLLMModel(SimpleResponsesAPIModel):
             and context.match_chat_tool_reasoning
             and context.parent_resolution_mode == "fingerprint"
         )
+        # A ledger row's last output item lifts a Chat reply as this server's Responses route does.
+        context.parse_think_tags = self.config.uses_reasoning_parser
+        output_format = (
+            body.response_format
+            if isinstance(body, NeMoGymChatCompletionCreateParamsNonStreaming)
+            else (body.text or {}).get("format")
+        )
+        context.structured_output = ChatCompletionsConverter.is_structured_output(output_format)
         if context.parent_resolution_mode != "source_history":
             return
         try:

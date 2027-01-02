@@ -393,7 +393,13 @@ class _BaseExternalCaptureHandler(ABC):
         evidence_items = completion_items(served_payload) if context.parent_resolution_mode == "source_history" else []
         # Ordinary capture records the last item only when a framework's output detectors ask for it.
         validation_items = evidence_items or (
-            completion_items(served_payload, parse_think_tags=True) if context.record_last_output_item else []
+            completion_items(
+                served_payload,
+                parse_think_tags=context.parse_think_tags,
+                structured_output=context.structured_output,
+            )
+            if context.record_last_output_item
+            else []
         )
         # Content-witness keys, hashed while the response is still
         # server-side: this call's own output, and request + output (the

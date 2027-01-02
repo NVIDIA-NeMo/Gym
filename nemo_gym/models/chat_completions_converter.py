@@ -23,7 +23,7 @@ import base64
 import json
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from itertools import groupby
 from typing import Any, ClassVar, Collection, Dict, List, Literal, Optional, Tuple
@@ -452,6 +452,11 @@ class ChatCompletionsConverter(BaseModel):
         matches = cls.THINK_TAG_PATTERN.findall(content)
         cleaned = cls.THINK_TAG_PATTERN.sub("", content)
         return matches, cleaned
+
+    @staticmethod
+    def is_structured_output(output_format: Mapping[str, Any] | None) -> bool:
+        """Whether a Responses ``text.format`` or a Chat Completions ``response_format`` asks for JSON output."""
+        return (output_format or {}).get("type") in {"json_schema", "json_object"}
 
     # =======================================================
     # Response create params to Chat Completion create params
@@ -1532,7 +1537,7 @@ class ChatCompletionsConverter(BaseModel):
         response_output = self.postprocess_chat_response(
             choice,
             custom_tool_names=custom_tool_names,
-            structured_output=text_format.get("type") in {"json_schema", "json_object"},
+            structured_output=self.is_structured_output(text_format),
         )
         # The lifted items are validated models, so the response takes them as they are. Every field is
         # marked set, as rebuilding the items from their full dump did, so a later ``exclude_unset``
