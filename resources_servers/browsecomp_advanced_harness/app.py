@@ -118,6 +118,10 @@ class TavilySearchResourcesServerConfig(BaseResourcesServerConfig):
     search_provider: str = "tavily"
     tavily_api_key: str | List[str] | None = None
     exa_api_key: str | List[str] | None = None
+    # Local-only Elasticsearch adapter. The adapter owns query embedding and
+    # Elasticsearch access; this harness never follows external URLs when this
+    # provider is selected.
+    local_index_url: str = "http://127.0.0.1:8765"
     exclude_domains_file_path: str
     # Bounds on one search/browse provider call (both providers). Rate limits (429, 502, 503, 504, 520) are waited
     # out without spending the retry attempts, but only for this long per call; past it they count as attempts and the
@@ -201,8 +205,17 @@ class TavilySearchResourcesServerConfig(BaseResourcesServerConfig):
             raise ValueError("tavily_api_key is required when search_provider='tavily'")
         if self.search_provider == "exa" and not self.exa_api_key:
             raise ValueError("exa_api_key is required when search_provider='exa'")
-        if self.search_provider not in ("tavily", "exa"):
-            raise ValueError(f"search_provider must be 'tavily' or 'exa', got {self.search_provider!r}")
+        if self.search_provider not in ("tavily", "exa", "local_index", "elasticsearch"):
+            raise ValueError(
+                "search_provider must be 'tavily', 'exa', 'local_index', or 'elasticsearch', "
+                f"got {self.search_provider!r}"
+            )
+        if self.search_provider in ("local_index", "elasticsearch"):
+            parsed = urlparse(self.local_index_url)
+            if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+                raise ValueError("local_index_url must be an HTTP loopback URL")
+            if parsed.username or parsed.password or parsed.query or parsed.fragment:
+                raise ValueError("local_index_url must not contain credentials, query, or fragment")
         if self.exa_search_type not in _EXA_SEARCH_TYPES:
             raise ValueError(
                 f"exa_search_type must be one of {sorted(_EXA_SEARCH_TYPES)}, got {self.exa_search_type!r}"
@@ -345,6 +358,11 @@ class TavilySearchSingleAsyncTavilyMetrics(BaseModel):
 
 class TavilySearchMetrics(BaseModel):
     async_tavily_calls: List[TavilySearchSingleAsyncTavilyMetrics] = Field(default_factory=list)
+    # Individual query strings can outnumber search tool calls because the
+    # tool accepts a list of decomposed queries.
+    num_index_queries: int = 0
+    num_index_search_calls: int = 0
+    num_index_browse_lookups: int = 0
 
 
 class TavilySearchVerifyResponse(TavilySearchVerifyRequest, BaseVerifyResponse, JudgeEvaluation):
@@ -357,6 +375,9 @@ class TavilySearchVerifyResponse(TavilySearchVerifyRequest, BaseVerifyResponse, 
     num_provider_other_retries: int = 0
     # 1 when the agent stopped at its rollout_timeout_s, so the mean is the share of samples it stopped.
     timed_out: int = 0
+    num_index_queries: int = 0
+    num_index_search_calls: int = 0
+    num_index_browse_lookups: int = 0
 
 
 # Task-local accumulator for provider retry counts. The client retry loops
@@ -1152,7 +1173,7 @@ class TavilySearchResourcesServer(SimpleResourcesServer):
             verbose_phase_log=self.config.verbose_phase_log,
             read_only=self.config.search_cache_read_only,
         )
-        if self._search_cache.enabled:
+        if self._search_cache.enabled and self.config.search_provider not in ("local_index", "elasticsearch"):
             LOG.info(
                 "Search cache enabled at %s (fuzzy=%s, read_only=%s, index norms=%s, pack=%s)",
                 cache_dir,
@@ -1568,7 +1589,11 @@ class TavilySearchResourcesServer(SimpleResourcesServer):
         self, query: str, results: List[dict], provider: str, extra: Optional[dict] = None
     ) -> None:
         # Empties are never cached so a transient provider failure can't poison the cache.
-        if self._search_cache.enabled and results:
+        if (
+            self._search_cache.enabled
+            and results
+            and self.config.search_provider not in ("local_index", "elasticsearch")
+        ):
             await asyncio.to_thread(self._search_cache.put_search, query, results, provider, extra=extra)
 
     async def _cache_get_extract(self, url: str, min_characters: Optional[int] = None) -> Optional[tuple]:
@@ -1579,7 +1604,11 @@ class TavilySearchResourcesServer(SimpleResourcesServer):
     async def _cache_put_extract(
         self, url: str, content: str, provider: str, max_characters: Optional[int] = None
     ) -> None:
-        if self._search_cache.enabled and content:
+        if (
+            self._search_cache.enabled
+            and content
+            and self.config.search_provider not in ("local_index", "elasticsearch")
+        ):
             await asyncio.to_thread(
                 self._search_cache.put_extract, url, content, provider, max_characters=max_characters
             )
@@ -1630,6 +1659,78 @@ class TavilySearchResourcesServer(SimpleResourcesServer):
         if page_writer is not None:
             return self._format_tavily_search_disk(query, result_list, page_writer, max_length)
         return self._postprocess_search_results(query, {"results": result_list}, max_length)
+
+    async def _local_index_post(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Call the loopback-only retrieval adapter."""
+        base_url = self.config.local_index_url.rstrip("/")
+        # Never honor proxy environment variables or follow redirects to the web.
+        async with AsyncClient(trust_env=False, follow_redirects=False, timeout=60) as client:
+            response = await client.post(f"{base_url}{path}", json=body)
+            response.raise_for_status()
+            return response.json()
+
+    async def _elasticsearch_search_one(
+        self,
+        query: str,
+        max_length: int,
+        metrics: "TavilySearchMetrics",
+        page_writer: Optional["_PageWriter"] = None,
+    ) -> str:
+        if len(query) > 2048:
+            return "Query is too long"
+        call_start = time()
+        try:
+            payload = await self._local_index_post("/search", {"query": query})
+        except Exception as e:
+            self._record_call(metrics, "search", "elasticsearch", "error", call_start)
+            print(f"[browsecomp][tool_fail][elasticsearch_search] query={query[:200]!r} error={e}", flush=True)
+            return f"Search failed: {e}"
+
+        offered = payload.get("results", [])
+        blocks = [f"[Search Query]: {query}"]
+        running_len = len(blocks[0])
+        returned = 0
+        for result in offered:
+            document_id = str(result.get("id") or "")
+            url = str(result.get("url") or "")
+            if not document_id or not url.startswith("index://"):
+                continue
+            text = str(result.get("text") or "")
+            title = str(result.get("title") or f"Indexed document {document_id[:16]}")
+            snippet = text[:500].replace("\n", " ")
+            saved_line = ""
+            if page_writer is not None and text:
+                saved = page_writer.write_search_result(query, returned + 1, title, url, text)
+                saved_line = f"[Saved to]: {saved} ({len(text)} bytes)\n"
+            entry = f"[Title]: {title}\n[URL]: {url}\n[Snippet]: {snippet}\n{saved_line}"
+            if running_len + len(entry) > max_length:
+                break
+            blocks.append(entry)
+            running_len += len(entry)
+            returned += 1
+
+        result_string = "\n".join(blocks)
+        self._record_call(
+            metrics,
+            "search",
+            "elasticsearch",
+            "success",
+            call_start,
+            num_results_offered=len(offered),
+            num_results_returned=returned,
+            chars_returned=len(result_string),
+        )
+        return result_string
+
+    async def _elasticsearch_browse(self, urls: List[str]) -> List[Dict[str, str]]:
+        invalid = [url for url in urls if not url.startswith("index://")]
+        if invalid:
+            raise ValueError("Elasticsearch browse accepts only index:// URLs")
+        payload = await self._local_index_post("/browse", {"urls": urls})
+        return [
+            {"url": str(item.get("url") or ""), "raw_content": str(item.get("text") or "")}
+            for item in payload.get("results", [])
+        ]
 
     async def _exa_search_one(
         self, query: str, max_length: int, metrics: "TavilySearchMetrics", page_writer: Optional["_PageWriter"] = None
@@ -1888,7 +1989,14 @@ class TavilySearchResourcesServer(SimpleResourcesServer):
             body.max_total_length if body.max_total_length is not None else self.config.search_max_total_length
         )
         max_per_query_length = total_length // len(body.queries)
-        if self.config.search_provider == "exa":
+        if self.config.search_provider in ("local_index", "elasticsearch"):
+            metrics.num_index_search_calls += 1
+            metrics.num_index_queries += len(body.queries)
+            page_writer = self._get_page_writer(sid)
+            results = await asyncio.gather(
+                *[self._elasticsearch_search_one(q, max_per_query_length, metrics, page_writer) for q in body.queries]
+            )
+        elif self.config.search_provider == "exa":
             # Exa: highlight snippets inline. Pages are written only when
             # exa_search_writes_pages is on and the session has a workspace; otherwise the
             # historical highlights-only behaviour is unchanged.
@@ -1944,9 +2052,13 @@ class TavilySearchResourcesServer(SimpleResourcesServer):
         # max_page_bytes and inline mode cuts past max_per_url_length with a truncation marker.
         # A page stored under a smaller cap misses, and an exa run cuts a longer hit to what
         # its miss would return.
+        if self.config.search_provider in ("local_index", "elasticsearch") and any(
+            not url.startswith("index://") for url in urls
+        ):
+            return BrowseResponse(results_string="Local index browse accepts only index:// URLs")
         cached_entries: List[dict] = []
         fetch_urls = urls
-        if self._search_cache.enabled:
+        if self._search_cache.enabled and self.config.search_provider not in ("local_index", "elasticsearch"):
             if self.config.search_provider == "exa":
                 min_characters = max_per_url_length
             elif self.config.workspace == "per_session":
@@ -1969,7 +2081,15 @@ class TavilySearchResourcesServer(SimpleResourcesServer):
         # {url, raw_content} so the shared disk/inline formatting below is provider-agnostic.
         start_time = time()
         result_list: List[dict] = []
-        if fetch_urls and self.config.search_provider == "exa":
+        if self.config.search_provider in ("local_index", "elasticsearch"):
+            metrics.num_index_browse_lookups += len(urls)
+            try:
+                result_list = await self._elasticsearch_browse(urls)
+            except Exception as e:
+                self._record_call(metrics, "browse", "elasticsearch", "error", start_time)
+                return BrowseResponse(results_string=f"Failed to extract content: {e}")
+            self._record_call(metrics, "browse", "elasticsearch", "success", start_time)
+        elif fetch_urls and self.config.search_provider == "exa":
             exa_client = self._select_exa_client()
             print(
                 f"[exa_call_begin function=browse n_urls={len(fetch_urls)} goal={(body.goal or '')[:80]!r}]",
@@ -2130,6 +2250,9 @@ class TavilySearchResourcesServer(SimpleResourcesServer):
             num_provider_429s=num_provider_429s,
             num_provider_other_retries=num_provider_other_retries,
             timed_out=int(timed_out),
+            num_index_queries=session_metrics.num_index_queries,
+            num_index_search_calls=session_metrics.num_index_search_calls,
+            num_index_browse_lookups=session_metrics.num_index_browse_lookups,
         )
 
         shell_failure = self._shell_failures.get(sid)
@@ -2140,7 +2263,7 @@ class TavilySearchResourcesServer(SimpleResourcesServer):
             )
 
         # Verification may be retried; close owns releasing episode-session totals.
-        if self._search_cache.enabled:
+        if self._search_cache.enabled and self.config.search_provider not in ("local_index", "elasticsearch"):
             LOG.info("[browsecomp][phases] rid=%s t=%.3f %s", sid, time(), format_phase_totals(peek_phase_totals(sid)))
             LOG.info("[cache] %s", self._search_cache.summary_str())
 
