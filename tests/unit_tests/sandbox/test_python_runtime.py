@@ -460,6 +460,33 @@ async def test_a_failed_download_is_not_cached_and_the_next_seed_retries(python_
     assert [request["_max_num_tries"] for request in python_build.requests] == [3, 3]
 
 
+async def test_a_shared_download_timeout_is_not_the_install_deadline(python_build, monkeypatch, tmp_path) -> None:
+    platform = SandboxPlatform("x86_64", "gnu", 35)
+    runtime = SandboxPythonRuntime(harness="fake", requirements=(), import_check="pass")
+
+    async def stalled(self, size: int):
+        yield b"part"
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_Content, "iter_chunked", stalled)
+        failures = await asyncio.gather(
+            *(runtime.install(AsyncMock(spec=AsyncSandbox), timeout_s=900, platform=platform) for _ in range(2)),
+            return_exceptions=True,
+        )
+
+    assert len(python_build.requests) == 1
+    request_timeout = python_build.requests[0]["timeout"].total
+    for failure in failures:
+        assert isinstance(failure, TimeoutError)
+        assert "Downloading cpython-" in str(failure)
+        assert "4 bytes" in str(failure)
+        assert f"request timeout {request_timeout} s" in str(failure)
+        assert "took longer than 900 s" not in str(failure)
+    assert list(tmp_path.iterdir()) == []
+    assert (await python_runtime._python_archive(platform)).read_bytes() == python_build.body
+
+
 async def test_the_python_build_comes_through_the_hosts_proxy_and_mirror(python_build, monkeypatch) -> None:
     for name in ("no_proxy", "NO_PROXY", "https_proxy"):
         monkeypatch.delenv(name, raising=False)

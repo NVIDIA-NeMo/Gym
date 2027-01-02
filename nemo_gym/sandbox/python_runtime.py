@@ -227,15 +227,23 @@ async def _python_archive(platform: SandboxPlatform, *, version: str = PYTHON_VE
     async def download() -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         partial = path.with_name(f".{path.name}.{uuid4().hex}")
+        timeout = ClientTimeout(total=600)
+        received = 0
         try:
             async with await request(
-                "GET", url, _max_num_tries=3, proxy=_environment_proxy(url), timeout=ClientTimeout(total=600)
+                "GET", url, _max_num_tries=3, proxy=_environment_proxy(url), timeout=timeout
             ) as response:
                 if not response.ok:
                     raise RuntimeError(f"Downloading {url} failed with HTTP {response.status}")
                 with partial.open("wb") as output:
                     async for chunk in response.content.iter_chunked(1 << 20):
+                        received += len(chunk)
                         await asyncio.to_thread(output.write, chunk)
+        except TimeoutError as error:
+            raise TimeoutError(
+                f"Downloading {path.name} timed out after receiving {received} bytes (request timeout {timeout.total} s)"
+            ) from error
+        else:
             if await asyncio.to_thread(_sha256, partial) != expected:
                 raise RuntimeError(f"Checksum mismatch for {url}")
             os.replace(partial, path)
@@ -378,11 +386,13 @@ class SandboxPythonRuntime:
         installation, including a build that another seed started. Raises ``SandboxRuntimeInstallError``, a
         ``RuntimeError``, when the platform is unsupported or a command in the sandbox fails, such as the runtime's
         import check; its ``error_type`` names a transport failure, and otherwise ``return_code`` is the command's exit
-        status. Raises ``RuntimeError`` when the host build or download fails, and ``TimeoutError`` when ``timeout_s``
-        runs out. A diagnosed dependency failure raises ``SandboxPythonRequirementsError``.
+        status. A host build or download can raise ``RuntimeError`` or its own ``TimeoutError``. Only expiry of
+        ``timeout_s`` reports an installation timeout. A diagnosed dependency failure raises
+        ``SandboxPythonRequirementsError``.
         """
+        install_deadline = asyncio.timeout(timeout_s)
         try:
-            async with asyncio.timeout(timeout_s):
+            async with install_deadline:
                 if platform is None:
                     platform = await probe_sandbox_platform(sandbox)
                 python_archive, site_packages_archive = await self.archives(platform)
@@ -416,6 +426,8 @@ class SandboxPythonRuntime:
                     ):
                         await _discard(sandbox, setup)
         except TimeoutError as error:
+            if not install_deadline.expired():
+                raise
             raise TimeoutError(
                 f"Installing the {self.harness} Python runtime took longer than {timeout_s} s"
             ) from error
