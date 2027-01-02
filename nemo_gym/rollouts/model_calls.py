@@ -24,6 +24,7 @@ from nemo_gym.trajectory.model_call_record import (
     aggregate_model_call_records,
     build_model_call_record,
 )
+from nemo_gym.trajectory.prompt_tokens import restore_prompt_tokens
 from nemo_gym.trajectory.row_media import (
     RowMediaStats,
     capture_media_location,
@@ -173,6 +174,7 @@ def resolve_model_call_payloads(
 ) -> dict[str, Any]:
     """A serialized ``ng_trajectory`` with the requests its rows only reference filled in; the input is unchanged.
 
+    Prompt token deltas are always resolved within the trajectory, even with no capture directories.
     A run with ``model_call_payloads: reference`` writes ``payload_ref`` (capture file, call index, model call id)
     in place of ``model_calls[*].request`` and ``turns[*].question``; one with ``none`` writes it on model calls
     only. This reads those lines from the run's
@@ -185,6 +187,7 @@ def resolve_model_call_payloads(
     if isinstance(capture_dirs, (str, os.PathLike)):
         capture_dirs = [capture_dirs]
     capture_dirs = [Path(directory) for directory in capture_dirs]
+    trajectory = restore_prompt_tokens(trajectory)
     model_calls = trajectory.get("model_calls") or []
     turns = trajectory.get("turns") or []
     refs = [

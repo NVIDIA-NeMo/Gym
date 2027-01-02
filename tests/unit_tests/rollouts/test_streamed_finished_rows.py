@@ -234,8 +234,8 @@ async def test_collection_memory_follows_the_largest_row_without_retained_result
 
     read = RolloutRecord._read
 
-    def reading(record, file):
-        row = read(record, file)
+    def reading(record, file, **kwargs):
+        row = read(record, file, **kwargs)
         sample("row read back")
         return row
 
@@ -414,8 +414,8 @@ async def _rows_live_while_collecting(
         sample("outcome saved")
         return record_outcome(store, result, **kwargs)
 
-    def reading(record, file):
-        row = read(record, file)
+    def reading(record, file, **kwargs):
+        row = read(record, file, **kwargs)
         sample("row read back")
         return row
 
@@ -479,9 +479,9 @@ async def test_the_post_run_rejudge_check_and_binding_read_saved_rows_one_at_a_t
     before = 0
     read = RolloutRecord._read
 
-    def reading(record, file):
+    def reading(record, file, **kwargs):
         nonlocal peak_live
-        row = read(record, file)
+        row = read(record, file, **kwargs)
         peak_live = max(peak_live, tracemalloc.get_traced_memory()[0] - before)
         return row
 

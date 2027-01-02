@@ -64,6 +64,7 @@ from nemo_gym.rollouts.rollout_recovery import (
     observed_elapsed,
     saved_failure_classification,
 )
+from nemo_gym.trajectory.prompt_tokens import restore_prompt_tokens
 from nemo_gym.utils.path_utils import failures_path_for, resubmit_offset_path_for
 
 
@@ -185,7 +186,7 @@ class RolloutRecord:
         with self.path.open("rb") as file:
             return self._read(file)
 
-    def _read(self, file: BinaryIO) -> dict:
+    def _read(self, file: BinaryIO, *, restore_prompts: bool = True) -> dict:
         file.seek(self.offset)
         if self.skip_keys:
             row, _ = _read_row(file, self.length, self.skip_keys)
@@ -193,6 +194,8 @@ class RolloutRecord:
                 raise ConfigError(f"Saved record at byte {self.offset} of {self.path} is incomplete.")
         else:
             row = orjson.loads(file.read(self.length))
+        if restore_prompts and isinstance(row.get("ng_trajectory"), dict):
+            row["ng_trajectory"] = restore_prompt_tokens(row["ng_trajectory"])
         if self.legacy_attempt_index is not None:
             row[ATTEMPT_INDEX_KEY_NAME] = self.legacy_attempt_index
         if self.expected_identity is not None:
@@ -202,14 +205,14 @@ class RolloutRecord:
         return row
 
 
-def iter_record_rows(records: Iterable[RolloutRecord]) -> Iterator[dict]:
-    """Yield records' rows in order, one at a time, through one open handle per file."""
+def iter_record_rows(records: Iterable[RolloutRecord], *, restore_prompts: bool = True) -> Iterator[dict]:
+    """Yield rows in order through one handle per file. Shard merges can keep encoded prompts on disk."""
     with ExitStack() as files:
         handles = {}
         for record in records:
             if record.path not in handles:
                 handles[record.path] = files.enter_context(record.path.open("rb"))
-            yield record._read(handles[record.path])
+            yield record._read(handles[record.path], restore_prompts=restore_prompts)
 
 
 def read_record_rows(records: Iterable[RolloutRecord]) -> list[dict]:
