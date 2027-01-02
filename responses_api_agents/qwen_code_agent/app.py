@@ -335,6 +335,9 @@ class QwenCodeAgent(SimpleResponsesAPIAgent):
 
         # A provider route's generationConfig wins per field, so each route carries the configured block and sampling.
         generation = deepcopy((self.config.settings.get("model") or {}).get("generationConfig") or {})
+        # Gym model servers send only SSE keepalive comments until generation finishes, so default the idle guard off
+        # and let the agent's own timeout bound the run unless the user configures streamIdleTimeoutMs.
+        generation.setdefault("streamIdleTimeoutMs", 0)
         sampling = {
             key: value
             for key, value in (("temperature", body.temperature), ("top_p", body.top_p))
@@ -510,6 +513,7 @@ class QwenCodeAgent(SimpleResponsesAPIAgent):
             output=output,
             usage=usage,
             status=status,
+            error={"code": "server_error", "message": error_message} if status == "failed" and error_message else None,
             tool_choice=body.tool_choice,
             tools=body.tools,
             parallel_tool_calls=body.parallel_tool_calls,

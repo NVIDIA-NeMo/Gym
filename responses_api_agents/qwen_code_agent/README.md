@@ -65,7 +65,7 @@ gym eval run --no-serve \
 | `approval_mode` | `yolo` | Headless runs need `yolo` (or `auto-edit`, `auto`) to execute tools. |
 | `timeout` | `3600` | Seconds per activation, children included, enforced by the sandbox's process supervisor. |
 | `exclude_tools` | `[web_fetch, web_search]` | Extra `--exclude-tools`. The web tools are off by default, so tasks are solved without looking answers up online. Set `[]` to turn web access on. A configured list replaces the default. |
-| `settings` | `{}` | Merged under the generated settings (the model routes it sets win). Its `model.generationConfig` (for example `contextWindowSize`, `samplingParams.max_tokens`, `extra_body`) is copied into every model route, because a route's own `generationConfig` wins per field over the top-level block. |
+| `settings` | `{}` | Merged under the generated settings (the model routes it sets win). Its `model.generationConfig` (for example `contextWindowSize`, `samplingParams.max_tokens`, `extra_body`, `streamIdleTimeoutMs`) is copied into every model route, because a route's own `generationConfig` wins per field over the top-level block. `streamIdleTimeoutMs` defaults to `0` (disabled) on every route because Gym model servers emit only keepalive comments until generation finishes and `timeout` bounds the run; an explicit value wins. Qwen Code's separate 15-minute `QWEN_STREAM_MAX_LIFETIME_MS` cap is not controlled by `settings.json`. |
 | `network_access` | `inherit` | Egress of an agent-owned sandbox. `model_only` allows only the model servers' host and requires `runtime_archive`. |
 
 `subagent_model` works by writing a user-level `general-purpose` agent definition with that `model`. Its system
