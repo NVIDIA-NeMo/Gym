@@ -18,9 +18,9 @@ Clinical notes written from doctor-patient dialogues and rated by an LLM jury, f
 
 ### Scoring
 
-- Each judge reads the dialogue, the model's note and the reference note with MedHELM's prompt, and rates accuracy, completeness and clarity from 1 to 5 (temperature 0, 4,096 output tokens).
+- Each judge reads the dialogue, the model's note and the reference note with MedHELM's prompt, and rates accuracy, completeness and clarity from 1 to 5 (temperature 0, 16,384 output tokens).
 - `jury_score` is the mean of all ratings of a row, on the 1–5 scale. The headline metric is `mean/jury_score`, in the aggregate's `key_metrics` with `mean/jury_accuracy`, `mean/jury_completeness` and `mean/jury_clarity`. Gym's `reward` is `(jury_score - 1) / 4`, bounded to [0, 1] for the manifest contract.
-- **Compare `mean/jury_score`, not `mean/reward`, with MedHELM's Jury Score, and only when the jury is MedHELM's.** The default jury is not (see [The jury](#the-jury)).
+- **Compare `mean/jury_score`, not `mean/reward`, with MedHELM's Jury Score, and only when the jury is MedHELM's.** The default jury is Jury B (see [The jury](#the-jury)), not MedHELM's.
 - The aggregate also reports each judge's mean rating over the rows it rated (`jury_score/<judge>`), the mean ROUGE-1, ROUGE-2 and ROUGE-L F-measures against the reference note (`mean/rouge_1` and so on, with stemming, as in MedHELM), `empty_answer_rate` and `mean/answer_truncated`. Each rating in a row names the model that answered for the judge.
 - The note is the last assistant message. Reasoning left in its text (`<think>` or `<thinking>` blocks) is removed before the jury sees it.
 - An empty answer is not sent to the jury. It takes the lowest rating (`jury_score` 1, reward 0) and stays in the mean, with `failure_kind` `aci_bench:empty_response`.
@@ -31,9 +31,9 @@ Clinical notes written from doctor-patient dialogues and rated by an LLM jury, f
 ### Run conditions
 
 - Sampling: temperature 0.0 and 768 output tokens, as in MedHELM, with one repeat (`config.yaml`). No seed is set, for the policy model or the judges.
-- A model that reasons before it answers needs a larger limit, because its reasoning counts against it: at 768 it may return a cut-off note or none. MedHELM gave such models 4,000 output tokens (DeepSeek R1 and o3-mini among them); pass `--max-output-tokens 4000`. Check `empty_answer_rate` and `mean/answer_truncated` before reading a score.
+- A model that reasons before it answers needs a larger limit, because its reasoning counts against it: at 768 (or even 4,000) tokens, reasoning models can exhaust the budget before emitting a note and take an empty-answer score of 1.0. Pass `--max-output-tokens 16384` for reasoning models. Check `empty_answer_rate` and `mean/answer_truncated` before reading a score.
 - A model that rejects a sampling temperature runs with `++responses_create_params.temperature=null`.
-- Time: the `legacy_agent` environment server ends an episode after `default_episode_timeout_seconds` (21,600 by default), as `environment_server_timeout`. Within it, a task is one policy call, bounded by `max_output_tokens`, and one accepted reply from each judge. A judge reply is asked for at most `judge_max_attempts` times (3), and each attempt, with `call_judge`'s own transport retries, is bounded by `judge_timeout_seconds` (300), enforced in the resources server; an attempt that exceeds it masks the row as `judge_failed`. A full run therefore makes at least 120 policy calls and 360 judge calls.
+- Time: the `legacy_agent` environment server ends an episode after `default_episode_timeout_seconds` (21,600 by default), as `environment_server_timeout`. Within it, a task is one policy call, bounded by `max_output_tokens`, and one accepted reply from each judge. A judge reply is asked for at most `judge_max_attempts` times (3), and each attempt, with `call_judge`'s own transport retries, is bounded by `judge_timeout_seconds` (600), enforced in both the resources server and the HTTP client timeout to accommodate 16,384-token reasoning judge replies; an attempt that exceeds it masks the row as `judge_failed`. A full run therefore makes at least 120 policy calls and 360 judge calls.
 - Resume: a resumed run keeps its settled rows and takes another `--concurrency`; Gym refuses to resume with another output limit or another judge model, which change what is measured.
 - Submitted runs: set the run-level recovery controls under the benchmark in `driver.benchmarks`. A model failure such as a context-limit rejection is final, infrastructure faults are retried within the saved budget, and judge failures are graded again from the saved answer:
 
@@ -49,15 +49,36 @@ Clinical notes written from doctor-patient dialogues and rated by an LLM jury, f
 
 ### The jury
 
-MedHELM's jury is GPT-4o (`gpt-4o-2024-05-13`), Llama 3.3 70B Instruct and Claude 3.7 Sonnet (`claude-3-7-sonnet-20250219`). The default judges here are the models of the same three families that the default gateway serves:
+The default jury is **Jury B** (one proprietary model + two open-weight models across three distinct model families), chosen to remove the ceiling compression, length bias (`r = +0.546`), and low inter-judge agreement (`QWK 0.32–0.35`) measured on the earlier MedHELM-proxy jury (`validation.md` gives the full 11-model comparison):
 
-| Judge | MedHELM | Default here | Override |
-| --- | --- | --- | --- |
-| `aci_bench_judge_gpt` | `gpt-4o-2024-05-13` | `azure/openai/gpt-4.1` | `judge_gpt_model_name` |
-| `aci_bench_judge_llama` | `llama-3.3-70b-instruct` | `nvidia/meta/llama-3.3-70b-instruct` | `judge_llama_model_name` |
-| `aci_bench_judge_claude` | `claude-3-7-sonnet-20250219` | `azure/anthropic/claude-sonnet-4-6` | `judge_claude_model_name` |
+| Seat | Default here (Inference Hub) | OpenRouter override | Legacy MedHELM proxy | Override keys |
+| --- | --- | --- | --- | --- |
+| `aci_bench_judge_1` | `openai/openai/gpt-6.2-sol` | `openai/gpt-6.2-sol` | `azure/openai/gpt-4.1` | `judge_1_model_name`, `judge_gpt_model_name` |
+| `aci_bench_judge_2` | `nvidia/deepseek-ai/deepseek-v4.1-flash-1017` | `deepseek/deepseek-v4.1-flash-1017` | `nvidia/meta/llama-3.3-70b-instruct` | `judge_2_model_name`, `judge_deepseek_model_name`, `judge_llama_model_name` |
+| `aci_bench_judge_3` | `nvidia/zai-org/glm-5.3` | `z-ai/glm-5.3` | `azure/anthropic/claude-sonnet-4-6` | `judge_3_model_name`, `judge_glm_model_name`, `judge_claude_model_name` |
 
-The judges share one OpenAI-compatible endpoint, set with `JUDGE_BASE_URL` and `JUDGE_API_KEY` or the `judge_base_url` and `judge_api_key` overrides. MedHELM ran its three judges on Stanford Health Care's own deployments. Two of them are not served by the default gateway, and the third, Llama 3.3 70B, rates lower there than MedHELM's deployment did. Scores from the default jury are therefore not MedHELM scores: `validation.md` gives the measured difference, by judge, on the models both have. Where an endpoint serves MedHELM's judges, select them with the three overrides. Gateway model names are aliases, not pinned snapshots; record them with each result. A gateway also stops serving models: the third seat's default was `azure/anthropic/claude-sonnet-4-5` until 2026-11-30, when the default gateway stopped answering for it, and `validation.md` gives what the change of that seat does to the scores of the same answers.
+The judges share one OpenAI-compatible endpoint, set with `JUDGE_BASE_URL` and `JUDGE_API_KEY` or the `judge_base_url` and `judge_api_key` overrides. Gateway model names are aliases, not pinned snapshots; record them with each result. Scores from different juries are separate measurement series and should not be compared directly.
+
+**OpenRouter Jury B override:**
+
+```bash
+export JUDGE_BASE_URL=https://openrouter.ai/api/v1 JUDGE_API_KEY=...
+gym eval run --benchmark aci_bench --config model.yaml \
+  --split benchmark --output results/aci_bench/rollouts.jsonl \
+  ++judge_1_model_name=openai/gpt-6.2-sol \
+  ++judge_2_model_name=deepseek/deepseek-v4.1-flash-1017 \
+  ++judge_3_model_name=z-ai/glm-5.3
+```
+
+**MedHELM-parity CLI override** (historical comparison with the previous default jury; MedHELM originally ran `gpt-4o-2024-05-13`, `llama-3.3-70b-instruct` and `claude-3-7-sonnet-20250219` on Stanford Health Care's deployments, and the gateway proxy below stays within 0.02–0.08 of published MedHELM scores):
+
+```bash
+gym eval run --benchmark aci_bench --config model.yaml \
+  --split benchmark --output results/aci_bench/rollouts.jsonl \
+  ++judge_gpt_model_name=azure/openai/gpt-4.1 \
+  ++judge_llama_model_name=nvidia/meta/llama-3.3-70b-instruct \
+  ++judge_claude_model_name=azure/anthropic/claude-sonnet-4-6
+```
 
 ### Differences from MedHELM
 

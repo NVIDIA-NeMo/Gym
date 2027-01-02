@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Any, Literal
 
 from openai.types.responses import FunctionToolParam
@@ -244,6 +245,16 @@ class WebArenaEnvStateEasyInputMessage(NeMoGymEasyInputMessage):
     is_browser_screenshot: bool = True
     step: int = 0
     tab_context: dict[str, Any] | None = None
+
+
+SEED_FAILURE_HEADER = "x-ng-webarena-seed-failure"
+
+
+class WebArenaSeedFailure(StrEnum):
+    """Reason sent in the /seed_session header and forwarded as /run's detail.code."""
+
+    INITIAL_SETUP_FAILED = "webarena_initial_setup_failed"
+    SEED_UNAVAILABLE = "webarena_seed_unavailable"
 
 
 class WebArenaSeedSessionRequest(BaseModel):

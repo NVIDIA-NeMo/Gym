@@ -15,8 +15,11 @@
 from pathlib import Path
 
 
+_FAILURES_SUFFIX = "_failures"
+
+
 def failures_path_for(output_fpath: Path) -> Path:
-    return output_fpath.with_name(output_fpath.stem + "_failures.jsonl")
+    return output_fpath.with_name(output_fpath.stem + _FAILURES_SUFFIX + ".jsonl")
 
 
 def resubmit_offset_path_for(output_fpath: Path) -> Path:
@@ -88,6 +91,14 @@ def task_selection_path_for(output_fpath: Path) -> Path:
 def resolved_config_path_for(output_fpath: Path) -> Path:
     """`results/rollouts.jsonl` -> `results/rollouts_resolved_config.yaml`."""
     return output_fpath.with_stem(output_fpath.stem + "_resolved_config").with_suffix(".yaml")
+
+
+def saved_rollout_config_path(source: Path) -> Path:
+    """Locate an existing run configuration for reading, including from its failures sidecar."""
+    path = resolved_config_path_for(source)
+    if not path.is_file() and source.stem.endswith(_FAILURES_SUFFIX):
+        return resolved_config_path_for(source.with_name(source.stem.removesuffix(_FAILURES_SUFFIX) + ".jsonl"))
+    return path
 
 
 def exporter_run_id_path_for(output_fpath: Path, exporter: str) -> Path:

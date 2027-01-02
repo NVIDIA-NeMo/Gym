@@ -22,7 +22,7 @@ import hashlib
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -136,7 +136,8 @@ KEEP = ("_ng_task_index", "_ng_rollout_index", "_ng_rollout_id", "_ng_attempt_in
         "_ng_failure_terminal", "_ng_failure_counts_as_zero", "_ng_failure_max_attempts", "_ng_failure_id", "_ng_failure_stage",
         "stage_index", "_ng_failure_events", "_ng_failure_events_omitted", "_ng_omitted_rollout", "_ng_unrouted_run_error", "_ng_dispatch_drained", "_line", "reward",
         "mask_sample", "evaluation_completed", "evaluation_exclusion", "judge_failure_cause", "_ng_failure_http_status", "accepted_stage_omission", "_ng_elapsed_s",
-        "ng_policy_model_server", "_ng_rejudge_operation_id", "failure_outcome_action", "failure_outcome_attribution")
+        "ng_policy_model_server", "_ng_rejudge_operation_id", "failure_outcome_action", "failure_outcome_attribution",
+        "sandbox_lost_mid_run")
 # Only structural response facts leave the run host; response contents stay local.
 # A rollout store's attempt manifest, its attempt journal, or a run-tagged row: only the store can select those
 # attempts. Only their presence leaves the run host, never their content or the run id.
@@ -1019,8 +1020,10 @@ def followup_snapshot():
         return None
 initial_followups = followup_snapshot()
 source_snapshot = {name: sha256(os.path.join(a, name)) for name in source_files}
+# The absence of a benchmark-local config matters too: creating one switches the active pin from the shared file.
 accounting_files = (".gym_infra_retries", ".gym_accumulated_walltime", ".gym_job_chain", ".gym_infra_retry_extension",
-                    ".gym_chain_incomplete", "../resolved-config.yaml", "artifacts/rollouts_resubmit_offset")
+                    ".gym_chain_incomplete", "../resolved-config.yaml", "resolved-config.yaml",
+                    "artifacts/rollouts_resubmit_offset")
 accounting_snapshot = {name: sha256(os.path.join(d, name)) for name in accounting_files}
 try:
     chain = open(os.path.join(d, ".gym_job_chain")).read().split() if os.path.exists(os.path.join(d, ".gym_job_chain")) else []
@@ -1217,10 +1220,8 @@ stable_sources = (not changed_while_reading and source_snapshot == closing_snaps
                   and accounting_snapshot == {name: sha256(os.path.join(d, name)) for name in accounting_files}
                   and initial_followups is not None and initial_followups == followup_snapshot())
 collected["source_digests"] = source_snapshot if stable_sources else None
-# The scheduler accounting a resubmit must find unchanged under its lock: counters, chain, marker and claims.
-collected["accounting_snapshot"] = (
-    accounting_snapshot | initial_followups[1]
-) if stable_sources else None
+# Bind both config paths, counters, chain, marker and claims for the locked resubmit check on the run host.
+collected["accounting_snapshot"] = {**accounting_snapshot, **initial_followups[1]} if stable_sources else None
 # Do not upgrade a stale scheduler-state read into a fresh budget. The executor and generated job
 # recheck the durable unknown marker under the existing submission/admission boundary as well.
 unknown_reason = accounting_unknown_reason()
@@ -1414,6 +1415,7 @@ def _identity(row: Mapping[str, Any]) -> Identity | None:
 
 
 class CollectedEvidence(BaseModel):
+    pending_exports: dict[str, Literal["pending", "failed"]] = Field(default_factory=dict)
     materialized: list[dict[str, Any]] | None
     results: list[dict[str, Any]] | None
     failures: list[dict[str, Any]]

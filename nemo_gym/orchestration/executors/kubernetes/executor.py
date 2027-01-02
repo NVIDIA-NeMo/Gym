@@ -152,7 +152,7 @@ class KubernetesExecutor(BaseExecutor):
         base_run_dir: Path,
         benchmark_names: list[str],
     ) -> list[tuple[str, dict]]:
-        resolved_config_yaml = yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False)
+        resolved_config_yaml = self._resolved_config_text(config)
         manifests = []
         for name in benchmark_names:
             benchmark = config.driver.benchmarks[name]

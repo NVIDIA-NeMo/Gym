@@ -77,6 +77,11 @@ The prologue keeps its state in dot-files in the benchmark directory:
 
 For a submitted Slurm benchmark, recovery reads the existing materialized inventory, results, failure sidecar, quality report, scheduler state and retry/time counters before choosing an action. It requires the saved resumable configuration and a job script that supports budget-preserving recovery.
 
+When a submission contains several benchmarks, a recovery that changes the Gym revision or walltime saves
+`resolved-config.yaml` in the selected benchmark's directory. Other benchmarks keep their settings. Recovery
+uses the shared configuration until the benchmark has its own copy. If the configuration changes while recovery
+is deciding what to queue, inspect the run again before retrying.
+
 For managed rollouts on a remote host, recovery uses the saved `driver.gym_install` repository and immutable commit to run the authoritative Store reader over SSH. The temporary installation and read are bounded by a size-aware limit (see `NEMO_GYM_REMOTE_READER_TIMEOUT_S` below), with one retry at twice the bound after a timeout or a failed SSH hop; recovery checks the imported source, exact job directory, stable artifact snapshots and saved submission configuration. An unavailable runtime, an unpinned ref, or an older pinned version without the reader stops recovery. It does not silently upgrade the saved version or copy saved answers to the caller.
 
 Use the submission ID printed by `gym eval submit` and the benchmark name. Select an aggregate entry by its saved `agent_ref.name` and, where needed, `_ng_environment_server`; its position in the aggregate array is not an identity.
@@ -96,6 +101,7 @@ The JSON response separates dispatch from acceptance:
 | --- | --- |
 | `ok` | The requested recovery operation was supported and completed. A successful NOOP does not certify the evaluation. |
 | `dispatched` | The action actually taken; null means no job or re-verification was dispatched. |
+| `exports` | With `--inspect`, lists each unfinished post-run exporter as `pending` or `failed`. With `--recover`, lists the results of the exports attempted. |
 | `gate_task.status = RUNNING` | A job for the run is already live; recovery does not queue a duplicate. |
 | `PLANNED` | `--inspect` found eligible work or supported saved-answer re-verification and dispatched nothing; `warnings` says `PLANNED (NOT DISPATCHED)`. |
 | `RESUMING` | Eligible work was submitted or supported saved-answer re-verification was dispatched. Only a dispatch reports it. |
@@ -103,6 +109,16 @@ The JSON response separates dispatch from acceptance:
 | `SUCCESS` | Requires complete results and every acceptance gate. Trial health can pass only when supported, source-bound operation and grading observations cover every expected identity; completion alone is insufficient. |
 
 Completed answers, ordinary incorrect answers and supported final model zeros are not regenerated. Judge-only failures request re-verification of saved answers: on Slurm, a submission that deploys no model service re-judges in place within its remaining allowance, and a run that served its own model gets a judge-only job on a CPU partition (the saved config's CPU pool, or `--judge-partition`; without a CPU partition the refusal names the option). The judge-only job prepares the benchmark data first, as the run did, because a resources server can read a prepared file when it starts. A run containing both judge failures and missing or retryable policy work is resubmitted; the resumed run re-judges the saved judge failures before its policy work, while its judge servers are up, and again at the end of the run.
+
+### Retry unfinished exports
+
+Run `gym eval resubmit "$GYM_JOB_ID" gpqa --recover --inspect` to check delivery without uploading anything.
+For a complete run with no live job, omit `--inspect` to retry missing, interrupted or failed post-run exports
+without running the model again. NeMo Gym skips exporters with a `succeeded` or `skipped` result in
+`exports/<exporter>.result.json`. It attempts each remaining exporter even if an earlier one fails.
+
+An export failure sets `ok` to `false`. The operator verdict names the remaining exports separately from
+evaluation health, so a successful evaluation can still need a delivery retry.
 
 ### Where the remote readers run
 

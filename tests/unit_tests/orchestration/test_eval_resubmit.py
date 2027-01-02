@@ -36,6 +36,7 @@ from nemo_gym.orchestration.executors.kubernetes import KubernetesExecutor
 from nemo_gym.orchestration.executors.otel import COLLECTOR_PORTS_MARKER, render_collector_config
 from nemo_gym.orchestration.executors.slurm import SlurmExecutor
 from nemo_gym.orchestration.executors.slurm.resume_script import RETRY_FILE_NAME, render_resume_prologue
+from nemo_gym.orchestration.executors.slurm.scheduler import _sbatch_command
 from nemo_gym.orchestration.executors.slurm.script import COLLECTOR_LOCAL_DIR_MARKER, build_sbatch_script
 from nemo_gym.orchestration.jobs import (
     INDEX_RESTORE_JOURNAL_NAME,
@@ -170,12 +171,32 @@ def test_resubmit_queues_job_sh_from_its_job_dir_and_records_the_new_id(tmp_path
 
     job = resubmit(*_handle(job_dir))
 
-    assert job == BenchmarkJob(benchmark="gsm8k", job_dir=str(job_dir), job_id="4242")
+    assert job == BenchmarkJob(benchmark="gsm8k", job_dir=str(job_dir), job_id="4242", resubmitted_after=["100"])
     assert (slurm_bin / "cwd").read_text().strip() == str(job_dir)
     # Both stores `persist()` writes now name the new job; the other benchmark is untouched.
     index = SubmissionRecord.load(json.loads((local_index_dir() / f"{job_dir.parent.name}.json").read_text()))
     for record in (_record(job_dir), index):
         assert [(b.benchmark, b.job_id) for b in record.benchmarks] == [("gsm8k", "4242"), ("mmlu", "101")]
+        assert record.benchmark_job("gsm8k") == job
+
+
+def test_a_resubmitted_job_sees_the_same_run_dir_path_as_the_first_job(
+    tmp_path: Path, slurm_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Slurm starts the job's shell in the job dir with the environment sbatch had, PWD included.
+    (slurm_bin / "sbatch").write_text(
+        '#!/bin/bash\nenv --chdir="$(dirname "${@: -1}")" bash -c \'echo "$PWD"\' >> "$(dirname "$0")/job_pwd"\necho 4242\n'
+    )
+    (tmp_path / "storage").mkdir()
+    (tmp_path / "alias").symlink_to(tmp_path / "storage")
+    job_dir = _staged_run(tmp_path / "alias")
+    monkeypatch.chdir(tmp_path)
+
+    LocalConnection().run([_sbatch_command("gsm8k", job_dir / "job.sh")])
+    resubmit(*_handle(job_dir))
+
+    first, resubmitted = (slurm_bin / "job_pwd").read_text().splitlines()
+    assert first == resubmitted == str(job_dir.resolve())
 
 
 def test_resubmit_keeps_the_log_sources_planned_at_submit(tmp_path: Path, slurm_bin: Path) -> None:
@@ -514,6 +535,8 @@ def test_resubmit_only_queues_and_asks_the_job_to_reset_its_state(tmp_path: Path
     assert sorted(p.name for p in (job_dir / "artifacts").iterdir()) == ["rollouts_failures.jsonl"]
     assert (job_dir / RETRY_FILE_NAME).read_text() == "3\n"
     assert _sbatch_env(slurm_bin)["GYM_RESUBMIT"] == "1"
+    # What sbatch answered stays with the job, in case the reply is lost.
+    assert next(tmp_path.rglob(".gym_submitted_job")).read_text().split() == ["4242", ":0"]
 
 
 def _run_prologue(prologue: str, job_dir: Path, env: dict[str, str]) -> subprocess.CompletedProcess:

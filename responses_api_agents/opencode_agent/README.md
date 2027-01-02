@@ -8,6 +8,9 @@ Direct local `/v1/responses` remains available without a Resources binding.
 
 The agent runs OpenCode 1.19.6 by default. `opencode_version: "2.3.2"` selects OpenCode 2 through the same
 adapter; see [OpenCode 2](#opencode-2) for what differs.
+Sandbox sessions also accept a [full commit SHA](../../fern/versions/latest/pages/evaluation/harness.mdx#test-a-commit-before-release) in `opencode_version`
+and an optional GitHub fork URL in `opencode_repo`. Use Linux x86_64 with glibc and `sha256sum` and leave
+`sandbox_executable_path` and `sandbox_executable_sha256` unset.
 
 The default was 1.17.11 before. A config without `opencode_version` now runs 1.19.6, so its scores are not comparable
 with earlier runs. A config that supplies OpenCode, or files built for one release of it, sets `opencode_version` to

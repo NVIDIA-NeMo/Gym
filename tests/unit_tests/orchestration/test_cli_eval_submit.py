@@ -775,6 +775,24 @@ class TestEvalSubmitThroughTheRealCli:
 
         assert "[dev]" in capsys.readouterr().out
 
+    @pytest.mark.parametrize("as_json", [False, True])
+    def test_a_job_slurm_may_have_queued_is_not_called_failed(self, tmp_path, monkeypatch, capsys, as_json):
+        monkeypatch.setenv("COLUMNS", "1000")
+        record = _record(failed=True)
+        record.benchmarks[0].error = "sbatch: error: Batch job submission failed: Socket timed out on send/recv"
+        self._fake_executor(monkeypatch, record)
+        self._argv(monkeypatch, _config_file(tmp_path), *(["--json"] if as_json else []))
+
+        with pytest.raises(SystemExit) as exit_info:
+            main()
+
+        assert exit_info.value.code == 1
+        captured = capsys.readouterr()
+        assert "failed to submit" not in captured.err
+        assert f"check `gym job status {record.gym_job_id}`" in captured.err
+        if not as_json:
+            assert f"unknown {record.benchmarks[0].benchmark}: sbatch: error" in captured.out
+
     def test_resolve_only_stdout_parses_whole_and_no_executor_runs(self, tmp_path, monkeypatch, capsys):
         class _NeverExecutor:
             def run(self, config, *, dry_run: bool = False):

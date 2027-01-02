@@ -18,6 +18,7 @@ from pathlib import Path
 
 from nemo_gym import CACHE_DIR
 from nemo_gym.config import CACHE_DIR_KEY_NAME, maybe_get_global_config_dict
+from nemo_gym.sandbox import SandboxPlatform
 
 
 # Wheel metadata reports 0.0.0 and wheels omit runtime assets.
@@ -27,6 +28,18 @@ HERMES_DEFAULT_SOURCE = _RUNTIME["source"]
 HERMES_SOURCE = os.environ.get("HERMES_SPEC") or HERMES_DEFAULT_SOURCE
 HERMES_PYTHON_VERSION = _RUNTIME["python-version"]
 HERMES_COMMIT = HERMES_SOURCE.rsplit("@", 1)[1]
+HERMES_EXCLUDED_PROGRAMS = tuple(sorted(_RUNTIME["excluded-programs"]))
+# Hermes's own check runs each packed program in the sandbox. Without a program Hermes degrades silently, so setup fails.
+PROGRAM_CHECK = """
+import json, pathlib, sys
+from pm.registry import get_package
+from pm.store import current_target
+programs = pathlib.Path(sys.prefix, "hermes-programs")
+for name, program in json.loads((programs / "programs.json").read_text()).items():
+    if reason := get_package(name).verify(programs / program["entry"], current_target()):
+        sys.exit(f"Hermes cannot run its {name} in this sandbox: {reason}")
+"""
+PROGRAM_PACKER = Path(__file__).with_name("pack_programs.py")
 
 
 @functools.cache
@@ -103,7 +116,17 @@ def _host_python() -> Path:
     if bundled_host_source() is not None:
         if sys.platform == "linux":
             _require_supported_glibc()
-        return Path(sys.prefix) / "hermes-runtime" / "bin/python3"
+        prefix = Path(sys.prefix) / "hermes-runtime"
+        python = prefix / "bin/python3"
+        # Portable bundles bypass the sandbox installer. Check in the task image, where the binaries will run.
+        # A bundle built before Gym packed programs has no such directory.
+        if (prefix / "hermes-programs").is_dir():
+            result = subprocess.run(
+                [python, "-I", "-c", PROGRAM_CHECK], capture_output=True, text=True, errors="replace", timeout=120
+            )
+            if result.returncode:
+                raise RuntimeError(f"Portable Hermes program check failed: {result.stderr[-2000:]}")
+        return python
     source = source_checkout()
     env = os.environ.copy()
     environment = source.parent / f"venv-{HERMES_PYTHON_VERSION}"
@@ -148,3 +171,21 @@ def stage_source(source: Path, site_packages: Path) -> None:
 
     shutil.copytree(source, tree, symlinks=True, ignore=ignore)
     (site_packages / "hermes-source.pth").write_text("hermes-source\n")
+
+
+def stage_programs(source: Path, destination: Path, *, platform: SandboxPlatform, excluded: tuple[str, ...]) -> None:
+    """Pack the programs Hermes installs into ``destination``, built for ``platform``, with Hermes's own installer.
+
+    Its downloads stay beside the source checkout in the host cache, so another build needs no network.
+    """
+    # Hermes's name for the platform: linux-x64, linux-arm64, or the same with -musl.
+    architecture = {"x86_64": "x64", "aarch64": "arm64"}[platform.arch]
+    target = f"linux-{architecture}" + ("-musl" if platform.libc == "musl" else "")
+    destination.mkdir()
+    with tempfile.TemporaryDirectory() as home:
+        subprocess.run(
+            [sys.executable, "-B", PROGRAM_PACKER, source, destination, target] + list(excluded),
+            # Hermes installs into HERMES_RUNTIME_DIR and keeps partial downloads in HERMES_HOME.
+            env={**os.environ, "HERMES_RUNTIME_DIR": str(source.parent / "programs"), "HERMES_HOME": home},
+            check=True,
+        )
