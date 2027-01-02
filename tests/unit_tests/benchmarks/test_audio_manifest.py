@@ -187,6 +187,26 @@ def test_write_jsonl_rejects_empty_output_without_touching_existing_data(tmp_pat
     assert not (tmp_path / "bench.jsonl.tmp").exists()
 
 
+def test_write_jsonl_drops_the_aggregate_metrics_that_collation_kept_for_the_previous_rows(tmp_path: Path) -> None:
+    # A run's data collation writes <stem>_metrics.json beside the prepared rows and refuses later rows that do not
+    # match it, so a smoke prepare, a run and a wider prepare would leave the next run unable to start.
+    output = tmp_path / "data" / "bench.jsonl"
+    metrics = output.with_name("bench_metrics.json")
+    conflict = output.with_name("bench_metrics_conflict.json")
+    unrelated = output.with_name("other_metrics.json")
+    am.write_jsonl(output, [{"a": 1}], code_files=[], options={"max_samples_per_profile": 1})
+    for path in (metrics, conflict, unrelated):
+        path.write_text('{"Number of examples": 1}')
+
+    with pytest.raises(ValueError, match="No rows"):  # rows left as they were: their metrics still describe them
+        am.write_jsonl(output, iter(()), code_files=[])
+    assert metrics.exists() and conflict.exists()
+
+    am.write_jsonl(output, [{"a": 1}, {"a": 2}], code_files=[], options={"max_samples_per_profile": 2})
+    assert not metrics.exists() and not conflict.exists()
+    assert unrelated.exists(), "only the metrics of the rewritten file are removed"
+
+
 def test_write_rows_stamps_only_the_options_that_were_set_and_currency_check_follows(tmp_path: Path) -> None:
     code = tmp_path / "prepare.py"
     code.write_text("v1")
