@@ -387,6 +387,42 @@ class TestCVDPServerVerify:
         assert result.mask_sample is False
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("exit_code,reward", [(0, 1.0), (1, 0.0), (-1, 0.0)])
+    async def test_long_harness_output_is_cut_in_the_row_and_not_in_the_grade(self, exit_code, reward):
+        body_dict = _make_body(output_text=f"```systemverilog\n{SAMPLE_RTL}\n```")
+        output = "first line\n" + "é" * 5_000_000 + "\nlast line"
+        with patch.object(
+            self.server._harness, "_run_service", new_callable=AsyncMock, return_value=(exit_code, output)
+        ):
+            result = await self.server.verify(_make_request(body_dict))
+        assert result.reward == reward
+        assert result.container_services[0]["exit_code"] == exit_code
+        assert result.evaluation_completed and not result.mask_sample
+        for saved in (result.container_stderr, result.container_services[0]["stderr"]):
+            assert "first line" in saved and saved.endswith("last line")
+            assert f"[... {len(output.encode()) - 1_000_000} bytes omitted ...]" in saved
+        assert len(result.model_dump_json().encode()) < 2_100_000
+
+    @pytest.mark.asyncio
+    async def test_short_harness_output_is_saved_whole(self):
+        body_dict = _make_body(output_text=f"```systemverilog\n{SAMPLE_RTL}\n```")
+        output = "x" * 1_000_000
+        with patch.object(self.server._harness, "_run_service", new_callable=AsyncMock, return_value=(1, output)):
+            result = await self.server.verify(_make_request(body_dict))
+        assert result.container_services == [{"service": "direct", "exit_code": 1, "stderr": output}]
+        assert result.container_stderr == f"[direct] {output}"
+
+    @pytest.mark.asyncio
+    async def test_long_output_of_a_failed_verification_is_cut(self):
+        body_dict = _make_body(output_text=f"```systemverilog\n{SAMPLE_RTL}\n```")
+        failure = CVDPInfrastructureError("sandbox exec failed: " + "x" * 10_000_000)
+        with patch.object(self.server._harness, "_run_service", new_callable=AsyncMock, side_effect=failure):
+            result = await self.server.verify(_make_request(body_dict))
+        assert result.mask_sample and not result.evaluation_completed
+        assert result.failure_reason.startswith("sandbox exec failed: ")
+        assert len(result.model_dump_json().encode()) < 2_100_000
+
+    @pytest.mark.asyncio
     async def test_verify_missing_compose_is_masked_not_zero(self):
         harness_no_compose = {"src/.env": "SIM=icarus\n"}
         body_dict = _make_body(
