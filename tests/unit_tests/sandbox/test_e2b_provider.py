@@ -3221,16 +3221,16 @@ async def test_a_create_cancelled_through_a_cancel_scope_still_kills_the_sandbox
     assert FakeSandbox.instances[-1].killed
 
 
-@pytest.mark.parametrize("name", ["e2b.yaml", "agentenv.yaml"])
+@pytest.mark.parametrize("name", ["e2b.yaml", "agentenv.yaml", "blinkvm.yaml"])
 def test_the_shipped_configs_build_a_provider(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from omegaconf import OmegaConf
 
-    for variable in ("E2B_API_KEY", "E2B_API_URL", "E2B_SANDBOX_URL"):
+    for variable in ("E2B_API_KEY", "E2B_API_URL", "E2B_SANDBOX_URL", "E2B_DOMAIN"):
         monkeypatch.delenv(variable, raising=False)
     configs = Path(e2b_provider.__file__).parent / "configs"
     loaded = OmegaConf.load(configs / name)
-    if name == "agentenv.yaml":
-        # It holds only what AgentENV changes and pulls in e2b.yaml for the rest, as the config loader merges them.
+    if name in ("agentenv.yaml", "blinkvm.yaml"):
+        # It holds only what the service changes and pulls in e2b.yaml for the rest, as the config loader merges them.
         assert list(loaded.config_paths) == ["nemo_gym/sandbox/providers/e2b/configs/e2b.yaml"]
         loaded = OmegaConf.merge(OmegaConf.load(configs / "e2b.yaml"), loaded)
     config = OmegaConf.to_container(loaded, resolve=True)
@@ -3245,6 +3245,12 @@ def test_the_shipped_configs_build_a_provider(name: str, monkeypatch: pytest.Mon
         assert provider._snapshots.keep_guest_clock and provider._snapshots.send_names
         assert not provider._snapshots.list_by_name, "a checkpoint release must not wait for the cell's listing"
         assert provider._operations.new_sandbox_grace_s == 15.0
+    elif name == "blinkvm.yaml":
+        assert provider._connection.domain == "blinkvm.dev" and provider._connection.api_url is None
+        assert provider._create.timeout_s == 3600.0 and provider._create.auto_resume is False
+        assert provider._create.restore_login_env and provider._exec.user == "root"
+        assert provider._snapshots.send_names and not provider._snapshots.list_by_name
+        assert not provider._snapshots.keep_guest_clock and provider._create.renew_ttl_s is None
     else:
         assert not provider._create.restore_login_env and provider._create.renew_ttl_s is None
         assert not provider._snapshots.send_names and not provider._snapshots.list_by_name

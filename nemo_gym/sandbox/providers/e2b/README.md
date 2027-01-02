@@ -259,6 +259,12 @@ for the rest, so pass it alone. If the cell serves a certificate the system does
 certificate; TLS verification stays on. `scripts/agentenv_cleanup.py` lists and deletes leftover
 snapshots and sandboxes after a run.
 
+`configs/blinkvm.yaml` is this provider pointed at [BlinkVM](https://blinkvm.dev), which serves the
+E2B API. Set `E2B_API_KEY` to a BlinkVM sandbox key; `E2B_DOMAIN` defaults to `blinkvm.dev`
+(`eu.blinkvm.dev` runs sandboxes in Frankfurt). Like `agentenv.yaml`, it pulls in `configs/e2b.yaml`, runs
+commands as root, restores each image's login `PATH` and sends snapshot names, so pass it alone. The
+template builder above works with the same variables.
+
 ## Security and Isolation
 
 E2B supplies the remote sandbox isolation boundary; a custom gateway's operator controls its

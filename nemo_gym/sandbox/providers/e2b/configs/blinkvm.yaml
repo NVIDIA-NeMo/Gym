@@ -1,0 +1,36 @@
+# BlinkVM sandbox provider config: the E2B provider pointed at BlinkVM (https://blinkvm.dev).
+#
+# BlinkVM speaks the E2B API. This file holds only what BlinkVM changes and pulls in e2b.yaml for the
+# rest, so pass it alone. Swap it in for another provider config in `+config_paths`:
+#
+#   gym env start \
+#     --config responses_api_agents/mini_swe_agent_2/configs/mini_swe_agent_2.yaml \
+#     --config nemo_gym/sandbox/providers/e2b/configs/blinkvm.yaml \
+#     --config responses_api_models/vllm_model/configs/vllm_model.yaml
+#
+# Environment:
+#   E2B_API_KEY   BlinkVM sandbox key
+#   E2B_DOMAIN    optional; blinkvm.dev when unset, eu.blinkvm.dev to run sandboxes in Frankfurt
+#
+# Build templates from OCI images with the bundled helper and the same variables
+# (E2B_DOMAIN=blinkvm.dev E2B_API_KEY=... python -m nemo_gym.sandbox.providers.e2b.build ...).
+#
+# BlinkVM snapshots save the whole VM, so a sandbox restored from a checkpoint continues the
+# processes it was running (the provider's `capabilities.snapshot_keeps` includes `processes`).
+config_paths:
+  - nemo_gym/sandbox/providers/e2b/configs/e2b.yaml
+sandbox:
+  e2b:
+    connection:
+      # API, command and file traffic, and port URLs (<port>-<sandbox id>.<domain>) all use this domain.
+      domain: ${oc.env:E2B_DOMAIN,blinkvm.dev}
+    create:
+      # Keep the PATH each task image declares in the login shells E2B runs commands in (Debian images reset it).
+      restore_login_env: true
+    exec:
+      # Task images expect root, as on OpenSandbox.
+      user: root
+    snapshots:
+      # A failed or cancelled snapshot request is cleaned up by its name. A named snapshot is visible to the
+      # whole team. e2b.yaml's `list_by_name: false` stays.
+      send_names: true
