@@ -445,7 +445,7 @@ when nothing is eligible for retry. See [Resume interrupted runs](#resume-interr
 | `--exclude-tasks PATTERNS` | Comma-separated task names or globs to leave out. |
 | `--limit` | Maximum number of tasks to validate. |
 | `--concurrency` | Maximum number of concurrent tasks. |
-| `--output`, `-o` | Output rollouts JSONL file. |
+| `--output`, `-o` | Output rollouts JSONL file (not a directory; e.g. `results/rollouts.jsonl`). |
 
 ```bash
 gym dataset validate my-dataset --sandbox opensandbox
@@ -917,7 +917,7 @@ In place of `--benchmark`, a positional `TARGET` runs a dataset in the Harbor ta
 | `--agent`, `-a` | Agent instance to collect rollouts with. |
 | `--allow-unsupported-pairing` | Run even if the environment's resources server does not declare support for the selected agent or model type. |
 | `--input`, `-i` | Input tasks JSONL file. |
-| `--output`, `-o` | Output rollouts JSONL file. |
+| `--output`, `-o` | Output rollouts JSONL file (not a directory; e.g. `results/rollouts.jsonl`). |
 | `--limit` | Maximum number of tasks to run. |
 | `--task-ids ID[,ID...]` | Run only these tasks of the input, selected by the id each row stores (`task_id`, `problem_id` or `instance_id`), with every copy of each. A subset run: when the run starts, the selection is written to `rollouts_task_selection.json` beside the output; resume keeps it; `gym eval resubmit --recover --inspect`, the MLflow run (tag `gym_task_selection=subset` with `gym_task_ids_sha256`) and `gym eval compare` label the score a subset score. Ids Hydra reads as numbers lose a leading zero or an exponent: quote them or use `--task-ids-file`. Not with `--limit`. |
 | `--task-ids-file PATH` | As `--task-ids`, from a file with one task id per line; blank lines and lines starting with `#` are skipped. Use it for a named, versioned subset. |

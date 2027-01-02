@@ -12813,6 +12813,104 @@ class TestE2EExampleSplitRejected:
             E2ERolloutCollectionConfig.model_validate({"output_jsonl_fpath": "out.jsonl", "split": "test"})
 
 
+class TestOutputJsonlFpathValidation:
+    @pytest.mark.parametrize("name", ["out-b", ".hidden"])
+    def test_e2e_rejects_nonexistent_suffixless_output(self, tmp_path: Path, name: str) -> None:
+        output = tmp_path / name
+        assert not output.exists()
+        with pytest.raises(ConfigError, match=r"output_jsonl_fpath.*--output.*rollouts JSONL file") as exc_info:
+            E2ERolloutCollectionConfig.model_validate({"output_jsonl_fpath": str(output), "split": "benchmark"})
+        assert f"--output {output / 'rollouts.jsonl'}" in str(exc_info.value)
+        assert not output.exists()
+
+    @pytest.mark.parametrize(
+        ("config_cls", "required"),
+        [
+            (E2ERolloutCollectionConfig, {"split": "benchmark"}),
+            (RolloutCollectionConfig, {"input_jsonl_fpath": "in.jsonl"}),
+        ],
+    )
+    @pytest.mark.parametrize("name", ["out-b", "out.v1"])
+    def test_rejects_trailing_slash(self, tmp_path: Path, config_cls, required, name: str) -> None:
+        raw = f"{tmp_path / name}/"
+        with pytest.raises(ConfigError, match=r"output_jsonl_fpath.*--output.*rollouts JSONL file") as exc_info:
+            config_cls.model_validate({"output_jsonl_fpath": raw, **required})
+        assert f"--output {tmp_path / name / 'rollouts.jsonl'}" in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        ("config_cls", "required"),
+        [
+            (E2ERolloutCollectionConfig, {"split": "benchmark"}),
+            (RolloutCollectionConfig, {"input_jsonl_fpath": "in.jsonl"}),
+        ],
+    )
+    @pytest.mark.parametrize("name", ["existing", "existing.v1"])
+    def test_rejects_existing_directory(self, tmp_path: Path, config_cls, required, name: str) -> None:
+        output = tmp_path / name
+        output.mkdir()
+        with pytest.raises(ConfigError, match=r"output_jsonl_fpath.*--output.*rollouts JSONL file") as exc_info:
+            config_cls.model_validate({"output_jsonl_fpath": str(output), **required})
+        assert f"--output {output / 'rollouts.jsonl'}" in str(exc_info.value)
+
+    def test_rejects_symlink_to_existing_directory(self, tmp_path: Path) -> None:
+        target = tmp_path / "real_dir"
+        target.mkdir()
+        link = tmp_path / "link.jsonl"
+        link.symlink_to(target)
+        with pytest.raises(ConfigError, match=r"output_jsonl_fpath.*--output.*rollouts JSONL file"):
+            E2ERolloutCollectionConfig.model_validate({"output_jsonl_fpath": str(link), "split": "benchmark"})
+
+    @pytest.mark.parametrize(
+        ("config_cls", "required"),
+        [
+            (E2ERolloutCollectionConfig, {"split": "benchmark"}),
+            (RolloutCollectionConfig, {"input_jsonl_fpath": "in.jsonl"}),
+        ],
+    )
+    @pytest.mark.parametrize("relative", ["out-c/rollouts.jsonl", "results/run.v1.jsonl"])
+    def test_accepts_normal_file_path(self, tmp_path: Path, config_cls, required, relative: str) -> None:
+        output = str(tmp_path / relative)
+        config = config_cls.model_validate({"output_jsonl_fpath": output, **required})
+        assert config.output_jsonl_fpath == output
+
+    def test_no_serve_still_accepts_in_memory_placeholder(self) -> None:
+        config = RolloutCollectionConfig.model_validate(
+            {"output_jsonl_fpath": "<in-memory>", "input_jsonl_fpath": "<in-memory>"}
+        )
+        assert config.output_jsonl_fpath == "<in-memory>"
+
+    def test_e2e_entrypoint_fails_before_data_prep_or_server_start(self, tmp_path: Path, monkeypatch, capsys) -> None:
+        from unittest.mock import patch
+
+        from nemo_gym.cli import eval as eval_cli
+        from nemo_gym.data import dataset_preparation
+
+        output = tmp_path / "out-b"
+        assert not output.exists()
+        monkeypatch.setattr(
+            eval_cli,
+            "get_global_config_dict",
+            lambda: DictConfig({"output_jsonl_fpath": str(output), "split": "benchmark"}),
+        )
+        monkeypatch.setattr(eval_cli, "_validate_split_datasets_declared", lambda split, configs: None)
+        with (
+            patch.object(dataset_preparation, "TrainDataProcessor") as mock_processor,
+            patch.object(eval_cli, "ServerSupervisor") as mock_supervisor,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            eval_cli.e2e_rollout_collection()
+        assert exc_info.value.code != 0
+        captured = capsys.readouterr()
+        # Rich wraps long console lines when stderr/stdout is not a TTY.
+        output_text = " ".join((captured.err + captured.out).split())
+        assert "output_jsonl_fpath" in output_text
+        assert "--output" in output_text
+        assert "rollouts JSONL file" in output_text
+        mock_processor.assert_not_called()
+        mock_supervisor.assert_not_called()
+        assert not output.exists()
+
+
 class TestAgentMapRouting:
     """Pins the agent_map / agent_name routing contract (see dataset-decoupling RFC).
 
