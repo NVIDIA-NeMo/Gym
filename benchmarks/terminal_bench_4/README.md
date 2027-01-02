@@ -29,6 +29,11 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
 - `terminal_bench_4/miniswe_legacy_agent` (deprecated): mini-SWE 2.4.6 in
   `miniswe_sandboxed_agent`, over the legacy `/run` relay of the TB4 resources server. It stays for comparison until that
   server is retired; "The `/run` profile" and its subsections describe this path.
+- `terminal_bench_4/hermes` runs [Hermes](../../responses_api_agents/hermes_agent/README.md)
+  in the same Harbor task sandboxes as the mini-SWE profile. Hermes loads any MCP servers and skills a task declares.
+  The preset allows up to 8 hours (`tb4_agent_max_timeout_sec`) and 500 turns (`tb4_max_steps`).
+  `--concurrency` sets how many episodes the collector and Hermes can run at once. Both default to 66,
+  so episodes can start work as soon as they receive their sandboxes.
 
 ## Artificial Analysis comparison
 
@@ -98,13 +103,13 @@ to be ready; on this path they are deployment settings too, under
 with a process kill, the agent's own memory blowup is graded; with a whole-sandbox
 kill (the deployment's default without the label), the row is lost and rerun.
 
-Select tasks with `--only-tasks` and `--exclude-tasks`. `--agent-type` runs
-another harness on the same tasks with its own shipped limits, not the Artificial
-Analysis settings: `hermes_agent`, for example, keeps 30 turns and a
-21,600-second runner, below the tasks' 28,800-second agent budget. Only the
-episode bound carries over, so those scores are not comparable with this
-profile's. `++tb4_max_steps`, `++tb4_step_timeout_sec` and
-`++tb4_agent_max_timeout_sec` apply to mini-SWE only.
+Select tasks with `--only-tasks` and `--exclude-tasks`. To use another harness
+with its benchmark settings, change `--benchmark` in the command above to the
+corresponding preset, such as `--benchmark terminal_bench_4/hermes`.
+Using `--agent-type` on the mini-SWE profile keeps the episode bound but loads
+the selected harness's shipped limits. For example, `--agent-type hermes_agent`
+gives Hermes 30 turns and 21,600 seconds. The mini-SWE profile's step and
+timeout overrides do not apply to a replacement harness.
 
 ### Scoring
 

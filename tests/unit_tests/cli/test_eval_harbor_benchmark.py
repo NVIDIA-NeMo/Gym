@@ -407,6 +407,18 @@ def _merged_run_config(tmp_path: Path, config: dict, agent_type: str | None, ove
     return merged, server
 
 
+def test_terminal_bench_hermes_can_run_every_admitted_episode(tmp_path: Path) -> None:
+    """An episode waiting for a Hermes slot already holds a sandbox and spends its task budget."""
+    preset = Path(asset_config_path("benchmark", "terminal_bench_4/hermes"))
+    merged, server = _merged_run_config(tmp_path, yaml.safe_load(preset.read_text()), agent_type=None)
+    agent = merged[merged[server].environment_servers.harbor.agent_server.name].responses_api_agents.hermes_agent
+    assert agent.concurrency == 66  # One pass over all tasks.
+    assert merged.num_samples_in_parallel == agent.concurrency
+
+    merged.num_samples_in_parallel = 72  # --concurrency for a run with repeats.
+    assert agent.concurrency == 72
+
+
 @pytest.mark.parametrize("agent_type", [None, "hermes_agent"])
 def test_the_benchmarks_server_settings_win_in_the_runs_merged_config(tmp_path: Path, agent_type) -> None:
     """The run's config files, merged as Gym merges them, carry the benchmark's episode bound over the server's own

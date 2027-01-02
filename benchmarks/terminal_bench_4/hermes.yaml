@@ -1,0 +1,29 @@
+# Terminal-Bench 4.1 with Hermes on the same Harbor task folders as miniswe.yaml.
+# The Harbor environment server lends each task sandbox to a Hermes agent session and grades the result
+# in a separate verifier sandbox. See "Run" in README.md.
+harbor_target: terminal_bench_4
+config_paths:
+- responses_api_agents/hermes_agent/configs/hermes_agent.yaml
+
+# Admit one pass over the 66 tasks at a time. --concurrency sets both the collector and Hermes limits.
+num_samples_in_parallel: 66
+
+hermes_agent:
+  responses_api_agents:
+    hermes_agent:
+      # Each admitted episode already holds its task sandbox and spends its budget while waiting for Hermes.
+      concurrency: ${num_samples_in_parallel}
+      # The shipped 21,600 s would cut the tasks' 8-hour agent budget short by two hours.
+      sandbox_runner_timeout_seconds: ${oc.select:tb4_agent_max_timeout_sec,28800}
+      # Match mini-SWE's step limit on this benchmark. The shipped Hermes profile allows only 30 turns.
+      max_turns: ${oc.select:tb4_max_steps,500}
+      # Restore Hermes's per-command timeout from the shipped config's 60 s.
+      terminal_timeout: 180
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      # Allow time for harness setup, the 8-hour agent budget, verification and grace as in miniswe.yaml.
+      default_episode_timeout_seconds: ${oc.select:tb4_episode_timeout_sec,54000}
+      # Cover Hermes's sandbox_install_timeout_seconds. The server otherwise allows only 300 s.
+      harness_setup_allowance_s: 900
