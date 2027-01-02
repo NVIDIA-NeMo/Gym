@@ -131,6 +131,7 @@ from nemo_gym.core import (
     ModelCallSampling,
     NeMoGymResponse,
     NgFailureEvent,
+    RequestFailureLog,
     TaskId,
     classify_failure,
     failure_kinds,
@@ -1374,6 +1375,11 @@ class HarborEnvironmentServer(
             if response_cookies:
                 handle.cookies = response_cookies
             agent_response = NeMoGymResponse.model_validate(await get_response_json(agent_http_response))
+            # A graded turn still contributes the reply's events as observations. Only the episode selects a failure.
+            saved = (agent_response.model_extra or {}).get("failure_report")
+            log = RequestFailureLog.current()
+            if saved is not None and log is not None:
+                log.add_saved(saved)
             progress.response = agent_response
         except Exception as error:
             # The agent's evidence of the failed turn arrives with its session close.
