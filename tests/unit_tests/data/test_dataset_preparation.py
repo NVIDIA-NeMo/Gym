@@ -1573,6 +1573,59 @@ class TestCollateSamples:
             )
             assert [json.loads(line)["id"] for line in path.read_text().splitlines()] == expected
 
+    @staticmethod
+    def _collated_example_metrics(tmp_path: Path, rows_by_dataset: dict[str, list[dict]]) -> dict:
+        """Collate one example dataset per entry, in order, and return the combined `example_metrics.json`."""
+        for name, rows in rows_by_dataset.items():
+            lines = [json.dumps({"responses_create_params": {"input": "hi"}, **row}) for row in rows]
+            (tmp_path / f"{name}.jsonl").write_text("\n".join(lines) + "\n")
+        instances = [
+            _make_agent_instance_config(
+                name, [{"name": name, "type": "example", "jsonl_fpath": str(tmp_path / f"{name}.jsonl")}]
+            )
+            for name in rows_by_dataset
+        ]
+        processor = TrainDataProcessor()
+        metrics = processor.validate_samples_and_aggregate_metrics(instances, overwrite_metrics_conflicts=False)
+        config = TrainDataProcessorConfig(output_dirpath=str(tmp_path / "out"), mode="example_validation")
+        processor.collate_samples(config, instances, metrics)
+        return json.loads((tmp_path / "out" / "example_metrics.json").read_text())
+
+    @mark.parametrize("order", [("easy", "hard"), ("hard", "easy")])
+    def test_combined_metrics_cover_every_dataset_of_a_type(self, tmp_path: Path, order: tuple[str, str]) -> None:
+        rows = {
+            "easy": [
+                {"difficulty": 1, "topic": "math", "hint": "a"},
+                {"difficulty": 1, "topic": "math", "hint": "b"},
+                {"difficulty": 1, "topic": "code", "hint": "b"},
+            ],
+            "hard": [{"difficulty": 9, "topic": "math"}],
+        }
+        combined = self._collated_example_metrics(tmp_path, {name: rows[name] for name in order})
+
+        assert combined["Number of examples"] == 4
+        assert combined["difficulty"] == {
+            "Total # non-null values": 4,
+            "Average": 3.0,
+            "Min": 1.0,
+            "Max": 9.0,
+            "Standard deviation": 4.0,
+        }
+        assert combined["topic"] == {"unique_count": 2, "total_count": 4}
+        assert combined["hint"] == {"unique_count": 2, "total_count": 3}
+        # The file beside each dataset still describes that dataset alone.
+        easy = json.loads((tmp_path / "easy_metrics.json").read_text())
+        assert easy["difficulty"]["Total # non-null values"] == 3
+        assert easy["topic"] == {"unique_count": 2, "total_count": 3}
+
+    def test_combined_metrics_keep_the_later_summary_of_a_field_that_changes_type(self, tmp_path: Path) -> None:
+        combined = self._collated_example_metrics(
+            tmp_path, {"numeric": [{"answer": 1}, {"answer": 2}], "text": [{"answer": "x"}]}
+        )
+
+        assert combined["Number of examples"] == 3
+        assert combined["answer"] == {"unique_count": 1, "total_count": 1}
+
     def test_collate_samples_metrics_conflict_raises_ValueError(self, monkeypatch: MonkeyPatch) -> None:
         write_filenames_to_mock = dict()
 
