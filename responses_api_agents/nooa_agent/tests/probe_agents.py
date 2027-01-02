@@ -10,6 +10,7 @@ PYTHONPATH. Both make at least one model call before they misbehave, so a test c
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 from nooa import strategy
 from nooa_bench.gym import ShellAgent, ToolLoopStrategy
@@ -29,6 +30,8 @@ class SlowCleanupAgent(ShellAgent):
         try:
             return await self.act(task)
         finally:
+            # Capture the worker's checkpoint before teardown starts, without comparing clocks.
+            Path("checkpoint-before-cleanup.json").write_bytes(Path("result.json").read_bytes())
             # Heavy harnesses tear down child sessions here; the checkpoint must not wait for it.
             await asyncio.sleep(self.cleanup_seconds)
 
