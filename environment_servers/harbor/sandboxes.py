@@ -628,10 +628,11 @@ class HarborSandboxMixin:
         # so the platform they request (OpenSandbox ``platform: {os, arch}``; linux/amd64 when unset) is the one
         # each recorded image has to be for (and the one `_compose_platform` spelled for the field check above).
         platform = sandbox_platform(self.config.sandbox_provider_options)
-        document = resolve_compose(document, task.image, image_configs, platform=platform)
+        source_document = document
+        document = resolve_compose(source_document, task.image, image_configs, platform=platform)
         # A non-root sidecar runs without host injection and so takes no extra_hosts: prepare and the check above
         # refused that already.
-        adapt_non_root_sidecars(document, image_configs)
+        adapt_non_root_sidecars(document, image_configs, source_document=source_document)
         if "opensandbox" in provider:
             opensandbox_shm_labels(document)
         # Checked above too (`check_task_compose_services`, before the resolution): the last line before the adapter.

@@ -26,7 +26,7 @@ from nemo_gym.data.tasks.harbor.image_configs import (
     without_restated_main_build,
 )
 from nemo_gym.data.tasks.harbor.materialize import images_digest
-from nemo_gym.data.tasks.harbor.prepare import prepare_target
+from nemo_gym.data.tasks.harbor.prepare import prepare_target, run_image_identities
 from nemo_gym.data.tasks.harbor.records import BUILT_IMAGES_FILE, IMAGE_CONFIGS_FILE
 from nemo_gym.data.tasks.harbor.registry import ImageConfigError
 from nemo_gym.data.tasks.harbor.task import discover_tasks, load_task
@@ -709,6 +709,23 @@ class TestPreparedImages:
             assert prepared.image_pins["implicit"]["services.main"] == pinned and pinned in prepared.images
             digests.append(images_digest(prepared.image_pins))
         assert digests[0] != digests[1]
+
+    def test_a_local_build_is_identified_by_its_recorded_config_digest_or_not_at_all(self, tmp_path):
+        task = load_task(write_task(tmp_path / "ds", "t", compose="services:\n  main: {}\n", dockerfile=None))
+        local = "hb__" + "e" * 32
+        pins = {"t": {"task": local}}
+
+        def digest(**record):
+            configs = {local: {**record, "image": local}}
+            identities = run_image_identities([task], configs, pins, built_images={local})
+            return None if identities is None else images_digest(pins, identities)
+
+        same = digest(config_digest="sha256:1", config={"WorkingDir": "/a"})
+        assert same is not None and same == digest(config_digest="sha256:1", config={"WorkingDir": "/a"})
+        # The same tag built again from other inputs.
+        assert same != digest(config_digest="sha256:2", config={"WorkingDir": "/b"})
+        # A tag whose record names no config_digest cannot show it is the same image.
+        assert digest(config={"WorkingDir": "/a"}) is None
 
 
 class TestPrepareReportsRefusedFieldsPerTask:
