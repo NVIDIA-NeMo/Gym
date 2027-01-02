@@ -78,6 +78,7 @@ class Exporter(ABC):
     name: ClassVar[str]
     config_model: ClassVar[type[RunExportConfig]]
     # Whether the export carries the run's aggregate metrics, which an incomplete strict run must not publish.
+    # A submitted job repeats such an export when the metrics changed.
     publishes_aggregate: ClassVar[bool] = True
 
     def __init__(self, config: RunExportConfig) -> None:
@@ -452,7 +453,8 @@ class BaseExporter(Exporter):
                     # The receipt describes other contents. It is kept as found, and nothing is sent again.
                     return ExportResult.failed(
                         f"The export receipt {marker} does not match the current run artifacts; it is left "
-                        "unchanged and nothing was exported.",
+                        "unchanged and nothing was exported. Remove it and export again to send the current results "
+                        "as a separate run.",
                         run_id=receipt["run_id"],
                     )
                 if artifacts.aggregate_metrics_json_fpath.is_file():

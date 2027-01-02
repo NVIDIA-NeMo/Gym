@@ -60,6 +60,7 @@ from nemo_gym.eval.recovery.markers import (
     RETRY_FILE_NAME,
 )
 from nemo_gym.orchestration.api import ResumeConfig
+from nemo_gym.orchestration.exports import EXPORT_STATE_SCRIPT
 
 
 logger = logging.getLogger(__name__)
@@ -266,10 +267,11 @@ _gym_export_required() {{
     [[ -n {exports} ]] || _gym_live_export_required
 }}
 _gym_receipt_current() {{
-    local _receipt _pair _re _have _name
+    local _receipt _pair _re _have _name _state
     for _name in {export_words}; do
-        python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["state"] not in ("succeeded","skipped"))' \
-            "$OUTPUT_DIR/exports/$_name.result.json" 2>/dev/null || {{
+        _state=$(python3 -c {export_state_script} \
+            "$_gym_artifacts/rollouts_aggregate_metrics.json" "$OUTPUT_DIR/exports/$_name.result.json" 2>/dev/null) || _state=""
+        [[ "$_state" == succeeded || "$_state" == skipped ]] || {{
             echo "Missing or unfinished export: $_name"
             return 1
         }}
@@ -1216,6 +1218,7 @@ def render_resume_prologue(
         export_receipt_missing_reason=EXPORT_RECEIPT_MISSING_REASON,
         exports=shlex.quote(" ".join(exports)),
         export_words=shlex.join(exports),
+        export_state_script=shlex.quote(EXPORT_STATE_SCRIPT),
         receipt_artifacts=" ".join(f"{key}:{name}" for key, name in _RECEIPT_ARTIFACTS),
     )
 

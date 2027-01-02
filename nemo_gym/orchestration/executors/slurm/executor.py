@@ -270,7 +270,13 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         that already has one. The resubmit lock is held and no job of the chain may be live meanwhile.
         """
         from nemo_gym.orchestration.executors.utils import flatten_export_args, flatten_run_args
-        from nemo_gym.orchestration.exports import effective_exports, export_install_extras, export_run_settings
+        from nemo_gym.orchestration.exports import (
+            RESULT_JSON_FPATH_KEY,
+            effective_exports,
+            export_install_extras,
+            export_run_settings,
+            pending_exports,
+        )
 
         name = post_run or "mlflow"
 
@@ -327,6 +333,13 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                     'echo "__GYM_EXPORT_RC:$_gym_rc"',
                 ]
                 output = conn.run(commands)
+                # A run can be pinned back to a Gym from before the metrics digest, whose step skips every finished
+                # result, changed metrics or not.
+                outdated = (
+                    post_run is not None
+                    and f"Export {name}: skipped" in output.splitlines()
+                    and name in pending_exports(conn, job_dir, [name])
+                )
         except (RuntimeError, OSError, ValueError) as error:
             return failed(str(error))
         state = re.findall(rf"^Export {re.escape(name)}: (\w+)$", output, re.MULTILINE)
@@ -338,6 +351,12 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         if result["state"] not in ("succeeded", "skipped") or rc != ["0"]:
             tail = [line for line in output.splitlines() if not line.startswith("__GYM_EXPORT_RC:")][-5:]
             result |= {"state": "failed", "error": f"exit code {rc[-1] if rc else 'unknown'}: " + " | ".join(tail)}
+        elif outdated:
+            error = (
+                f"the run's pinned Gym {install.ref} skipped it because of an earlier result; "
+                f"remove {settings[RESULT_JSON_FPATH_KEY]} and recover again"
+            )
+            result |= {"state": "failed", "error": error}
         return result
 
     def installed_commit(self) -> str | None:

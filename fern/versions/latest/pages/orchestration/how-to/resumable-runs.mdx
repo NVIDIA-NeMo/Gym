@@ -36,7 +36,7 @@ The job script begins with a prologue that runs before any service starts. Each 
 
 It then queues a sentinel for that successor, `sbatch --dependency=afterany:<successor>`. The sentinel continues the chain only if the successor dies after it started and before its own prologue recorded it; otherwise it exits without doing work. So the successor cancels that sentinel itself (its ID is in `.gym_followup_sentinel.<previous job ID>`) once it has queued its own successor and sentinel, or when its prologue finds the run complete, and the sentinel never waits for an allocation it would not use.
 
-If a job finishes successfully, its queued successor has a dependency that can never be satisfied, and Slurm cancels it. That cancellation satisfies the sentinel's dependency, so a sentinel left in the queue would start and exit at once. A job whose driver finishes the run therefore ends the chain itself: after the driver step it cancels its queued sentinel and successor and journals both, with their job IDs and the `scancel` result, in `chain-end-journal.jsonl`, so no allocation starts for a finished run. A stop the chain recorded earlier (a refused follow-up, unknown accounting, the walltime cap) no longer applies once a segment completes the run: that segment removes `.gym_chain_incomplete`, logs the stop it supersedes and journals `run_complete_stop_superseded`. A complete run whose required MLflow export has no current receipt ends as `run_complete_export_receipt_missing` instead, and the marker says so. A job whose driver exits 76 (nothing is eligible for another attempt) ends its chain the same way, unless its driver left one of the failure kinds the next job's guard stops on (see below): it writes the `no_eligible_retry` stop to `.gym_chain_incomplete`, cancels its sentinel and successor, and journals the end. The `ended` field of each journal line is `run_complete`, `run_complete_stop_superseded`, `run_complete_export_receipt_missing` or `no_eligible_retry`. In a `job.sh` rendered before that, or when the journal reports `scancel_failed`, cancel the sentinel yourself (its ID is in `.gym_followup_sentinel.<job ID>`).
+If a job finishes successfully, its queued successor has a dependency that can never be satisfied, and Slurm cancels it. That cancellation satisfies the sentinel's dependency, so a sentinel left in the queue would start and exit at once. A job whose driver finishes the run therefore ends the chain itself: after the driver step it cancels its queued sentinel and successor and journals both, with their job IDs and the `scancel` result, in `chain-end-journal.jsonl`, so no allocation starts for a finished run. A stop the chain recorded earlier (a refused follow-up, unknown accounting, the walltime cap) no longer applies once a segment completes the run: that segment removes `.gym_chain_incomplete`, logs the stop it supersedes and journals `run_complete_stop_superseded`. A complete run whose required MLflow export has no current receipt, or with a configured export that is unfinished or out of date, ends as `run_complete_export_receipt_missing` instead, and the marker says so. A job whose driver exits 76 (nothing is eligible for another attempt) ends its chain the same way, unless its driver left one of the failure kinds the next job's guard stops on (see below): it writes the `no_eligible_retry` stop to `.gym_chain_incomplete`, cancels its sentinel and successor, and journals the end. The `ended` field of each journal line is `run_complete`, `run_complete_stop_superseded`, `run_complete_export_receipt_missing` or `no_eligible_retry`. In a `job.sh` rendered before that, or when the journal reports `scancel_failed`, cancel the sentinel yourself (its ID is in `.gym_followup_sentinel.<job ID>`).
 
 What the next job does with the previous job's state:
 
@@ -101,7 +101,7 @@ The JSON response separates dispatch from acceptance:
 | --- | --- |
 | `ok` | The requested recovery operation was supported and completed. A successful NOOP does not certify the evaluation. |
 | `dispatched` | The action actually taken; null means no job or re-verification was dispatched. |
-| `exports` | With `--inspect`, lists each unfinished post-run exporter as `pending` or `failed`. With `--recover`, lists the results of the exports attempted. |
+| `exports` | With `--inspect`, lists each unfinished post-run exporter as `pending` or `failed`. An export is unfinished again when the run's aggregate metrics changed after it. With `--recover`, lists the results of the exports attempted. |
 | `gate_task.status = RUNNING` | A job for the run is already live; recovery does not queue a duplicate. |
 | `PLANNED` | `--inspect` found eligible work or supported saved-answer re-verification and dispatched nothing; `warnings` says `PLANNED (NOT DISPATCHED)`. |
 | `RESUMING` | Eligible work was submitted or supported saved-answer re-verification was dispatched. Only a dispatch reports it. |
@@ -115,7 +115,12 @@ Completed answers, ordinary incorrect answers and supported final model zeros ar
 Run `gym eval resubmit "$GYM_JOB_ID" gpqa --recover --inspect` to check delivery without uploading anything.
 For a complete run with no live job, omit `--inspect` to retry missing, interrupted or failed post-run exports
 without running the model again. NeMo Gym skips exporters with a `succeeded` or `skipped` result in
-`exports/<exporter>.result.json`. It attempts each remaining exporter even if an earlier one fails.
+`exports/<exporter>.result.json`, unless the run's aggregate metrics changed since. It attempts each remaining exporter
+even if an earlier one fails.
+
+A judge-only job changes the scores but runs no exports. Run the recovery once more after it to export the new scores.
+See [export](/orchestration/configuration#export) for what each exporter does with a repaired run. If the run is pinned to
+a Gym that is too old to repeat an outdated export, the recovery reports `failed` and names the result file to remove.
 
 An export failure sets `ok` to `false`. The operator verdict names the remaining exports separately from
 evaluation health, so a successful evaluation can still need a delivery retry.

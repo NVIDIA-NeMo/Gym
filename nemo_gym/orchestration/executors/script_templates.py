@@ -294,7 +294,7 @@ def render_export_tail(
     passed on to it, so an interrupted run behaves as it did when it was `exec`'d. The run's exit code goes to
     `<bench_dir>/eval.exit` and is the script's exit code: the exports are reported in their own result files
     and cannot change it. They run only after a successful run, so a partial run is never exported, and an
-    export that already succeeded is not repeated (the export step decides that from its result file).
+    export that already succeeded is repeated only when the run's metrics changed since (the export step decides that).
 
     `reverify_steps` holds (step name, shell-quoted output path, `gym eval reverify` command) for each reverify
     step. They run after a successful run and before the exports, so an export sees their output. A step whose

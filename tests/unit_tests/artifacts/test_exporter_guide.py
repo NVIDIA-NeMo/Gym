@@ -87,9 +87,28 @@ class TestSummaryExporter:
         exporter = summary.SummaryExporter.from_global_config(
             _settings(artifacts, tmp_path, destination_dirpath=str(tmp_path / "out"))
         )
+        metrics = artifacts.aggregate_metrics_json_fpath
+        metrics.write_text('[{"mean/reward": 0.5, "num_repeats": 1}]')
         exporter.export(artifacts)
+        # A new aggregation can write the same metrics in another order.
+        metrics.write_text('[{"num_repeats": 1, "mean/reward": 0.5}]')
 
         assert exporter.export(artifacts).state is ExportState.SKIPPED
+
+    def test_a_repaired_run_replaces_its_summary(self, tmp_path: Path) -> None:
+        summary = _load_example("summary_exporter")
+        artifacts = _make_run(tmp_path)
+        exporter = summary.SummaryExporter.from_global_config(
+            _settings(artifacts, tmp_path, destination_dirpath=str(tmp_path / "out"))
+        )
+        exporter.export(artifacts)
+        artifacts.aggregate_metrics_json_fpath.write_text('[{"mean/reward": 0.75}]')
+        os.utime(artifacts.aggregate_metrics_json_fpath, (artifacts.rollouts_jsonl_fpath.stat().st_mtime + 10,) * 2)
+
+        assert exporter.export(artifacts).state is ExportState.SUCCEEDED
+
+        [destination] = (tmp_path / "out").iterdir()
+        assert json.loads(destination.read_text())["aggregate_metrics"] == [{"mean/reward": 0.75}]
 
     def test_a_run_without_aggregate_metrics_fails_before_writing(self, tmp_path: Path) -> None:
         summary = _load_example("summary_exporter")
