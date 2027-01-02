@@ -465,6 +465,7 @@ class TestMetricRows:
                 "num_repeats",
                 "pass@1[avg-of-3]/accuracy/std_err_across_runs",
                 "pass@1[avg-of-3]/accuracy/avg_sample_std_dev",
+                "pass@3/accuracy/eligible_tasks",
                 "score/ci_low_95",
                 "score/ci_high_95",
                 "arena_elo/ci_lower",

@@ -47,6 +47,7 @@ from nemo_gym.metrics.looping import looping_metrics
 from nemo_gym.metrics.metrics_config import (
     ACROSS_REPEATS_MARKER,
     COMPLETION_TOKEN_METRIC_NAMES,
+    PASS_MAJORITY_STAT_SUFFIXES,
     PassMajorityStat,
     Stat,
 )
@@ -68,6 +69,39 @@ class RewardProfileConfig(BaseNeMoGymCLIConfig):
 
 def _rollout_key(row: Dict[str, Any]) -> Tuple[int, int]:
     return row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME]
+
+
+def _binary_pass_at_k(n: int, failures: int, k: int) -> float:
+    return 1.0 if failures < k else 1.0 - math.comb(failures, k) / math.comb(n, k)
+
+
+def _repeated_binary_reward_metrics(tasks: list[list[dict[str, Any]]]) -> dict[str, float | int]:
+    """Average each task's probability of a pass in k draws without replacement."""
+    max_k = max(map(len, tasks), default=0)
+    if max_k < 2:
+        return {}
+
+    # Tasks with the same number of measured attempts and failures have the same estimate.
+    counts = Counter()
+    for task in tasks:
+        rewards = [result.get("reward") for result in task]
+        if not all(reward in (0, 1) for reward in rewards):
+            return {}
+        counts[len(task), rewards.count(0)] += 1
+
+    totals = [0.0] * (max_k + 1)
+    num_tasks = [0] * (max_k + 1)
+    for (n, failures), count in counts.items():
+        for k in range(1, n + 1):
+            totals[k] += count * _binary_pass_at_k(n, failures, k)
+            num_tasks[k] += count
+
+    metrics: dict[str, float | int] = {}
+    for k in range(1, max_k + 1):
+        name = f"pass@{k}/accuracy"
+        metrics[name] = 100.0 * totals[k] / num_tasks[k]
+        metrics[f"{name}{PassMajorityStat.ELIGIBLE_TASKS.suffix}"] = num_tasks[k]
+    return metrics
 
 
 class RewardProfiler:
@@ -492,6 +526,7 @@ class RewardProfiler:
         else:
             group_level_df = df.drop(columns=[ROLLOUT_INDEX_KEY_NAME, "agent_name"]).groupby(TASK_INDEX_KEY_NAME)
         group_level_metrics = self.calculate_metrics_single_df(group_level_df)
+        tasks_by_agent = defaultdict(list)
         for group_metrics in group_level_metrics:
             if per_agent:
                 group_metrics[AGENT_REF_KEY_NAME] = {"name": group_metrics.pop("agent_name")}
@@ -499,6 +534,7 @@ class RewardProfiler:
             else:
                 group_key = group_metrics[TASK_INDEX_KEY_NAME]
             row = task_idx_to_row[group_key]
+            tasks_by_agent[_agent_name(row)].append(task_idx_to_rollout_infos[group_key])
 
             row = row.copy()
             row.pop(TASK_INDEX_KEY_NAME)
@@ -542,7 +578,9 @@ class RewardProfiler:
         agent_level_df = df.drop(columns=[ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME]).groupby("agent_name")
         agent_level_metrics = self.calculate_metrics_single_df(agent_level_df)
         for agent_metrics in agent_level_metrics:
-            agent_metrics[AGENT_REF_KEY_NAME] = {"name": agent_metrics.pop("agent_name")}
+            agent_name = agent_metrics.pop("agent_name")
+            agent_metrics[AGENT_REF_KEY_NAME] = {"name": agent_name}
+            agent_metrics.update(_repeated_binary_reward_metrics(tasks_by_agent[agent_name]))
 
         repeat_level_metrics = self._compute_repeat_level_metrics(df)
         self._append_repeat_level_aggregates_to_agent_level_metrics(agent_level_metrics, repeat_level_metrics)
@@ -663,10 +701,7 @@ def compute_pass_majority_metrics(
                 if is_binary:
                     n_total = len(vals)
                     n_incorrect = sum(1 for v in vals if not v)
-                    if n_incorrect < k:
-                        pass_values.append(1.0)
-                    else:
-                        pass_values.append(1.0 - math.comb(n_incorrect, k) / math.comb(n_total, k))
+                    pass_values.append(_binary_pass_at_k(n_total, n_incorrect, k))
                 else:
                     pass_values.append(max(vals[:k]))
 
@@ -821,7 +856,7 @@ def highest_k_metrics(
         agent_metrics: Full agent metrics dict.
         pattern: Pattern with ``{k}`` placeholder, e.g. ``"pass@{k}"`` or ``"pass@1[avg-of-{k}]"``.
         score_names: If provided, only return entries whose score name (after the last ``/``)
-            is in this list. Stat suffixes (std_dev, std_err, avg_sample) are always excluded.
+            is in this list. Companion statistics such as eligible task counts are always excluded.
         exclude_names: Score names to exclude (e.g. ``["no_answer"]``). Applied after score_names.
 
     Returns:
@@ -837,12 +872,6 @@ def highest_k_metrics(
         highest_k_metrics(am, "pass@1[avg-of-{k}]", exclude_names=["no_answer"])
         # → {"pass@1[avg-of-32]/accuracy": 94.5, "pass@1[avg-of-32]/symbolic_accuracy": 93.2}
     """
-    stat_suffixes = {
-        PassMajorityStat.STD_DEV_ACROSS_RUNS,
-        PassMajorityStat.STD_ERR_ACROSS_RUNS,
-        PassMajorityStat.AVG_SAMPLE_STD_DEV,
-    }
-
     # Build regex from pattern: "pass@{k}" → r"^pass@(\d+)/(.+)$"
     escaped = re.escape(pattern).replace(r"\{k\}", r"(\d+)")
     regex = re.compile(f"^{escaped}/(.+)$")
@@ -857,7 +886,7 @@ def highest_k_metrics(
         score_name = m.group(2)
 
         # Skip stat suffixes
-        if any(score_name.endswith(s) for s in stat_suffixes):
+        if key.endswith(PASS_MAJORITY_STAT_SUFFIXES):
             continue
 
         if score_names is not None and score_name not in score_names:
@@ -1354,6 +1383,9 @@ def compute_aggregate_metrics(
                         if k != TASK_INDEX_KEY_NAME:
                             group[k] = v
 
+        # A benchmark override can use a different set of tasks for the same score.
+        for name in custom:
+            serialized_agent.pop(f"{name}{PassMajorityStat.ELIGIBLE_TASKS.suffix}", None)
         serialized_agent.update(custom)
 
     serialized_agent["num_repeats"] = len({vr.get(ROLLOUT_INDEX_KEY_NAME, 0) for vr in verify_responses})

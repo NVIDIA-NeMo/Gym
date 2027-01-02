@@ -51,8 +51,9 @@ class Stat(StrEnum):
         return f"{self.value}{ACROSS_REPEATS_MARKER}"
 
 
-# Companion statistics `compute_pass_majority_metrics` appends to a pass@k metric name.
+# Companion statistics appended to a pass@k metric name.
 class PassMajorityStat(StrEnum):
+    ELIGIBLE_TASKS = "eligible_tasks"
     STD_DEV_ACROSS_RUNS = "std_dev_across_runs"
     STD_ERR_ACROSS_RUNS = "std_err_across_runs"
     AVG_SAMPLE_STD_DEV = "avg_sample_std_dev"
