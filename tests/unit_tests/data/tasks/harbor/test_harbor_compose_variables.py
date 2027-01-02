@@ -7,6 +7,8 @@ The interpolation forms and nesting, the dotenv reader and its quoting, env_file
 service environment, healthcheck type restoration and the residual interpolation check.
 """
 
+from pathlib import Path
+
 import pytest
 
 
@@ -66,6 +68,43 @@ def test_parse_env_file_and_inline_env_files(tmp_path):
     }
     assert inlined["services"]["db"] == {"environment": {"X": "1"}}
     assert inlined["services"]["plain"] == {"image": "redis:7"}
+
+
+@pytest.mark.parametrize("required", [pytest.param("", id="default"), "False", "no", "OFF", "n"])
+def test_interpolated_env_file_required_skips_only_absent_optional_files(tmp_path: Path, required: str) -> None:
+    from nemo_gym.data.tasks.harbor.compose_variables import (
+        inline_env_files,
+        resolve_env_files,
+        substitute_compose,
+        under_task_folder,
+    )
+
+    (tmp_path / "present.env").write_text("MODE=fast\n")
+    entries = [{"path": name, "required": "${REQUIRED:-false}"} for name in ("absent.env", "present.env")]
+    document = substitute_compose({"services": {"api": {"env_file": entries}}}, {"REQUIRED": required})
+    resolve_env_files(document, under_task_folder(tmp_path))
+    assert inline_env_files(document, None)["services"]["api"] == {"environment": {"MODE": "fast"}}
+
+
+@pytest.mark.parametrize("required", [True, "true", "YES", "on", "y"])
+def test_env_file_required_still_reports_missing_files(tmp_path: Path, required: bool | str) -> None:
+    from nemo_gym.data.tasks.harbor.compose_variables import inline_env_files
+    from nemo_gym.sandbox.compose_fields import ComposeSubstitutionError
+
+    document = {"services": {"api": {"env_file": [{"path": "absent.env", "required": required}]}}}
+    with pytest.raises(ComposeSubstitutionError, match="env_file 'absent.env' not found"):
+        inline_env_files(document, tmp_path)
+
+
+@pytest.mark.parametrize("required", ["maybe", "", "0", 0, None])
+def test_env_file_required_rejects_invalid_booleans(tmp_path: Path, required: object) -> None:
+    from nemo_gym.data.tasks.harbor.compose_variables import inline_env_files
+    from nemo_gym.sandbox.compose_fields import ComposeSubstitutionError
+
+    (tmp_path / "present.env").write_text("MODE=fast\n")
+    document = {"services": {"api": {"env_file": [{"path": "present.env", "required": required}]}}}
+    with pytest.raises(ComposeSubstitutionError, match="service 'api' env_file 'present.env'.*required"):
+        inline_env_files(document, tmp_path)
 
 
 def test_inline_env_files_rejects_a_missing_required_file_and_malformed_lines_without_echoing_them(tmp_path):

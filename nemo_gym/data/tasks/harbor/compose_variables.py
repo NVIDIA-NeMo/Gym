@@ -256,6 +256,19 @@ def _resolved_already(path: str, service: str) -> Path:
     return Path(path)
 
 
+# Compose accepts these spellings when interpolation leaves an env_file's required flag as a string.
+_ENV_FILE_BOOLEANS = {
+    "true": True,
+    "yes": True,
+    "on": True,
+    "y": True,
+    "false": False,
+    "no": False,
+    "off": False,
+    "n": False,
+}
+
+
 def _env_file_entries(service: str, entries: Any) -> list[tuple[str, bool]]:
     """A service's ``env_file`` entries (a path, a list of paths or long-syntax mappings) as ``(path, required)``
     pairs, in order. An entry with no path raises :class:`ComposeSubstitutionError`; so does one with a ``format``,
@@ -266,13 +279,19 @@ def _env_file_entries(service: str, entries: Any) -> list[tuple[str, bool]]:
         raise ComposeSubstitutionError("env_file", f"service {service!r} env_file must be a path or a list of paths")
     pairs: list[tuple[str, bool]] = []
     for entry in entries:
-        required = True
+        required: object = True
         path = entry
         if isinstance(entry, dict):
             path = entry.get("path")
-            required = bool(entry.get("required", True))
+            required = entry.get("required", True)
         if not isinstance(path, str) or not path:
             raise ComposeSubstitutionError("env_file", f"service {service!r} has an env_file entry with no path")
+        if isinstance(required, str):
+            required = _ENV_FILE_BOOLEANS.get(required.lower())
+        if not isinstance(required, bool):
+            raise ComposeSubstitutionError(
+                path, f"service {service!r} env_file {path!r}: required must be true or false"
+            )
         if isinstance(entry, dict) and entry.get("format") is not None:
             raise ComposeSubstitutionError(
                 path,
