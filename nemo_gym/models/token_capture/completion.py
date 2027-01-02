@@ -40,8 +40,16 @@ def completion_replay_items(response: dict[str, Any]) -> list[dict]:
     return strip_token_fields(response_to_output_items(response))[0]
 
 
-def completion_items(response: dict[str, Any]) -> list[dict]:
-    """Describe served output without reinterpreting Chat text as reasoning."""
+def completion_items(
+    response: dict[str, Any], *, parse_think_tags: bool = False, structured_output: bool = False
+) -> list[dict]:
+    """Describe served output without reinterpreting Chat text as reasoning.
+
+    ``parse_think_tags`` and ``structured_output`` make one exception, for output detectors: a Chat reply's
+    text is lifted as the Chat Completions converter lifts it on the Responses route of a model server with
+    the same settings. With ``parse_think_tags``, a complete ``<think>`` block becomes a reasoning item. With
+    ``structured_output`` as well, only the blocks before the answer count, so a JSON answer keeps its text. A detector then reads a Chat reply as it reads the Responses reply of the same generation.
+    """
     if isinstance(response.get("choices"), list):
         # Keep importing capture records independent of the OpenAI client stack.
         from nemo_gym.core.responses_api_types import NeMoGymResponseReasoningItem, NeMoGymSummary
@@ -49,8 +57,8 @@ def completion_items(response: dict[str, Any]) -> list[dict]:
 
         # The gateway has already applied its configured reasoning conversion.
         # A Chat client sees content (including literal <think> tags) as text;
-        # splitting it again invents items absent from the harness's output.
-        converter = ChatCompletionsConverter(return_token_id_information=False, uses_reasoning_parser=False)
+        # without parse_think_tags, splitting it again would invent items absent from the harness's output.
+        converter = ChatCompletionsConverter(return_token_id_information=False, uses_reasoning_parser=parse_think_tags)
         items = []
         for choice in response["choices"]:
             message = choice["message"]
@@ -64,7 +72,7 @@ def completion_items(response: dict[str, Any]) -> list[dict]:
                 # The converter's empty-message fallback is not part of a reasoning-only reply.
                 if not any(message.get(key) for key in ("content", "tool_calls", "refusal")):
                     continue
-            for output in converter.postprocess_assistant_message_dict(message):
+            for output in converter.postprocess_assistant_message_dict(message, structured_output=structured_output):
                 item = output.model_dump(mode="json")
                 if item.get("type") != "function_call":
                     item.pop("id", None)
