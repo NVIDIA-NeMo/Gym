@@ -28,6 +28,7 @@ offline; otherwise both are downloaded from GitHub into ``data/cache``.
 import base64
 import json
 import os
+import random
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -64,12 +65,19 @@ QUESTION_MARKER = "Question: "
 IMAGE_MAGIC = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"))
 
 
-def _download(url: str, dest: Path, attempts: int = 5) -> None:
+# The raw file host refuses connections for a while (HTTP 503) when one network sends too many at once, as
+# runs that start together do. Few parallel downloads and jittered retries over about five minutes outlast it.
+DOWNLOAD_WORKERS = 4
+DOWNLOAD_ATTEMPTS = 10
+MAX_BACKOFF_S = 60
+
+
+def _download(url: str, dest: Path, attempts: int = DOWNLOAD_ATTEMPTS) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     last = None
     for attempt in range(attempts):
         if attempt:
-            time.sleep(2**attempt)
+            time.sleep(min(2**attempt, MAX_BACKOFF_S) * random.uniform(0.5, 1.5))
         try:
             data = urllib.request.urlopen(url, timeout=120).read()
             dest.write_bytes(data)
@@ -147,7 +155,7 @@ def prepare() -> Path:
     assert len(rows) == EXPECTED_ROWS, f"Expected {EXPECTED_ROWS} rows, got {len(rows)}"
 
     urls = sorted({url for row in rows for url in row["images"]})
-    with ThreadPoolExecutor(16) as pool:
+    with ThreadPoolExecutor(DOWNLOAD_WORKERS) as pool:
         paths = dict(zip(urls, pool.map(lambda url: _image_path(source, url), urls)))
 
     date = datetime.now().strftime("%Y-%m-%d")

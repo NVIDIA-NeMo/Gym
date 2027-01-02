@@ -190,14 +190,17 @@ class TestPublicCsvDownload:
 
     @pytest.fixture
     def downloads(self, monkeypatch):
-        served = {"body": _PINNED_CSV, "calls": 0}
+        served = {"body": _PINNED_CSV, "calls": 0, "errors": [], "sleeps": []}
 
         def fake_urlretrieve(url, dest):
             assert url == prepare_module.CSV_URL
             served["calls"] += 1
+            if served["errors"]:
+                raise served["errors"].pop(0)
             prepare_module.Path(dest).write_bytes(served["body"])
 
         monkeypatch.setattr(prepare_module.urllib.request, "urlretrieve", fake_urlretrieve)
+        monkeypatch.setattr(prepare_module.time, "sleep", served["sleeps"].append)
         return served
 
     def test_missing_csv_is_downloaded(self, data_dir, downloads) -> None:
@@ -224,6 +227,41 @@ class TestPublicCsvDownload:
         with pytest.raises(ValueError, match="Update _CSV_SHA256"):
             prepare_module._default_source()
         assert sorted(p.name for p in data_dir.iterdir()) == []
+
+    def test_transient_errors_are_retried_with_backoff(self, data_dir, downloads) -> None:
+        downloads["errors"] = [
+            prepare_module.urllib.error.HTTPError(prepare_module.CSV_URL, 503, "Backend.max_conn reached", {}, None),
+            prepare_module.urllib.error.URLError(ConnectionResetError("reset by peer")),
+        ]
+
+        assert prepare_module._default_source() == data_dir / "public.csv"
+        assert (data_dir / "public.csv").read_bytes() == _PINNED_CSV
+        assert downloads["calls"] == 3
+        assert len(downloads["sleeps"]) == 2
+        assert 1.0 <= downloads["sleeps"][0] <= 3.0 and 2.0 <= downloads["sleeps"][1] <= 6.0
+
+    def test_a_404_is_not_retried(self, data_dir, downloads) -> None:
+        downloads["errors"] = [
+            prepare_module.urllib.error.HTTPError(prepare_module.CSV_URL, 404, "Not Found", {}, None)
+        ]
+
+        with pytest.raises(prepare_module.urllib.error.HTTPError, match="404"):
+            prepare_module._default_source()
+        assert downloads["calls"] == 1
+
+    def test_a_lasting_outage_fails_after_the_last_attempt(self, data_dir, downloads, monkeypatch) -> None:
+        monkeypatch.setattr(prepare_module.random, "uniform", lambda low, high: 1.0)
+        downloads["errors"] = [
+            prepare_module.urllib.error.HTTPError(prepare_module.CSV_URL, 503, "Service Unavailable", {}, None)
+            for _ in range(prepare_module._DOWNLOAD_ATTEMPTS)
+        ]
+
+        with pytest.raises(prepare_module.urllib.error.HTTPError, match="503"):
+            prepare_module._default_source()
+        assert downloads["calls"] == prepare_module._DOWNLOAD_ATTEMPTS
+        assert not (data_dir / "public.csv").exists()
+        # Without jitter the waits double up to 60 s and add up to about five minutes.
+        assert downloads["sleeps"] == [2, 4, 8, 16, 32, 60, 60, 60, 60]
 
     def test_local_labeled_source_still_wins(self, data_dir, downloads) -> None:
         (data_dir / "labeled.jsonl").write_text('{"question": "q?"}\n', encoding="utf-8")

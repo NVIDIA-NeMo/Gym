@@ -114,3 +114,41 @@ def test_image_data_uri_follows_the_bytes_not_the_extension(tmp_path):
     junk.write_bytes(b"GIF89a")
     with raises(ValueError):
         mm._data_uri(junk)
+
+
+def test_a_download_outlasts_a_throttle_of_several_failures(tmp_path, monkeypatch):
+    sleeps = []
+    responses = iter([OSError("HTTP Error 503: Backend.max_conn reached")] * 6 + [PNG])
+
+    class _Body:
+        def __init__(self, data):
+            self.data = data
+
+        def read(self):
+            return self.data
+
+    def fake_urlopen(url, timeout):
+        item = next(responses)
+        if isinstance(item, Exception):
+            raise item
+        return _Body(item)
+
+    monkeypatch.setattr(mm.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(mm.time, "sleep", sleeps.append)
+    mm._download("https://example.invalid/7.png", tmp_path / "images" / "7.png")
+    assert (tmp_path / "images" / "7.png").read_bytes() == PNG
+    assert len(sleeps) == 6 and max(sleeps) <= 1.5 * mm.MAX_BACKOFF_S
+
+
+def test_a_download_that_never_succeeds_names_the_url(tmp_path, monkeypatch):
+    def fake_urlopen(url, timeout):
+        raise OSError("HTTP Error 503")
+
+    sleeps = []
+    monkeypatch.setattr(mm.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(mm.time, "sleep", sleeps.append)
+    with raises(RuntimeError, match="could not download https://example.invalid/7.png"):
+        mm._download("https://example.invalid/7.png", tmp_path / "7.png")
+    assert len(sleeps) == mm.DOWNLOAD_ATTEMPTS - 1
+    # The whole retry window is several minutes, long enough to outlast a short throttle.
+    assert sum(min(2**a, mm.MAX_BACKOFF_S) for a in range(1, mm.DOWNLOAD_ATTEMPTS)) >= 240
