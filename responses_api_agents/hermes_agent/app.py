@@ -59,6 +59,7 @@ from nemo_gym.core import (
     MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
+    FailureBoundary,
     MediaFile,
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
@@ -72,8 +73,10 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     NeMoGymResponseUsage,
     NeMoGymSummary,
+    NgFailureEvent,
     UnsupportedContentError,
     current_model_call_reasoning_effort,
+    observe_failure,
 )
 from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.sandbox import (
@@ -292,6 +295,41 @@ def _gym_mcp_tool_name(name: str, server_names: list[str]) -> str:
     return name
 
 
+def _model_call_timeout_failures(raw_observations: object) -> list[NgFailureEvent]:
+    """The model calls Hermes dropped at its stale timeout, as failures the harness observed.
+
+    Hermes retries a dropped call itself, so a run that then completes would otherwise read as a clean first
+    attempt. Each failure keeps the ID the worker gave it: reading one worker output twice reports it once.
+    Hermes exposes no request ID for a dropped call, so the operation is numbered within its invocation.
+    """
+    failures: list[NgFailureEvent] = []
+    timeouts = raw_observations.get("model_call_timeouts") if isinstance(raw_observations, dict) else None
+    if not isinstance(timeouts, list):
+        return failures
+    for timeout in timeouts:
+        try:
+            operation_id = f"{timeout['invocation_id']}-model-call-{int(timeout['model_call'])}"
+            failures.append(
+                NgFailureEvent(
+                    boundary=FailureBoundary.HARNESS,
+                    failure_kind=MODEL_TRANSPORT_ERROR,
+                    failure_reason=(
+                        "Hermes dropped a model call at its stale timeout after "
+                        f"{float(timeout['elapsed_ms']) / 1000:.0f}s without a response"
+                    ),
+                    event_id=str(timeout["event_id"]),
+                    operation="model_request",
+                    operation_id=operation_id,
+                    attempt_id=f"{operation_id}-attempt-{int(timeout['attempt'])}",
+                    stage="agent",
+                    exception_type=str(timeout.get("error_type") or "TimeoutError"),
+                )
+            )
+        except (KeyError, OverflowError, TypeError, ValueError):
+            LOG.warning("Ignoring a malformed Hermes model-call timeout observation")
+    return failures
+
+
 # if ray close sys.stderr mid-request, write to the original fd
 class _SafeStderrHandler(logging.Handler):
     def emit(self, record):
@@ -407,6 +445,13 @@ class HermesAgentConfig(BaseResponsesAPIAgentConfig):
     # answer, and falls back to its window for a model name it recognizes, else 256,000 tokens. Hermes refuses
     # windows under 64,000 tokens.
     context_length: Optional[int] = Field(default=None, ge=64_000)
+    # Hermes' `providers.custom.stale_timeout_seconds`: how long one model call may run without a response before
+    # Hermes drops and retries it; after five drops in a row the call fails. Calls are not streamed, so this bounds
+    # the whole call, thinking included. Unset, Hermes decides from the model's name and the Model Server address:
+    # 180 to 600 seconds for a name on its reasoning-model list, otherwise no limit at a local or private address
+    # and 90 seconds elsewhere. Set, every model gets this limit; at or above Hermes' request timeout (1800
+    # seconds) only that timeout is left.
+    model_call_stale_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     chat_template_kwargs_enabled: bool = True
     retain_inline_tokens_on_tool_id_change: bool = Field(
         default=False,
@@ -576,6 +621,10 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 "enabled": self.config.checkpoints_enabled,
             },
         }
+        if self.config.model_call_stale_timeout_seconds is not None:
+            # The worker builds every agent with provider "custom", and delegated children on a custom endpoint keep
+            # it, so this is the provider Hermes looks the limit up under. A block without a URL only tunes it.
+            config["providers"] = {"custom": {"stale_timeout_seconds": self.config.model_call_stale_timeout_seconds}}
         if mcp_accesses:
             # A grant is for tools, so Hermes' resource and prompt helper tools stay off.
             config["mcp_servers"] = {
@@ -887,6 +936,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         result = output.get("result")
         if not isinstance(result, dict):
             raise RuntimeError("Hermes sandbox runner returned an invalid output")
+        state.observed_failures = _model_call_timeout_failures(output.get("observations"))
         if timed_out:
             result = {**result, "completed": False, "interrupted": True, "stop_reason": "wall_time"}
         runtime = state.runtime_info
@@ -1132,6 +1182,8 @@ class HermesAgent(SimpleResponsesAPIAgent):
         payload["api_key"] = self.config.api_key or os.environ.get("OPENAI_API_KEY", "gym")  # pragma: allowlist secret
         worker, interrupted = await self._run_host_worker(payload)
         result = worker["result"]
+        for failure in _model_call_timeout_failures(worker.get("observations")):
+            observe_failure(failure)
         runtime = parse_runtime_info(worker.get("runtime"))
         if observation_collector is not None:
             try:
@@ -1238,7 +1290,12 @@ class HermesAgent(SimpleResponsesAPIAgent):
             assert state.task is not None
             # A disconnected HTTP waiter must not cancel the shared activation. Session close
             # owns cancellation; identical retries join this task or replay its result/error.
-            return (await asyncio.shield(state.task)).model_copy(deep=True)
+            try:
+                return (await asyncio.shield(state.task)).model_copy(deep=True)
+            finally:
+                # Every request that waited for the activation, the first and each replay, reports what it observed.
+                for failure in state.observed_failures:
+                    observe_failure(failure)
         if not isinstance(rollout_id, str):
             return await self._create_response(body)
         episode = await self._create_episode(body, rollout_id=rollout_id)
