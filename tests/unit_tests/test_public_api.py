@@ -127,6 +127,7 @@ EXPECTED_IN_PROCESS_RESULT_FIELDS = {
         "reason",
         "http_status",
         "exception_type",
+        "attribution",
     ],
 }
 

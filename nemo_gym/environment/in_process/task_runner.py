@@ -18,6 +18,7 @@ from nemo_gym.config.global_config import (
     AGENT_REF_KEY_NAME,
 )
 from nemo_gym.core.episode_types import is_materialized_task_row
+from nemo_gym.core.failure_transport import FailureReportRow
 from nemo_gym.data.task_selection import row_task_id, select_tasks
 from nemo_gym.environment.in_process.outcomes import RolloutOutcome, _outcome
 from nemo_gym.rollouts.looping import LoopingAssessmentConfig, LoopingAssessor
@@ -124,13 +125,14 @@ class TaskRunner:
             max_num_tries=_MAX_RUN_TRIES,
             connect_grace_s=_CONNECT_GRACE_S,
             looping_assessor=self._looping_pool.assessor if self._looping_pool else None,
+            include_failure_report=True,
         )
         try:
             (completion,) = completions
             resolved_row, result = await completion
         finally:
             await completions.aclose()
-        outcome = _outcome(result)
+        outcome = _outcome(result, failure_report=FailureReportRow.report(resolved_row))
         if self._looping_pool is not None:
             outcome.raw["is_looping"] = resolved_row["is_looping"]
         _record_outcome(outcome, _dispatch_label(self._helper, resolved_row))
