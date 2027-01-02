@@ -445,6 +445,25 @@ apt install -y wget && cd /tmp && \
 apptainer --version
 ```
 
+### Download SWE-bench Verified
+
+The validation split in `configs/swebench_openhands.yaml` uses a
+`gitlab_identifier`. With access to the project's GitLab dataset registry,
+run this from the repository root before starting the example.
+
+```bash
+mkdir -p responses_api_agents/swe_agents/data
+gym dataset download --storage gitlab \
+    --name swebench_verified_for_sweagent_and_openhands \
+    --revision 0.0.1 \
+    --artifact swebench_verified_for_sweagent_and_openhands.jsonl \
+    --output responses_api_agents/swe_agents/data/swebench_verified_for_sweagent_and_openhands.jsonl
+```
+
+If you lack registry access, ask the project administrator for access or
+configure a dataset you can use. The default Hugging Face backend cannot
+resolve the GitLab identifier.
+
 ### Step 1 — configure the model
 
 In `env.yaml` at the NeMo-Gym root:
