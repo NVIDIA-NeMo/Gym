@@ -15027,6 +15027,58 @@ class TestEnvironmentServerRouting:
         assert record[TASKSET_STAMP_KEY_NAME] == "aime24"
         assert record[NG_ENVIRONMENT_SERVER_KEY] == "legacy_environment"
 
+    async def test_run_from_config_names_a_flat_rows_task_on_its_result_and_its_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Both the result and the failures-file row of a flat row whose dataset declares a taskset name its task.
+
+        The task is named as an episode result names it, ``{taskset, task_id}``: the row's own ID, else its task index.
+        An ``_ng_task_id`` the agent echoes is dropped with the other collector keys and cannot replace it.
+        """
+        input_jsonl_fpath = tmp_path / "input.jsonl"
+        rows = [
+            {"responses_create_params": {"input": "solve 1"}, "problem_id": "p-1"},
+            {"responses_create_params": {"input": "solve 2"}},
+        ]
+        input_jsonl_fpath.write_bytes(
+            b"".join(
+                orjson.dumps(row | {AGENT_REF_KEY_NAME: {"name": "hermes_legacy"}, TASKSET_STAMP_KEY_NAME: "aime24"})
+                + b"\n"
+                for row in rows
+            )
+        )
+        output_jsonl_fpath = tmp_path / "output.jsonl"
+        echoed = {nemo_gym.rollouts.rollout_collection.NG_TASK_ID_KEY: {"taskset": "echoed", "task_id": "echoed"}}
+
+        async def post(server_name: str, url_path: str, json, **kwargs):
+            if url_path == "/run":
+                if json["responses_create_params"]["input"] == "solve 2":
+                    return FakeResponse(500)
+                return FakeResponse(200, {"reward": 1.0, "response": {}} | echoed)
+            return FakeResponse(200, compute_aggregate_metrics([dict(r) for r in json.verify_responses]).model_dump())
+
+        client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        client.global_config_dict = self._mixed_batch_config()
+        monkeypatch.setattr(
+            nemo_gym.rollouts.rollout_collection, "get_global_config_dict", lambda: client.global_config_dict
+        )
+
+        await RolloutCollectionHelper().run_from_config(
+            RolloutCollectionConfig(
+                input_jsonl_fpath=str(input_jsonl_fpath),
+                output_jsonl_fpath=str(output_jsonl_fpath),
+                disable_health_check=True,
+                route_failures_to_sidecar=True,
+            )
+        )
+
+        task_id = nemo_gym.rollouts.rollout_collection.NG_TASK_ID_KEY
+        [record] = [orjson.loads(line) for line in output_jsonl_fpath.read_bytes().splitlines()]
+        assert record[task_id] == {"taskset": "aime24", "task_id": "p-1"}
+        failures = [orjson.loads(line) for line in _failures_path_for(output_jsonl_fpath).read_bytes().splitlines()]
+        assert failures and all(failure[NG_FAILURE_CLASS_KEY] is not None for failure in failures)
+        assert [failure[task_id] for failure in failures] == [{"taskset": "aime24", "task_id": "1"}] * len(failures)
+
     def test_every_record_names_its_taskset_under_one_key(self) -> None:
         """An episode request's record copies `task_id.taskset`; a row with no taskset gets no name."""
         completed = nemo_gym.rollouts.rollout_collection._CompletedRollout
@@ -15045,6 +15097,41 @@ class TestEnvironmentServerRouting:
             "episode": "swe_pro",
             "flat": "aime24",
             "unnamed": None,
+        }
+
+    def test_every_record_of_a_taskset_names_its_task_as_an_episode_result_does(self) -> None:
+        """A record of a dataset that declares a taskset names its task in ``_ng_task_id``: ``{taskset, task_id}``.
+
+        A flat row's ID is its own ``task_id``, ``problem_id`` or ``instance_id``, else its task index, the rule
+        collation gives an episode request. An episode result keeps the ID its Environment Server answered for; a
+        failure that got no reply takes the episode request's. A row of a dataset without a taskset gets none.
+        """
+        completed = nemo_gym.rollouts.rollout_collection._CompletedRollout
+        stamp = nemo_gym.rollouts.rollout_collection._stamp_collector_fields
+        task_id = nemo_gym.rollouts.rollout_collection.NG_TASK_ID_KEY
+        identity = {TASK_INDEX_KEY_NAME: 3, ROLLOUT_INDEX_KEY_NAME: 0}
+        answered = {"taskset": "swe_pro", "task_id": "answered"}
+        cases = {
+            "flat with its own ID": ({TASKSET_STAMP_KEY_NAME: "aime24", "problem_id": "p-7"} | identity, {}),
+            "flat without one": ({TASKSET_STAMP_KEY_NAME: "aime24"} | identity, {}),
+            "episode result": (self._materialized_row() | identity, {task_id: answered}),
+            "episode failure without a reply": (
+                self._materialized_row() | identity,
+                {NG_FAILURE_CLASS_KEY: AGENT_REQUEST_FAILED_FAILURE_CLASS},
+            ),
+            "no taskset": ({"problem_id": "p-7"} | identity, {}),
+        }
+        records = {}
+        for name, (row, record) in cases.items():
+            stamp(completed(row=row, result=record, rollout_latency_ms=None), record)
+            records[name] = record.get(task_id)
+
+        assert records == {
+            "flat with its own ID": {"taskset": "aime24", "task_id": "p-7"},
+            "flat without one": {"taskset": "aime24", "task_id": "3"},
+            "episode result": answered,
+            "episode failure without a reply": {"taskset": "swe_pro", "task_id": "instance"},
+            "no taskset": None,
         }
 
     async def test_progress_reward_averages_only_results_that_report_a_reward(

@@ -226,7 +226,7 @@ Collation checks each row against the owning server's `task_data.py` schema when
 For flat rows, it writes the declaring instance into `task_source` and strips any deprecated
 `agent_ref`. The run configuration selects the agent. When the dataset declares a `taskset` that
 `environment_server_routes` does not list, each flat row also gets `_ng_taskset`, which rollout
-collection copies onto its result. See [Routing prepared rows](/main/data/jsonl#routing-prepared-rows).
+collection copies onto its result, beside the task's ID in `_ng_task_id`. See [Routing prepared rows](/main/data/jsonl#routing-prepared-rows).
 
 ---
 

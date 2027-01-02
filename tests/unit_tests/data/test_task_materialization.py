@@ -12,7 +12,7 @@ from nemo_gym.config.global_config import TASKSET_STAMP_KEY_NAME, GlobalConfigDi
 from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.data.dataset_preparation import TrainDataProcessor
 from nemo_gym.data.task_data import TaskDataValidator
-from nemo_gym.data.task_materialization import materialize_task, require_row_in_taskset
+from nemo_gym.data.task_materialization import flat_row_task_id, materialize_task, require_row_in_taskset
 from nemo_gym.rollouts.rollout_collection import (
     RolloutCollectionConfig,
     RolloutCollectionHelper,
@@ -39,6 +39,8 @@ def test_identity_precedence_and_prompt_edit_stability(identity: dict[str, JsonV
 
     row["responses_create_params"] = {"input": "edited prompt"}
     assert materialize_task(row, taskset="test", task_index=5)["task_id"] == task["task_id"]
+    # Rollout collection names a flat row's task with the same rule, so both paths give one task the same ID.
+    assert flat_row_task_id(row, task_index=5) == expected
 
 
 def test_conversion_preserves_model_and_verifier_fields_without_mutating_source() -> None:
