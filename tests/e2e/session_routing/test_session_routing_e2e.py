@@ -457,19 +457,23 @@ def test_session_of_an_exited_worker_gets_an_explicit_error(deployment: Deployme
     # Kill a worker with seeded sessions while the other workers retain theirs.
     owner_of = {_session_id(cookies): deployment.owner(_session_id(cookies)) for cookies in sessions}
     owners = Counter(owner_of.values())
-    assert len(owners) > 1, owners
+    assert len(owners) == WORKERS, owners
     # uvicorn replaces the worker; the replacement does not hold the killed worker's sessions.
-    victim = deployment.resources_worker_of(owners.most_common(1)[0][0])
+    victim_owner = next(iter(owners))
+    victim = deployment.resources_worker_of(victim_owner)
     victim.send_signal(signal.SIGKILL)
     # Uvicorn may be in its 30-second health check when the worker dies; only its parent can reap it.
     victim.wait(timeout=60)
     deployment._wait_for_workers(exclude=victim.pid)
     responses, rewards = asyncio.run(verify_all(sessions))
     lost_owners = {owner_of[_session_id(cookies)] for cookies, r in zip(sessions, responses) if r.status == 410}
-    assert len(lost_owners) == 1, Counter(r.status for r in responses)
+    assert lost_owners == {victim_owner}, Counter(r.status for r in responses)
     assert {r.status for r in responses} == {200, 410}
     # Every session of a live worker still verifies correctly.
     assert rewards and set(rewards) == {1.0}
-    assert all(
-        owner_of[_session_id(cookies)] in lost_owners for cookies, r in zip(sessions, responses) if r.status != 200
-    )
+    mismatches = [
+        (owner_of[_session_id(cookies)], r.status)
+        for cookies, r in zip(sessions, responses)
+        if r.status != (410 if owner_of[_session_id(cookies)] == victim_owner else 200)
+    ]
+    assert not mismatches, mismatches
