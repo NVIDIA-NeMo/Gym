@@ -1685,9 +1685,10 @@ class NeMoGymChatCompletionCreateParamsNonStreaming(BaseModel):
         litellm's ``Message.model_dump()`` emits ``provider_specific_fields`` on every
         assistant turn (holding response fields it does not model, such as ``refusal``),
         and harnesses built on litellm replay the dump verbatim. Harnesses such as NOOA
-        also mark messages and content parts with Anthropic ``cache_control`` prompt-caching
-        hints. Neither carries anything an OpenAI-compatible model server needs, and the
-        strict message schema would reject both.
+        and Kilo also mark messages, content parts, and replayed tool-call ``function``
+        objects with Anthropic ``cache_control`` prompt-caching hints. Neither carries
+        anything an OpenAI-compatible model server needs, and the strict message schema
+        would reject both.
         """
         if not isinstance(value, dict) or not isinstance(value.get("messages"), list):
             return value
@@ -1700,6 +1701,15 @@ class NeMoGymChatCompletionCreateParamsNonStreaming(BaseModel):
                 or (
                     isinstance(message.get("content"), list)
                     and any(isinstance(part, dict) and "cache_control" in part for part in message["content"])
+                )
+                or (
+                    isinstance(message.get("tool_calls"), list)
+                    and any(
+                        isinstance(tool_call, dict)
+                        and isinstance(tool_call.get("function"), dict)
+                        and "cache_control" in tool_call["function"]
+                        for tool_call in message["tool_calls"]
+                    )
                 )
             )
             for message in value["messages"]
@@ -1714,6 +1724,18 @@ class NeMoGymChatCompletionCreateParamsNonStreaming(BaseModel):
                     message["content"] = [
                         {k: v for k, v in part.items() if k != "cache_control"} if isinstance(part, dict) else part
                         for part in message["content"]
+                    ]
+                if isinstance(message.get("tool_calls"), list):
+                    message["tool_calls"] = [
+                        {
+                            **tool_call,
+                            "function": {k: v for k, v in tool_call["function"].items() if k != "cache_control"},
+                        }
+                        if isinstance(tool_call, dict)
+                        and isinstance(tool_call.get("function"), dict)
+                        and "cache_control" in tool_call["function"]
+                        else tool_call
+                        for tool_call in message["tool_calls"]
                     ]
             messages.append(message)
         value["messages"] = messages
