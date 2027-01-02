@@ -3822,3 +3822,46 @@ def test_a_benchmark_without_a_target_saves_the_config_it_always_did(tmp_path):
         .target
         == "/data/bmb"
     )
+
+
+def test_hosted_command_environment_contains_no_deferred_key(tmp_path):
+    from nemo_gym.orchestration.executors.slurm.script import _command_env
+
+    endpoint = {"base_url": "https://example.com/v1", "model": "hosted", "api_key_env": "HOSTED_API_KEY"}
+    config = _command_config(tmp_path, "harness", policy_model=None, remote_endpoint=endpoint)
+    env = _command_env(config.driver.benchmarks["osworld"], tmp_path / "bench")
+    assert "NEMO_GYM_POLICY_API_KEY" not in env
+    assert env["NEMO_GYM_POLICY_BASE_URL"] == endpoint["base_url"]
+    assert env["NEMO_GYM_POLICY_MODEL_NAME"] == endpoint["model"]
+
+
+@pytest.mark.parametrize("policy_type", ["openai_model", "vllm_model"])
+def test_hosted_eval_run_passes_model_type(tmp_path, policy_type):
+    endpoint = {"base_url": "https://example.com/v1", "model": "hosted", "api_key_env": "HOSTED_API_KEY"}
+    script = _render_command(
+        tmp_path, None, policy_model=None, remote_endpoint=endpoint, policy_model_type=policy_type
+    )
+    assert f"--model-type {policy_type}" in script
+    assert "gym eval run" in script
+
+
+def test_ray_serve_forwards_typed_serving_arguments(tmp_path):
+    from nemo_gym.orchestration.api import VllmServiceConfig
+
+    service = VllmServiceConfig(
+        type="vllm",
+        container="vllm:latest",
+        model="org/model",
+        reasoning_parser="parser",
+        tool_call_parser="tool",
+        enable_auto_tool_choice=True,
+        max_model_len=8192,
+        chat_template="/data/my template.jinja",
+        extra_args="--dtype auto",
+    )
+    command = _build_vllm_ray_serve_command(service, 1, [8])
+    shell_command = shlex.split(command)[-1]
+    gateway_command = shell_command.rsplit(" && python3 ray_serve_gateway.py ", 1)[1]
+    args = shlex.split(gateway_command)
+    extra = shlex.split(args[args.index("--extra-args") + 1])
+    assert extra == [*service.serving_args(), "--dtype", "auto"]

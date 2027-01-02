@@ -192,6 +192,7 @@ def test_cpu_rejudge_existing_accounting(tmp_path, monkeypatch, case, login_umas
             # Model-call capture as a submitted run's job.sh renders it, in the re-judge's own folder.
             [words] = [words for words in commands if words[:3] == ["gym", "eval", "reverify"]]
             if hosted:
+                assert "HOSTED_API_KEY" not in script.read_text()
                 assert words[words.index("--model-type") + 1] == "openai_model"
             else:
                 assert "--model-type" not in words

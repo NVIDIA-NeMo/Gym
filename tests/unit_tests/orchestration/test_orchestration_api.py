@@ -642,3 +642,96 @@ def test_command_benchmark_without_resumable_is_accepted():
     driver = {**DRIVER, "benchmarks": {"gsm8k": {"command": "bash run.sh", "resumable": False}}}
     config = SubmitConfig.model_validate(_config(driver=driver))
     assert config.driver.benchmarks["gsm8k"].resume_config is None
+
+
+@pytest.mark.parametrize("tier", ["prefill", "decode"])
+@pytest.mark.parametrize("policy_type", [None, "openai_model", ""])
+def test_disaggregated_reasoning_parser_wires_and_validates_policy(tier, policy_type) -> None:
+    service = {
+        "type": "vllm_pd",
+        "container": "gym:latest",
+        "model": "org/model",
+        "prefill": {"node_pool": "prefill"},
+        "decode": {"node_pool": "decode"},
+    }
+    service[tier]["reasoning_parser"] = "parser"
+    compute = {
+        "cluster": {
+            "type": "slurm",
+            "account": "acct",
+            "node_pools": {
+                "prefill": {"partition": "batch"},
+                "decode": {"partition": "batch"},
+            },
+        }
+    }
+    driver = dict(DRIVER, policy_model="svc")
+    if policy_type is not None:
+        driver["policy_model_type"] = policy_type
+    config = SubmitConfig.model_validate(_config(services={"svc": service}, compute=compute, driver=driver))
+    assert config.driver.policy_model_type == ("vllm_model" if policy_type is None else policy_type)
+    driver["benchmarks"] = {
+        "gsm8k": {
+            "run": {
+                "policy_model.responses_api_models.vllm_model.uses_reasoning_parser": False,
+            }
+        }
+    }
+    with pytest.raises(ValidationError, match="gsm8k.*uses_reasoning_parser"):
+        SubmitConfig.model_validate(_config(services={"svc": service}, compute=compute, driver=driver))
+
+
+@pytest.mark.parametrize("policy_type", ["openai_model", ""])
+def test_reasoning_parser_preserves_explicit_policy_model_type(policy_type) -> None:
+    config = SubmitConfig.model_validate(
+        _config(
+            services={"svc": dict(SERVICE, reasoning_parser="parser")},
+            driver=dict(DRIVER, policy_model="svc", policy_model_type=policy_type),
+        )
+    )
+    assert config.driver.policy_model_type == policy_type
+
+
+def test_hosted_and_served_policy_are_mutually_exclusive() -> None:
+    endpoint = {"base_url": "https://example.com/v1", "model": "hosted", "api_key_env": "HOSTED_API_KEY"}
+    with pytest.raises(ValidationError, match="Choose either driver.remote_endpoint or driver.policy_model"):
+        SubmitConfig.model_validate(_config(driver=dict(DRIVER, policy_model="svc", remote_endpoint=endpoint)))
+
+
+@pytest.mark.parametrize("parser", [{}, {"tool_call_parser": "tool"}, {"extra_args": "--tool-call-parser tool"}])
+def test_auto_tool_choice_requires_a_typed_or_raw_tool_parser(parser) -> None:
+    from nemo_gym.orchestration.api import VllmServiceConfig
+
+    service = dict(SERVICE, enable_auto_tool_choice=True, **parser)
+    if not parser:
+        with pytest.raises(ValidationError, match="enable_auto_tool_choice requires tool_call_parser"):
+            VllmServiceConfig.model_validate(service)
+    else:
+        assert VllmServiceConfig.model_validate(service).enable_auto_tool_choice is True
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"base_url": "ftp://example.com/v1"},
+        {"base_url": "https://invalid-user@example.invalid/v1"},
+        {"base_url": "https://example.com/v1?key=value"},
+        {"base_url": "https://example.com/v1#fragment"},
+        {"base_url": "https://example.com/a path"},
+        {"api_key_env": ""},
+        {"api_key_env": "1KEY"},
+        {"api_key_env": "KEY-NAME"},
+    ],
+)
+def test_hosted_endpoint_rejects_invalid_url_and_key_reference(overrides) -> None:
+    from nemo_gym.orchestration.api import RemoteEndpointConfig
+
+    with pytest.raises(ValidationError):
+        RemoteEndpointConfig.model_validate(
+            {
+                "base_url": "https://example.com/v1",
+                "model": "hosted",
+                "api_key_env": "HOSTED_API_KEY",
+                **overrides,
+            }
+        )

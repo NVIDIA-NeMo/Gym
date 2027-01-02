@@ -547,6 +547,23 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
     # Resolve interpolations (e.g. `${_scratch.value}`) before dropping scratch namespaces (root keys
     # prefixed with `_`) — any other unrecognized root key is a real typo and must reach SubmitConfig's
     # strict validation so it fails loudly instead of being silently dropped.
+    # A resolved hosted config keeps the driver's credential reference, not the submitting host's key.
+    # Escape only the exact derived value; conflicting user-supplied values still reach validation.
+    driver_config = OmegaConf.select(composed, "driver")
+    if OmegaConf.is_dict(driver_config):
+        endpoint = driver_config.get("remote_endpoint")
+        benchmarks = driver_config.get("benchmarks")
+        if OmegaConf.is_dict(endpoint) and OmegaConf.is_dict(benchmarks):
+            api_key_env = endpoint.get("api_key_env")
+            if isinstance(api_key_env, str):
+                reference = "${oc.env:" + api_key_env + "}"
+                for benchmark in benchmarks.values():
+                    run = benchmark.get("run") if OmegaConf.is_dict(benchmark) else None
+                    if (
+                        OmegaConf.is_dict(run)
+                        and OmegaConf.to_container(run, resolve=False).get("policy_api_key") == reference
+                    ):
+                        run.policy_api_key = "\\" + reference
     resolved = OmegaConf.to_container(composed, resolve=True)
     scratch_keys = {key for key in resolved if key.startswith("_")}
     # Malformed driver/benchmarks shapes are left for SubmitConfig validation to report.

@@ -192,6 +192,8 @@ def collector_config_path(remote_bench_dir: Path) -> Path:
 
 
 def _policy_model_name(config: SubmitConfig) -> str | None:
+    if config.driver.remote_endpoint is not None:
+        return config.driver.remote_endpoint.model
     if config.driver.policy_model is None:
         return None
     service = config.services[config.driver.policy_model]
