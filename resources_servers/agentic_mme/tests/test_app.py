@@ -15,9 +15,11 @@ from omegaconf import OmegaConf
 
 from nemo_gym.config import ConfigError, GlobalConfigDictParser
 from nemo_gym.core import NeMoGymResponse
+from nemo_gym.rollouts.rollout_records import is_rejudgment_of, rejudge_predecessor_id
 from nemo_gym.server_runtime.base_server import ServerClient
 from nemo_gym.verification import exercise_verifier_fixture
 from resources_servers.agentic_mme.app import (
+    TOOL_TRACE_METRICS_KEY,
     VERIFIER_FIXTURE,
     AgenticMMEConfig,
     AgenticMMEServer,
@@ -340,6 +342,33 @@ def test_a_judge_failure_masks_the_row_instead_of_scoring_zero(judged_server, mo
     assert row["mask_sample"] is True and row["reward"] == 0.0
     assert row["failure_kind"] == "judge_failed"
     assert row["_ng_failure_class"] == "judge_failed"
+
+
+def test_a_judge_failure_with_a_tool_trace_settles_when_judged_again(judged_server, monkeypatch) -> None:
+    from nemo_gym.verification import JudgeError
+
+    judge_replies = [JudgeError("judge down"), completion('{"verdict": "equivalent"}')]
+
+    async def call_judge(*args, **kwargs):
+        reply = judge_replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr("resources_servers.agentic_mme.app.call_judge", call_judge)
+    client = TestClient(judged_server.setup_webserver())
+    trace = [{"tool_name": "crop", "output": {"ok": True}}, {"tool_name": "zoom", "output": {"ok": False}}]
+    body = judged_request("<answer>44.6 million</answer>")
+    body.response.metrics = {TOOL_TRACE_METRICS_KEY: trace, "provider_metric": 1.0}
+    request = body.model_dump(mode="json")
+
+    failure = client.post("/verify", json=request).json()
+    assert failure["_ng_failure_class"] == "judge_failed"
+    judged = client.post("/verify", json=request | {"response": failure["response"]}).json()
+
+    assert judged["reward"] == 1.0
+    assert judged["tool_trace"] == trace and judged["tool_call_count"] == 2 and judged["tool_error_count"] == 1
+    assert is_rejudgment_of(failure, judged | {"_ng_rejudged_failure_id": rejudge_predecessor_id(failure)})
 
 
 @pytest.mark.asyncio

@@ -37,6 +37,7 @@ import json
 import random
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import median
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from resources_servers.gdpval.comparison import calculate_mle_elo
@@ -121,16 +122,18 @@ def select_references(
 ) -> List[str]:
     """Choose reference ids for a stage.
 
-    Returns all references (sorted by id) when ``num_models`` is ``None`` or the
-    estimate is not yet available (the first, broad stage). Otherwise returns the
+    Before the first estimate, center a capped stage on the median anchor ELO.
+    An uncapped stage includes every reference. Otherwise return the
     ``num_models`` references whose anchor ELO is closest to ``eval_elo``, ties
     broken by ``ref_id`` for determinism.
     """
     all_ids = sorted(reference_elos)
-    if num_models is None or eval_elo is None or num_models >= len(all_ids):
+    if num_models is None or num_models >= len(all_ids):
         return all_ids
     if num_models <= 0:
         return []
+    if eval_elo is None:
+        eval_elo = median(reference_elos.values())
     ranked = sorted(all_ids, key=lambda rid: (abs(reference_elos[rid] - eval_elo), rid))
     chosen = ranked[:num_models]
     # Return in stable id order rather than distance order for readable output.

@@ -364,6 +364,10 @@ async def _open_episode(
     return context, page
 
 
+class InitialSetupError(RuntimeError):
+    """The task's initial_setup program exited unsuccessfully."""
+
+
 @ray.remote(max_concurrency=1)
 class CuaGymBrowserWorker:
     """One persistent Chromium/Xvfb process with at most one active episode."""
@@ -491,7 +495,7 @@ class CuaGymBrowserWorker:
             )
             result = run_code(setup_code, timeout_seconds=self.config.setup_timeout_seconds)
             if result.returncode != 0:
-                raise RuntimeError(
+                raise InitialSetupError(
                     f"initial_setup failed for task {info.bundle_id} "
                     f"(rc={result.returncode}): {tail(result.stdout)} {tail(result.stderr)}"
                 )

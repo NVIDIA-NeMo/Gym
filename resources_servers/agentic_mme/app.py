@@ -304,25 +304,22 @@ class AgenticMMEVerifyResponse(BaseVerifyResponse):
 TOOL_TRACE_METRICS_KEY = "agentic_mme_tool_trace"
 
 
-def tool_trace_fields(
-    response: NeMoGymResponse, verifier_metadata: dict[str, Any]
-) -> tuple[NeMoGymResponse, dict[str, Any]]:
-    """Move the agent's tool trace out of the response, into result fields with the counts derived from it.
+def tool_trace_fields(response: NeMoGymResponse, verifier_metadata: dict[str, Any]) -> dict[str, Any]:
+    """Result fields with the agent's tool trace and the counts derived from it.
 
     The agent sends the trace on /run and under an agent session alike, so both rows carry the same fields. A response
-    without a trace, from another harness, gets no fields.
+    without a trace, from another harness, gets no fields. The response keeps the trace: Gym settles a re-judged answer
+    only when verify returns the response it was given.
     """
-    metrics = dict(response.metrics or {})
-    trace = metrics.pop(TOOL_TRACE_METRICS_KEY, None)
+    trace = (response.metrics or {}).get(TOOL_TRACE_METRICS_KEY)
     if trace is None:
-        return response, {}
+        return {}
     successful = sum(bool(event["output"].get("ok")) for event in trace)
     reference = (verifier_metadata.get("process_evaluation") or {}).get("efficiency", {}).get("reference_tool_calls")
     overthink = None
     if isinstance(reference, int) and not isinstance(reference, bool) and reference >= 0:
         overthink = max(0, successful - reference) / (reference + 1)
-    # The row stores the trace once, in tool_trace.
-    return response.model_copy(update={"metrics": metrics or None}), {
+    return {
         "tool_trace": trace,
         "tool_call_count": len(trace),
         "successful_tool_calls": successful,
@@ -595,8 +592,7 @@ class AgenticMMEServer(SimpleResourcesServer):
         A judge failure propagates: the base class wraps this method in judge_failsafe, which masks the row and sends
         it to the failures sidecar instead of counting it as a wrong answer.
         """
-        response, tool_fields = tool_trace_fields(body.response, body.verifier_metadata)
-        body = body.model_copy(update={"response": response})
+        tool_fields = tool_trace_fields(body.response, body.verifier_metadata)
         if self._fences.get(request.session.get(SESSION_ID_KEY, "")) is not None:
             # Masked although the score reads only the response, so that every server under the resources session
             # contract treats a closed session alike. single_agent_turn verifies before it closes, so only an

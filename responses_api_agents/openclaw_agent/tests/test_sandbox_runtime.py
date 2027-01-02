@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from nemo_gym.agents import AgentSeedRejectedError
+from nemo_gym.config import HarnessBuild
 from nemo_gym.sandbox import AsyncSandbox, LocalProvider, SandboxPlatform, SandboxSpec
 from responses_api_agents.openclaw_agent import sandbox_runtime
 from responses_api_agents.openclaw_agent.sandbox_runtime import (
@@ -59,6 +60,11 @@ elif args[0].endswith("npm-cli.js") and args[1] == "install":
         del manifest["engines"]
     (package / "package.json").write_text(json.dumps(manifest))
     (package / "openclaw.mjs").write_text("")
+    if args[-1].endswith(".tgz"):
+        import tarfile
+        with tarfile.open(args[-1]) as tar:
+            for member in tar:
+                (package / member.name.removeprefix("package/")).write_bytes(tar.extractfile(member).read())
     if os.environ.get("FAKE_NPM_SHIPS_HELPER"):
         # A release whose exec tool runs commands through the compiled process helper.
         helper = package.parent / "@openclaw/proc-safe"
@@ -69,6 +75,9 @@ elif args[0].endswith("npm-cli.js") and args[1] == "install":
     time.sleep(float(os.environ.get("FAKE_NPM_SLEEP", "0")))
     sys.exit(int(os.environ.get("FAKE_NPM_EXIT", "0")))
 elif args[0].endswith("npm-cli.js"):
+    if args[1] == "rebuild":
+        package = Path(args[args.index("--prefix") + 1]) / "node_modules/openclaw"
+        (package / ".openclaw-lifecycle-pending").unlink(missing_ok=True)
     sys.exit(int(os.environ.get("FAKE_NPM_EXIT", "0")))
 elif args[0] == "-e" and "spawnSync" in args[1]:
     env = {name: value for name, value in os.environ.items() if not name.lower().startswith("npm_config_")}
@@ -623,6 +632,40 @@ async def test_seeding_publishes_the_runtime_and_leaves_the_task_untouched(task)
     assert re.fullmatch(rf"{re.escape(str(task.runtime))}\.setup-[0-9a-f]{{32}}/runtime/openclaw", prefix)
     assert "--offline" in rebuild["argv"]
     assert rebuild["home"] == prefix.removesuffix("/runtime/openclaw") + "/home"
+
+
+@pytest.mark.sandbox
+async def test_same_version_commits_use_their_own_package_and_recheck_cached_files(task) -> None:
+    def build(commit: str) -> HarnessBuild:
+        package = task.root / f"{commit}.tgz"
+        with tarfile.open(package, "w:gz") as tar:
+            manifest = {"name": "openclaw", "version": VERSION, "engines": {"node": ">=22.19.0"}}
+            _add(tar, "package/package.json", json.dumps(manifest))
+            _add(tar, "package/.openclaw-lifecycle-pending")
+            _add(tar, "package/openclaw.mjs", 'import "./entry.js"')
+            _add(tar, "package/entry.js", commit)
+        return HarnessBuild(
+            repo="https://github.com/example/openclaw",
+            commit=commit,
+            version=VERSION,
+            path=str(package),
+            sha256=hashlib.sha256(package.read_bytes()).hexdigest(),
+        )
+
+    async def install(build: HarnessBuild) -> Path:
+        runtime = task.root / Path(uploaded_runtime_dir(VERSION, harness_build=build)).name
+        await upload_openclaw_runtime(
+            task.sandbox, runtime_dir=str(runtime), openclaw_version=VERSION, timeout_s=60, harness_build=build
+        )
+        return runtime / "openclaw/node_modules/openclaw/entry.js"
+
+    a, b = build("a" * 40), build("b" * 40)
+    for selected in (a, b, a):
+        entry = await install(selected)
+        assert entry.read_text() == selected.commit
+    entry.write_text(b.commit)
+    with pytest.raises(AgentSeedRejectedError, match="checksum"):
+        await install(a)
 
 
 @pytest.mark.sandbox

@@ -1,0 +1,35 @@
+synthetic_hospital_summarization_v2_resources_server:
+  resources_servers:
+    synthetic_hospital_summarization_v2:
+      entrypoint: app.py
+      judge:
+        type: responses_api_models
+        name: synthetic_hospital_summarization_v2_judge
+      judge_chat_completion_params:
+        messages: []
+        temperature: 0.0
+        max_tokens: 4096
+      judge_endpoint_max_concurrency: 64
+      judge_max_attempts: 3
+      judge_timeout_seconds: 300
+      max_sentences: 10
+      max_words: 250
+      datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/synthetic_hospital_summarization_v2/data/example.jsonl
+      domain: knowledge
+      verified: false
+      description: Unhinted, length-capped whole-patient chart summaries scored by a 4-way semantic and polarity-aware LLM judge
+      value: Measure how completely and accurately a model synthesizes key longitudinal EHR findings within a strict conciseness cap without hint leakage
+
+synthetic_hospital_summarization_v2_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: synthetic_hospital_summarization_v2_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model

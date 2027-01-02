@@ -8,6 +8,7 @@ import pytest
 
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymEasyInputMessage, NeMoGymFunctionCallOutput, NeMoGymResponseFunctionToolCall
+from nemo_gym.rollouts import enrich_run_result
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
@@ -92,6 +93,32 @@ def test_discovers_cross_agent_session_tree(tmp_path: Path) -> None:
         "agent:main:subagent:child",
     ]
     assert "subagent_hierarchy_unavailable" not in {gap.code for gap in bundle.gaps}
+
+
+@pytest.mark.parametrize("key", ["child", "other"])
+def test_child_tools_link_only_to_an_explicit_spawn_receipt(key):
+    def session(name, parent, tool, details):
+        conversation = [NeMoGymResponseFunctionToolCall(arguments="{}", call_id="same", name=tool)]
+        events = [
+            {
+                "type": "message",
+                "id": name,
+                "message": {"role": "toolResult", "toolCallId": "same", "details": details},
+            }
+        ]
+        return name, parent, conversation, events
+
+    bundle = build_openclaw_observation_tree(
+        [
+            session("root", None, "sessions_spawn", {"status": "accepted", "childSessionKey": key}),
+            session("child", "root", "exec", {"exitCode": 1}),
+        ],
+        agent_instance="openclaw.test",
+    )
+    spawn, child = _records(bundle, ToolCallObservation)
+    assert child.status == "failed"
+    assert spawn.span_id and child.parent_span_id == (spawn.span_id if key == "child" else None)
+    assert any(g.code == "subagent_spawn_tool_unavailable" for g in bundle.gaps) == (key != "child")
 
 
 def test_missing_child_transcript_is_explicit(tmp_path: Path) -> None:
@@ -244,6 +271,124 @@ def test_duplicate_tool_ids_are_ambiguous_and_do_not_imply_success() -> None:
     assert "tool_call_identity_ambiguous" in {gap.code for gap in bundle.gaps}
 
 
+@pytest.mark.parametrize("schema_version", ["1.0", "2.0"])
+async def test_model_reply_time_is_not_reported_as_tool_time(schema_version) -> None:
+    # OpenClaw stamps an assistant message before it sends the model request.
+    events = [
+        {
+            "type": "message",
+            "id": "m0",
+            "message": {
+                "role": "assistant",
+                "responseId": "response",
+                "timestamp": 1000,
+                "content": [{"type": "toolCall", "id": "call", "name": "read"}],
+            },
+        },
+        {
+            "type": "message",
+            "id": "m1",
+            "message": {"role": "toolResult", "toolCallId": "call", "timestamp": 1040, "isError": False},
+        },
+    ]
+    bundle = build_openclaw_observations(
+        "root",
+        [
+            NeMoGymResponseFunctionToolCall(arguments="{}", call_id="call", name="read"),
+            NeMoGymFunctionCallOutput(call_id="call", output="text", status="completed"),
+        ],
+        events,
+        model_ref=ModelServerRef(type="responses_api_models", name="policy"),
+        agent_instance="openclaw.test",
+        transcript_available=True,
+    )
+    result = {"ng_agent_observations": bundle.model_dump(mode="json")}
+    await enrich_run_result(
+        {"task_id": "task", "_ng_rollout_id": "0-0-a1"},
+        result,
+        capture_dirs=[],
+        observability_enabled=True,
+        trajectory_schema_version=schema_version,
+    )
+    (tool,) = result["ng_trajectory"]["tool_calls"]
+    assert tool["status"] == "completed"
+    assert not tool.get("timings")
+    assert all(tool.get(field) is None for field in ("started_at", "completed_at", "duration_ms"))
+    timing_gaps = [gap for gap in result["ng_trajectory"]["gaps"] if gap["code"] == "tool_timing_unavailable"]
+    assert "call" in {gap["detail"] for gap in timing_gaps}
+
+
+@pytest.mark.parametrize(
+    ("is_error", "details", "status"),
+    [
+        (True, {"status": "failed", "exitCode": None, "timedOut": True}, "timeout"),
+        (True, {"status": "failed", "exitCode": 1, "timedOut": False}, "failed"),
+        # A tool may put any JSON value in its own `status` field.
+        (True, {"status": {"code": 500}}, "failed"),
+        (False, {"status": ["queued"]}, "completed"),
+    ],
+)
+def test_tool_status_reads_the_result_details_of_any_tool(is_error, details, status) -> None:
+    bundle = build_openclaw_observations(
+        "root",
+        [
+            NeMoGymResponseFunctionToolCall(arguments="{}", call_id="call", name="exec"),
+            NeMoGymFunctionCallOutput(call_id="call", output="text", status="completed"),
+        ],
+        [
+            {
+                "type": "message",
+                "id": "result",
+                "message": {"role": "toolResult", "toolCallId": "call", "isError": is_error, "details": details},
+            }
+        ],
+        transcript_available=True,
+    )
+    (tool,) = _records(bundle, ToolCallObservation)
+    assert tool.status == status
+
+
+def test_retry_reusing_call_id_requires_a_new_request_and_a_distinct_result() -> None:
+    model = ModelServerRef(type="responses_api_models", name="policy")
+    conversation = []
+    events = []
+    for turn, status in enumerate(("failed", "completed")):
+        conversation.append(NeMoGymResponseFunctionToolCall(arguments="{}", call_id="reused", name="exec"))
+        events.extend(
+            [
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "responseId": f"r{turn}",
+                        "timestamp": 1 + turn,
+                        "content": [{"type": "toolCall", "id": "reused", "name": "exec"}],
+                    },
+                },
+                {
+                    "type": "message",
+                    "id": f"result-{turn}",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "reused",
+                        "timestamp": 1.5 + turn,
+                        "details": {"status": status, "durationMs": 500},
+                    },
+                },
+            ]
+        )
+    bundle = build_openclaw_observations(
+        "root", conversation, events, model_ref=model, agent_instance="openclaw.test", transcript_available=True
+    )
+    first, retry = _records(bundle, ToolCallObservation)
+    assert first.span_id != retry.span_id
+    assert (first.status, retry.status) == ("failed", "completed")
+    assert [t.model_call_ref.response_id for t in (first, retry)] == ["r0", "r1"]
+    assert first.timings[0].duration_ms == 500
+    assert first.timings[0].duration_source == "reported"
+    assert not any(g.code.startswith("tool_") for g in bundle.gaps)
+
+
 def test_extracts_parallel_tool_intervals_and_compaction() -> None:
     conversation = [
         NeMoGymResponseFunctionToolCall(arguments="{}", call_id="call-1", name="tool"),
@@ -283,9 +428,11 @@ def test_extracts_parallel_tool_intervals_and_compaction() -> None:
     bundle = build_openclaw_observations("session-1", conversation, events, transcript_available=True)
 
     first, second = _records(bundle, ToolCallObservation)
-    assert first.started_at < second.started_at < first.completed_at < second.completed_at
-    assert first.duration_ms == second.duration_ms == 1000
-    assert first.timing_source == second.timing_source == "artifact"
+    a, b = first.timings[0], second.timings[0]
+    assert a.started_at < b.started_at < a.completed_at < b.completed_at
+    assert a.duration_ms == b.duration_ms == 1000
+    assert a.duration_source == b.duration_source == "reported"
+    assert a.boundary == b.boundary == "transcript"
     assert first.status == "completed"
     assert second.status == "failed"
     [compaction] = _records(bundle, ContextCompactionObservation)

@@ -34,7 +34,7 @@ from typing import IO, Dict, Iterator, List, NamedTuple, Optional, Tuple
 import requests
 import uvicorn
 from devtools import pprint
-from omegaconf import DictConfig, ListConfig, OmegaConf
+from omegaconf import DictConfig, ListConfig
 
 from nemo_gym import PARENT_DIR
 from nemo_gym.client.server_client import ServerClient, ServerStatus, _connectable_client_host
@@ -921,7 +921,7 @@ class ServerSupervisor:  # pragma: no cover
 
         # Assume Nemo Gym Run is for a single agent.
         config_dict_env = self._config_dict_env(
-            OmegaConf.to_yaml(global_config_dict), configured_servers, global_config_dict
+            GlobalConfigDictParser.server_config_yaml(global_config_dict), configured_servers, global_config_dict
         )
 
         # Before the head server and the servers start, so that each server inherits the run's token. When the run

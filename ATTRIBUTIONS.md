@@ -171,6 +171,13 @@ loader and the hint block (`eval/tasks/summarization.py`, `eval/tasks/diagnosis.
 SQLite database. Each file names its source and its changes. The database itself is downloaded at preparation time
 and is not included in this repository.
 
+`benchmarks/synthetic_hospital_summarization_v2/` and `resources_servers/synthetic_hospital_summarization_v2/` reuse
+the same pinned SQLite data source, EHR chart assembly (`prepare.py`), system prompt (`prompt.yaml`), finding-name
+extractor (`task_data.py`), and JSON/ROUGE-L/overlap helpers (`verification.py`) under MIT with NVIDIA Apache-2.0
+modifications ([SOURCE_LICENSE](resources_servers/synthetic_hospital_summarization_v2/SOURCE_LICENSE)), removing prompt
+hints and replacing lexical matching with deterministic sentence/word capping and a 4-way semantic + polarity-aware
+LLM judge.
+
 ## Python Package Dependencies
 
 | Component | Version | License | URL |
@@ -387,7 +394,7 @@ upstream copyright header and adds an NVIDIA modifications block.
 | JobBench reference judge | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/job_bench/vendor/judge.py` (adapted upstream judge; [license](resources_servers/job_bench/vendor/LICENSE.job-bench-eval) and [provenance](resources_servers/job_bench/vendor/README.md)) | https://github.com/Job-Bench/job-bench-eval |
 | ToolSandbox | Apple MIT License (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/toolsandbox/tool_sandbox/` | https://github.com/apple/ToolSandbox |
 | Harvey Legal Agent Benchmark (LAB) | [MIT](resources_servers/legal_agent_bench/vendor/harvey_labs/LICENSE) (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/legal_agent_bench/` (runtime adaptation; license and attribution under `vendor/harvey_labs/`) | https://github.com/harveyai/harvey-labs |
-| Synthetic Hospital | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/synthetic_hospital_summarization/` (`matcher.py`, `verification.py`, `task_data.py`; license in `SOURCE_LICENSE`) and `benchmarks/synthetic_hospital_summarization/` (`prepare.py`, `prompt.yaml`) | https://github.com/sparkcpark/synthetic_hospital |
+| Synthetic Hospital | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/synthetic_hospital_summarization/` (`matcher.py`, `verification.py`, `task_data.py`; license in `SOURCE_LICENSE`), `benchmarks/synthetic_hospital_summarization/` (`prepare.py`, `prompt.yaml`), `resources_servers/synthetic_hospital_summarization_v2/` (`verification.py`, `task_data.py`; license in `SOURCE_LICENSE`), and `benchmarks/synthetic_hospital_summarization_v2/` (`prepare.py`, `prompt.yaml`) | https://github.com/sparkcpark/synthetic_hospital |
 | tau2-bench | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/indian_banking/core/` (`action_compare.py`, `state_normalize.py`; adapted judge prompt shape in `judge.py`, edited user-simulator guidelines in `prompts/user-sim-guidelines.md`) | https://github.com/sierra-research/tau2-bench |
 | AssayBench reference harness | MIT (original); Apache-2.0 (NVIDIA modifications) | `resources_servers/assaybench/gene_parsing.py` (`parse_genes_from_output`, `extract_genes_from_raw_response` from `benchmarking/predictions_generation/collect_llm_predictions.py`; formatting and type hints only) | https://github.com/Genentech/AssayBench |
 | Open ASR Leaderboard English normalizer | Apache-2.0 (original and NVIDIA modifications) | `resources_servers/asr_with_pc/open_asr_normalizer.py` (replacements, name, spelling and compound tables and acronym rule from `normalizer/normalizer.py` and `normalizer/english_abbreviations.py`), at commit `8d338ca0115a18f90d74e67b29efb480210bbd96` | https://github.com/huggingface/open_asr_leaderboard |

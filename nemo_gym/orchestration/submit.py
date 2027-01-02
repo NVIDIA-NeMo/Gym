@@ -612,7 +612,7 @@ def _recover(
         return decision, collected, gate_task, mlflow
 
     # A run pinned at another commit is planned with the installed Gym's rules; its pin moves only when it must.
-    pinned = executor.gym_pin(record) if repin is None else None
+    pinned = executor.gym_pin(record, benchmark=benchmark) if repin is None else None
     installed = executor.installed_commit() if pinned is not None else None
     pin_plan: dict[str, Any] | None = None
     if (
@@ -667,6 +667,7 @@ def _recover(
             mlflow=mlflow,
             pin_plan=pin_plan,
         )
+    pending = collected.pending_exports if collected is not None else {}
     if inspect_only:
         if gate_task["status"] == "PLANNED":
             gate_task = {
@@ -690,31 +691,44 @@ def _recover(
             decision=decision,
             ok=decision.action not in (RecoveryAction.STOP, RecoveryAction.UNKNOWN),
             dispatched=None,
+            exports=[{"exporter": name, "state": state} for name, state in pending.items()] or None,
             gate_task=gate_task,
             mlflow=mlflow,
             pin_plan=pin_plan,
         )
-    if decision.action == RecoveryAction.NOOP and tracking_export_due(
-        decision, collected, mlflow["tracking_required"]
-    ):
-        export = executor.export_tracking(record, benchmark, collected)
-        if export.get("state") == "unsupported":
-            reason = f"MLflow post-run export not performed: {export.get('error')}"
-        elif export.get("state") in ("succeeded", "skipped"):
-            # The receipt changes the MLflow evidence and the gate: collect both again, as a later recovery would.
-            decision, collected, gate_task, mlflow = collect(plan_ref)
-            reason = f"MLflow post-run export performed: receipt written for run {export.get('run_id')}"
-        else:
-            reason = f"MLflow post-run export failed: {export.get('error')}"
-        return RecoveryOutcome(
-            decision=decision.model_copy(update={"reason": f"{decision.reason}; {reason}"}),
-            ok=decision.action == RecoveryAction.NOOP and export.get("state") in ("succeeded", "skipped"),
-            dispatched=None if export.get("state") == "unsupported" else "export",
-            gate_task=gate_task,
-            mlflow={**mlflow, "export": export},
-        )
     if decision.action == RecoveryAction.NOOP:
-        return RecoveryOutcome(decision=decision, ok=True, dispatched=None, gate_task=gate_task, mlflow=mlflow)
+        exports = []
+        notes = []
+        ok = True
+        if decision.complete and not decision.scheduler_live:
+            for name in pending:
+                result = executor.export_tracking(record, benchmark, collected, post_run=name)
+                exports.append(result)
+                if result["state"] not in ("succeeded", "skipped"):
+                    ok = False
+                    notes.append(f"{name} export failed: {result.get('error') or result['state']}")
+        dispatched = "export" if exports else None
+        if tracking_export_due(decision, collected, mlflow["tracking_required"]):
+            export = executor.export_tracking(record, benchmark, collected)
+            if export.get("state") != "unsupported":
+                dispatched = "export"
+            if export.get("state") in ("succeeded", "skipped"):
+                # The live tracking receipt changes the gate, but not the outcomes of the independent exports.
+                decision, collected, gate_task, mlflow = collect(plan_ref)
+                notes.append(f"MLflow post-run export performed: receipt written for run {export.get('run_id')}")
+            else:
+                ok = False
+                failure = "not performed" if export.get("state") == "unsupported" else "failed"
+                notes.append(f"MLflow post-run export {failure}: {export.get('error')}")
+            mlflow = {**mlflow, "export": export}
+        return RecoveryOutcome(
+            decision=decision.model_copy(update={"reason": "; ".join([decision.reason, *notes])}),
+            ok=ok and decision.action == RecoveryAction.NOOP,
+            dispatched=dispatched,
+            gate_task=gate_task,
+            mlflow=mlflow,
+            exports=exports or None,
+        )
     if decision.action == RecoveryAction.REVERIFY:
         # Each option only when given, so an executor that predates it is called as before.
         options: dict[str, Any] = {}

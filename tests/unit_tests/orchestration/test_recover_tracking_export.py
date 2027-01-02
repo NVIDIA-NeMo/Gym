@@ -36,6 +36,7 @@ from nemo_gym.orchestration.executors.slurm import executor as slurm_executor
 from nemo_gym.orchestration.executors.slurm import judge_job as slurm_judge_job
 from nemo_gym.orchestration.executors.slurm import reader as slurm_reader
 from nemo_gym.orchestration.executors.slurm import scheduler as slurm_scheduler
+from nemo_gym.orchestration.exports import pending_exports
 
 
 RECEIPT = {"run_id": "post-run", "current": True, "uploaded_rollouts": True, "rollout_projection_version": 1}
@@ -50,6 +51,7 @@ class FakeExecutor:
     configured: bool | None = True
     tracking_required: bool | None = None
     export_state = "succeeded"
+    pending: dict[str, str] = {}
 
     walltime_plan = BaseExecutor.walltime_plan
     gym_pin = BaseExecutor.gym_pin
@@ -68,6 +70,7 @@ class FakeExecutor:
         if FakeExecutor.tracking_required is not None:
             facts["tracking_required"] = FakeExecutor.tracking_required
         collected = CollectedEvidence(
+            pending_exports=FakeExecutor.pending,
             materialized=[],
             results=[],
             failures=[],
@@ -76,7 +79,10 @@ class FakeExecutor:
         )
         return decision, collected
 
-    def export_tracking(self, record, benchmark, evidence):
+    def export_tracking(self, record, benchmark, evidence, *, post_run=None):
+        if post_run:
+            FakeExecutor.calls.append(post_run)
+            return {"exporter": post_run, "state": FakeExecutor.export_state}
         FakeExecutor.calls.append("export")
         if FakeExecutor.export_state == "unsupported":
             return BaseExecutor.export_tracking(self, record, benchmark, evidence)
@@ -96,6 +102,87 @@ def fake(monkeypatch):
     monkeypatch.setitem(submit._EXECUTORS_BY_NAME, "fake", FakeExecutor)
     monkeypatch.setattr(submit, "load_submission_record", lambda job_id: SimpleNamespace(executor="fake"))
     return FakeExecutor
+
+
+@pytest.mark.parametrize("state", ["succeeded", "failed"])
+def test_recover_retries_only_unfinished_exports_without_live_tracking(fake, tmp_path, monkeypatch, state) -> None:
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    (exports / "atif.result.json").write_text('{"state": "succeeded"}')
+    (exports / "evalrdl.result.json").write_text('{"state": "running"}')
+    monkeypatch.setattr(fake, "pending", pending_exports(LocalConnection(), tmp_path, ["atif", "evalrdl"]))
+    fake.configured = False
+    fake.export_state = state
+    outcome = submit.recover("gym-job-a", "bench")
+    assert fake.calls == ["decide", "evalrdl"]
+    assert outcome.ok is (state == "succeeded")
+    assert outcome.exports == [{"exporter": "evalrdl", "state": state}]
+
+
+@pytest.fixture
+def healthy_run(fake, monkeypatch):
+    fake.configured = False
+    fake.tracking_required = False
+    monkeypatch.setattr(
+        submit,
+        "gate_summary_from_collected",
+        lambda *args, **kwargs: {"status": "SUCCESS", "scored_samples": 1, "evaluation_health": {"status": "PASS"}},
+    )
+    return fake
+
+
+@pytest.mark.parametrize("state", ["pending", "failed"])
+def test_inspection_names_unfinished_exports_without_running_them(healthy_run, tmp_path, monkeypatch, state):
+    if state == "failed":
+        (tmp_path / "exports").mkdir()
+        (tmp_path / "exports/evalrdl.result.json").write_text('{"state":"failed"}')
+    monkeypatch.setattr(healthy_run, "pending", pending_exports(LocalConnection(), tmp_path, ["evalrdl"]))
+
+    out = submit.inspect_recovery("gym-job-a", "bench")
+
+    assert healthy_run.calls == ["decide"]
+    assert out.exports == [{"exporter": "evalrdl", "state": state}]
+    assert out.gate_task["status"] == "SUCCESS"
+    assert state in out.operator_verdict["reason"] and "nothing to recover" not in out.operator_verdict["reason"]
+    assert "evalrdl" in out.operator_verdict["action"] and "--recover" in out.operator_verdict["action"]
+
+
+def test_one_failed_export_does_not_block_the_remaining_exports(healthy_run, monkeypatch):
+    monkeypatch.setattr(healthy_run, "pending", dict.fromkeys(["mlflow", "atif", "evalrdl"], "pending"))
+
+    def export(self, record, benchmark, evidence, *, post_run):
+        self.calls.append(post_run)
+        return {"exporter": post_run, "state": "failed" if post_run == "mlflow" else "succeeded"}
+
+    monkeypatch.setattr(healthy_run, "export_tracking", export)
+    out = submit.recover("gym-job-a", "bench")
+
+    assert healthy_run.calls == ["decide", "mlflow", "atif", "evalrdl"]
+    assert not out.ok and out.dispatched == "export"
+    assert [result["state"] for result in out.exports] == ["failed", "succeeded", "succeeded"]
+    assert out.gate_task["status"] == "SUCCESS"
+    assert "failed" in out.operator_verdict["reason"]
+    action = out.operator_verdict["action"]
+    assert "mlflow" in action and "--recover" in action and "atif" not in action and "evalrdl" not in action
+
+
+def test_live_tracking_receipt_does_not_clear_an_independent_export_failure(fake, monkeypatch):
+    monkeypatch.setattr(fake, "pending", {"evalrdl": "pending"})
+    original = fake.export_tracking
+
+    def export(self, record, benchmark, evidence, *, post_run=None):
+        if post_run == "evalrdl":
+            self.calls.append(post_run)
+            return {"exporter": post_run, "state": "failed", "error": "delivery refused"}
+        return original(self, record, benchmark, evidence, post_run=post_run)
+
+    monkeypatch.setattr(fake, "export_tracking", export)
+    out = submit.recover("gym-job-a", "bench")
+
+    assert fake.calls == ["decide", "evalrdl", "export", "decide"]
+    assert not out.ok and out.mlflow["local"]["receipt"] == RECEIPT
+    assert out.exports == [{"exporter": "evalrdl", "state": "failed", "error": "delivery refused"}]
+    assert "evalrdl export failed" in out.decision.reason
 
 
 def test_recover_exports_a_complete_run_without_its_receipt_and_says_so(fake) -> None:
@@ -222,7 +309,10 @@ def test_slurm_export_runs_gym_export_on_the_login_host_with_the_saved_settings(
     monkeypatch.setattr(slurm_executor, "get_connection", lambda _: Conn())
     monkeypatch.setattr(sm.SlurmExecutor, "_saved_config", staticmethod(lambda conn, run_dir: config))
     record = SimpleNamespace(
-        hostname=None, run_dir=str(job.parent), benchmark_job=lambda _: SimpleNamespace(job_dir=str(job))
+        hostname=None,
+        benchmarks=[job],
+        run_dir=str(job.parent),
+        benchmark_job=lambda _: SimpleNamespace(job_dir=str(job)),
     )
     evidence = CollectedEvidence(materialized=[], results=[], failures=[], job_chain=["10"])
     result = sm.SlurmExecutor().export_tracking(record, "bench", evidence)

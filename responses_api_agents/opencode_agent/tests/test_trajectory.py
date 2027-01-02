@@ -355,6 +355,35 @@ def test_invalid_json_and_tool_state_are_partial_evidence(tmp_path, parse):
     assert trajectory.gaps[0].code == "turns_unavailable"
 
 
+def test_child_tools_link_to_the_parent_task_attempt(tmp_path):
+    from nemo_gym.trajectory import ToolCallObservation
+
+    def task(name, metadata):
+        return _policy(
+            {
+                "type": "tool",
+                "tool": name,
+                "callID": "same",
+                "state": {
+                    "status": "completed",
+                    "input": {},
+                    "output": "done",
+                    "metadata": metadata,
+                    "time": {"start": 1000, "end": 1200},
+                },
+            }
+        )
+
+    db = _session_db(
+        tmp_path,
+        [task("task", {"sessionId": "child"}), ("child", *task("bash", {"exit": 0}))],
+        sessions=[("root", None), ("child", "root")],
+    )
+    bundle = _parse_opencode_session(db, "session", observation_schema_version="2.0", agent_instance="opencode.test")
+    tools = {r.invocation_id: r for r in bundle.records if isinstance(r, ToolCallObservation)}
+    assert tools["child"].parent_span_id == tools["root"].span_id
+
+
 @pytest.mark.parametrize("schema", ["1.0", "2.0"])
 def test_activation_scoping_keeps_child_ownership_and_cross_activation_compaction(tmp_path, schema):
     from nemo_gym.trajectory import ContextCompactionObservation

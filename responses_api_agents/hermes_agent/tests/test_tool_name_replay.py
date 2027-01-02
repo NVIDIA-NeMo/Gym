@@ -12,6 +12,8 @@ from fastapi.testclient import TestClient
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.rollouts import enrich_run_result
+from nemo_gym.trajectory import ToolCallObservation
 from responses_api_agents.hermes_agent.app import HermesAgent, HermesAgentConfig
 from responses_api_agents.hermes_agent.runtime import host_python
 from responses_api_agents.hermes_agent.tests.test_sandbox_runner import _completion, _ModelServer, _payload, _run
@@ -214,6 +216,57 @@ def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(
     assert tool_message.generation_token_ids == ([31, 32] if expect_tokens else [])
 
 
+@pytest.mark.parametrize(
+    "batches",
+    # Hermes renames both: a repeated ID gets a suffix, and a parallel vLLM batch gets hashed IDs.
+    [[["call_0"], ["call_0"], ["call_0"]], [["chatcmpl-tool-a", "chatcmpl-tool-b"], ["chatcmpl-tool-c"]]],
+    ids=["repeated", "parallel"],
+)
+async def test_renamed_tool_calls_link_to_the_response_that_requested_them(tmp_path, batches):
+    answers = []
+    for index, call_ids in enumerate(batches):
+        calls = [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": "terminal", "arguments": json.dumps({"command": f"echo {index}-{position}"})},
+            }
+            for position, call_id in enumerate(call_ids)
+        ]
+        answers.append(_completion({"content": None, "tool_calls": calls}) | {"id": f"r{index}"})
+        answers[-1]["choices"][0]["finish_reason"] = "tool_calls"
+    answers.append(_completion({"content": "done"}) | {"id": "final"})
+    with _ModelServer(answers) as model:
+        output = _run(_payload(model.base_url, max_turns=5), tmp_path)
+
+    adapter = _adapter()
+    bundle = adapter._sandbox_observations(
+        output["result"], output["observations"], runtime_info=None, agent_instance="hermes.session"
+    )
+    calls = [
+        {
+            "model_call_id": f"captured-{answer['id']}",
+            "client_session_id": "root",
+            "model_ref": adapter.config.model_server.model_dump(),
+            "response_id": answer["id"],
+            "response": answer,
+        }
+        for answer in answers
+    ]
+    result = {"ng_agent_observations": bundle.model_dump(mode="json"), "ng_model_call_capture": {"calls": calls}}
+    await enrich_run_result(
+        {"task_id": "task", "_ng_rollout_id": "0-0-a1"},
+        result,
+        capture_dirs=[],
+        observability_enabled=True,
+        trajectory_schema_version="2.0",
+    )
+    trajectory = result["ng_trajectory"]
+    expected = [f"captured-r{index}" for index, call_ids in enumerate(batches) for _ in call_ids]
+    assert sorted(tool["model_call_id"] for tool in trajectory["tool_calls"]) == expected
+    assert not [gap for gap in trajectory["gaps"] if gap["code"].startswith("tool_")]
+
+
 def test_delegated_tool_repair_keeps_child_history_and_observations_scoped(tmp_path):
     delegate = {
         "id": "call-delegate",
@@ -248,6 +301,14 @@ def test_delegated_tool_repair_keeps_child_history_and_observations_scoped(tmp_p
     assert child_turn["tool_calls"][0]["function"]["name"] == "terminal"
     assert "generation_token_ids" not in child_turn
     assert invocations["root.child-1"]["spawned_by_tool_call_id"] == "call-delegate"
+    bundle = _adapter()._sandbox_observations(
+        output["result"], output["observations"], runtime_info=None, agent_instance="hermes.session"
+    )
+    parent, child = [tool for tool in bundle.records if isinstance(tool, ToolCallObservation)]
+    assert parent.model_call_ref.response_id == "parent-start"
+    assert child.model_call_ref.response_id == "child-tool"
+    assert parent.span_id and child.parent_span_id == parent.span_id
+    assert child.invocation_id == "root.child-1"
     response = _export_response(output["result"])
     assert [item.name for item in response.output if item.type == "function_call"] == ["delegate_task"]
     assert output["result"]["terminal_response_id"] == "parent-final"

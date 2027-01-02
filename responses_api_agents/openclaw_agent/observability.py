@@ -22,6 +22,8 @@ from nemo_gym.trajectory import (
     ObservationGap,
     ToolCallObservation,
     join_agent_model_calls,
+    normalize_operation_timing,
+    tool_attempt_id,
 )
 
 
@@ -181,9 +183,12 @@ def build_openclaw_observation_tree(
     *,
     model_ref: ModelServerRef | None = None,
     runtime_log: str = "",
+    agent_instance: str | None = None,
 ) -> AgentObservationBundle:
     """Combine per-session observations after exact store-based lineage discovery."""
-    combined = AgentObservationBundle(source=OPENCLAW_OBSERVATION_SOURCE)
+    combined = AgentObservationBundle(schema_version="2.0", source=OPENCLAW_OBSERVATION_SOURCE)
+    spawns: dict[tuple[str, str], list[ToolCallObservation]] = {}
+    children: list[tuple[AgentInvocation, list[ToolCallObservation]]] = []
     for invocation_id, parent_id, conversation, events in sessions:
         events = list(events)
         bundle = build_openclaw_observations(
@@ -193,6 +198,7 @@ def build_openclaw_observation_tree(
             transcript_available=any(event.get("type") == "message" for event in events),
             prefer_openclaw_session_id=False,
             model_ref=model_ref,
+            agent_instance=agent_instance,
         )
         combined.gaps.extend(gap for gap in bundle.gaps if gap.code != "subagent_hierarchy_unavailable")
         invocation = next((record for record in bundle.records if isinstance(record, AgentInvocation)), None)
@@ -206,11 +212,40 @@ def build_openclaw_observation_tree(
             continue
         invocation.parent_invocation_id = parent_id
         combined.records.extend(bundle.records)
+        tools = [record for record in bundle.records if isinstance(record, ToolCallObservation)]
+        # The store names the parent session. Only a sessions_spawn receipt identifies
+        # which of its (possibly concurrent) tool attempts created the child.
+        spawn_calls = {tool.span_id: tool for tool in tools if tool.tool_name == "sessions_spawn"}
+        for event in events:
+            message = event.get("message")
+            if not isinstance(message, dict) or message.get("role") != "toolResult":
+                continue
+            details = message.get("details")
+            if not isinstance(details, dict) or details.get("status") != "accepted":
+                continue
+            child = details.get("childSessionKey")
+            call_id = message.get("toolCallId")
+            if isinstance(child, str) and isinstance(call_id, str):
+                span = tool_attempt_id(
+                    producer_id=agent_instance or OPENCLAW_OBSERVATION_SOURCE,
+                    invocation_id=invocation_id,
+                    operation_key=event.get("id") or call_id,
+                )
+                if span in spawn_calls and spawn_calls[span].tool_call_id == call_id:
+                    spawns.setdefault((invocation_id, child), []).append(spawn_calls[span])
         if parent_id is not None:
+            children.append((invocation, tools))
+    for invocation, tools in children:
+        candidates = spawns.get((invocation.parent_invocation_id, invocation.invocation_id), [])
+        if len(candidates) == 1:
+            invocation.spawned_by_tool_call_id = candidates[0].tool_call_id
+            for tool in tools:
+                tool.parent_span_id = candidates[0].span_id
+        else:
             combined.gaps.append(
                 ObservationGap(
                     code="subagent_spawn_tool_unavailable",
-                    invocation_id=invocation_id,
+                    invocation_id=invocation.invocation_id,
                 )
             )
     return combined
@@ -265,6 +300,7 @@ def build_openclaw_observations(
     capture_correlated: bool = False,
     model_ref: ModelServerRef | None = None,
     runtime_log: str = "",
+    agent_instance: str | None = None,
 ) -> AgentObservationBundle:
     events = list(events)
     openclaw_session_id = next(
@@ -281,8 +317,9 @@ def build_openclaw_observations(
     if prefer_openclaw_session_id:
         invocation_id = openclaw_session_id or invocation_id
     conversation = list(conversation)
-    invocation = AgentInvocation(invocation_id=invocation_id, conversation=conversation)
+    invocation = AgentInvocation(invocation_id=invocation_id, conversation=conversation, agent_instance=agent_instance)
     bundle = AgentObservationBundle(
+        schema_version="2.0",
         source=OPENCLAW_OBSERVATION_SOURCE,
         records=[invocation],
         gaps=[
@@ -312,7 +349,8 @@ def build_openclaw_observations(
         ]
         bundle.gaps = [gap for gap in bundle.gaps if gap.code != "model_call_ownership_unavailable"]
 
-    if has_conversation_branches(events):
+    branched = has_conversation_branches(events)
+    if branched:
         bundle.gaps.append(
             ObservationGap(
                 code="agent_conversation_branching_unavailable",
@@ -343,17 +381,12 @@ def build_openclaw_observations(
     automatic = automatic or bool(overflow_completed) and len(overflow_completed) == compaction_count
     visible_tools = _model_visible_tool_calls(conversation)
     tool_counts = Counter(call_id for call_id, _ in visible_tools)
-    tool_metadata = {call_id: tool_name for call_id, tool_name in visible_tools if tool_counts[call_id] == 1}
-    for call_id, count in tool_counts.items():
-        if count > 1:
-            bundle.gaps.append(
-                ObservationGap(
-                    code="tool_call_identity_ambiguous",
-                    invocation_id=invocation_id,
-                    detail=call_id,
-                )
-            )
-    tools: dict[str, ToolCallObservation] = {}
+    tool_metadata = dict(visible_tools)
+    tools: list[ToolCallObservation] = []
+    requests: dict[str, tuple[str | None, str | None]] = {}
+    consumed: set[tuple[str, str | None]] = set()
+    result_ids: set[str] = set()
+    producer = agent_instance or OPENCLAW_OBSERVATION_SOURCE
 
     for event in events:
         if not isinstance(event, dict) or "raw" in event:
@@ -361,9 +394,21 @@ def build_openclaw_observations(
             continue
 
         message = event.get("message") if isinstance(event.get("message"), dict) else {}
+        if event.get("type") == "message" and message.get("role") == "assistant":
+            response_id = message.get("responseId")
+            content = message.get("content")
+            for block in content if isinstance(content, list) else []:
+                if not isinstance(block, dict) or block.get("type") != "toolCall":
+                    continue
+                key = block.get("id")
+                if isinstance(key, str) and key:
+                    if key in requests:
+                        requests[key] = (None, None)
+                    else:
+                        requests[key] = (response_id if isinstance(response_id, str) else None, block.get("name"))
         if event.get("type") == "message" and message.get("role") == "toolResult":
             call_id = message.get("toolCallId") or message.get("tool_call_id")
-            if not isinstance(call_id, str) or call_id not in tool_metadata or call_id in tools:
+            if not isinstance(call_id, str) or call_id not in tool_metadata:
                 bundle.gaps.append(
                     ObservationGap(
                         code="tool_result_unowned",
@@ -373,9 +418,31 @@ def build_openclaw_observations(
                 )
                 continue
 
-            tool_name = tool_metadata[call_id]
+            response_id, requested_name = requests.pop(call_id, (None, None))
+            result_id = event.get("id")
+            repeated = tool_counts[call_id] > 1
+            # A native ID alone cannot distinguish retries. A second execution needs a
+            # new response and its own persisted result on the same transcript branch.
+            if repeated and (branched or not response_id or not isinstance(result_id, str) or not result_id):
+                continue
+            operation = result_id if isinstance(result_id, str) and result_id else call_id
+            request_key = (call_id, response_id if repeated else None)
+            if operation in result_ids or request_key in consumed:
+                bundle.gaps.append(
+                    ObservationGap(code="tool_result_unowned", invocation_id=invocation_id, detail=call_id)
+                )
+                continue
+            result_ids.add(operation)
+            consumed.add(request_key)
+            tool_name = requested_name if repeated and isinstance(requested_name, str) else tool_metadata[call_id]
             tool = ToolCallObservation(
                 invocation_id=invocation_id,
+                agent_instance=agent_instance,
+                producer_id=producer,
+                span_id=tool_attempt_id(producer_id=producer, invocation_id=invocation_id, operation_key=operation),
+                model_call_ref=ModelCallRef(model_ref=model_ref, response_id=response_id)
+                if response_id and model_ref
+                else None,
                 tool_call_id=call_id,
                 tool_name=tool_name,
             )
@@ -384,20 +451,45 @@ def build_openclaw_observations(
             completed_at = _timestamp(message.get("timestamp"))
             if completed_at is None:
                 completed_at = _timestamp(event.get("timestamp"))
-            if (
+            # Only a reported duration measures the tool. The requesting message is stamped before its model
+            # request is sent, so the time since then would include the model's reply.
+            measured = (
                 isinstance(duration, (int, float))
                 and not isinstance(duration, bool)
                 and isfinite(duration)
                 and duration >= 0
                 and completed_at is not None
-            ):
-                tool.duration_ms = float(duration)
-                tool.completed_at = completed_at
-                tool.started_at = completed_at - float(duration) / 1000
-                tool.timing_source = "artifact"
+            )
+            timing, codes = normalize_operation_timing(
+                boundary="transcript",
+                timing_source="openclaw.tool_result",
+                started_at=completed_at - duration / 1000 if measured else None,
+                completed_at=completed_at if measured else None,
+                duration_ms=duration if measured else None,
+                duration_source="reported" if measured else None,
+                clock_domain=f"{producer}:wall" if agent_instance else None,
+            )
+            if timing is not None:
+                tool.timings = [timing]
+            bundle.gaps.extend(
+                ObservationGap(
+                    code=code,
+                    invocation_id=invocation_id,
+                    agent_instance=agent_instance,
+                    span_id=tool.span_id,
+                    detail=call_id,
+                )
+                for code in codes
+            )
 
-            native_status = details.get("status")
-            if (
+            # Tools define their own details, so the status can be any JSON value.
+            native_status = details.get("status") if isinstance(details.get("status"), str) else None
+            if native_status in {"cancelled", "canceled"}:
+                tool.status = "cancelled"
+            # `exec` reports a command it stopped at its time limit as failed, with this flag.
+            elif native_status == "timeout" or details.get("timedOut") is True:
+                tool.status = "timeout"
+            elif (
                 message.get("isError") is True
                 or native_status in {"error", "failed"}
                 or (type(details.get("exitCode")) is int and details["exitCode"] != 0)
@@ -405,13 +497,11 @@ def build_openclaw_observations(
                 tool.status = "failed"
             elif native_status in {"completed", "success", "ok"}:
                 tool.status = "completed"
-            elif native_status == "timeout":
-                tool.status = "timeout"
             elif message.get("isError") is False:
                 tool.status = "completed"
             else:
                 tool.status = "unknown"
-            tools[call_id] = tool
+            tools.append(tool)
             bundle.records.append(tool)
             continue
 
@@ -453,23 +543,18 @@ def build_openclaw_observations(
                 )
             )
 
-    for call_id in tool_metadata.keys() - tools.keys():
+    observed = Counter(tool.tool_call_id for tool in tools)
+    for call_id, count in tool_counts.items():
+        if observed[call_id] == count:
+            continue
         bundle.gaps.append(
             ObservationGap(
-                code="tool_timing_unavailable",
+                code="tool_call_identity_ambiguous" if count > 1 else "tool_timing_unavailable",
                 invocation_id=invocation_id,
                 detail=call_id,
             )
         )
-    for tool in tools.values():
-        if tool.timing_source is None:
-            bundle.gaps.append(
-                ObservationGap(
-                    code="tool_timing_unavailable",
-                    invocation_id=invocation_id,
-                    detail=tool.tool_call_id,
-                )
-            )
+    for tool in tools:
         if tool.status == "unknown":
             bundle.gaps.append(
                 ObservationGap(

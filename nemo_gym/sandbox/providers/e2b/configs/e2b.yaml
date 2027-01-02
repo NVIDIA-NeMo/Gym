@@ -159,8 +159,8 @@ sandbox:
     # NEMO_GYM_WORKLOAD, then Slurm job env vars (SLURM_JOB_ACCOUNT / SLURM_JOB_USER /
     # SLURM_JOB_NAME), then the OS login name for `user` ("root" is ignored) and the gym
     # CLI's NEMO_GYM_CONFIG_PATH server instance name for `workload`; unresolvable fields
-    # are omitted. `run` scopes sandboxes to one launch of the creating process
-    # (NEMO_GYM_RUN_ID, else generated per process and logged). Explicit
+    # are omitted. `run` defaults to NEMO_GYM_RUN_ID, then SLURM_JOB_ID,
+    # then an ID generated per process. Explicit
     # sandbox_spec.metadata and default_metadata keys always win over attribution keys.
     attribution:
       enabled: true

@@ -546,6 +546,17 @@ def _parse_opencode_session(
             ended_at_time_limit=ended_at_time_limit,
         )
 
+    if qualified:
+        # A native tool ID can repeat. The normalized part ID names one stored attempt.
+        spans = {(tool.invocation_id, tool.tool_call_id): tool.span_id for tool in tools}
+        parents = {
+            inv.invocation_id: spans.get((inv.parent_invocation_id, inv.spawned_by_tool_call_id))
+            for inv in invocations
+            if inv.parent_invocation_id and inv.spawned_by_tool_call_id
+        }
+        for tool in tools:
+            tool.parent_span_id = parents.get(tool.invocation_id)
+
     return AgentObservationBundle(
         schema_version=observation_schema_version,
         source="opencode",

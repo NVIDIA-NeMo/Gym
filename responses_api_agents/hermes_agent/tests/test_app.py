@@ -553,13 +553,18 @@ class TestSanity:
 
         runner_input = json.loads(sandbox.uploaded["/session/input.json"])
         assert "/session/process_supervisor.sh" in sandbox.uploaded
-        assert runner_input["model_base_url"] == f"http://model-server:1/ng-rollout/{seed.episode_id.capture_key}/v1"
+        instance = hermes._require_agent_session(seed.agent_session_id).observations.records[0].agent_instance
+        assert instance and instance.startswith("hermes.")
+        assert runner_input["model_base_url"] == (
+            f"http://model-server:1/ng-rollout/{seed.episode_id.capture_key}/ng-agent-instance/{instance}/v1"
+        )
         assert runner_input["user_message"] == "fix bug"
         assert response.metadata["harness_execution"] == "sandbox"
         assert response.metadata["hermes_commit"] == runtime.HERMES_COMMIT
 
+    @pytest.mark.parametrize("invalid_collection", [False, True])
     async def test_model_call_dropped_and_retried_by_hermes_is_reported_with_the_completed_answer(
-        self, monkeypatch
+        self, monkeypatch, invalid_collection: bool
     ) -> None:
         """Hermes dropped the first model call at its stale timeout and its retry answered: the answer stands, and
         the request reports the drop as an observation, on the activation and on its replay alike."""
@@ -598,10 +603,13 @@ class TestSanity:
                                 "error_type": "APIConnectionError",
                             },
                             {"invocation_id": "root"},
+                            {"invocation_id": "root", "model_call": float("inf")},
                         ],
                     },
                     "runtime": {"hostname": "sandbox", "pid": 1, "python": "python"},
                 }
+                if invalid_collection:
+                    output["observations"]["model_call_timeouts"] = 1
                 Path(local_path).write_text(json.dumps(output))
 
         hermes, request, _ = self._sandbox_session(monkeypatch, _Sandbox())
@@ -618,6 +626,9 @@ class TestSanity:
         for log in (activation_log, replay_log):
             # An observation, not the request's own failure: nothing here asks for an episode retry.
             assert log.report.failure_id is None
+            if invalid_collection:
+                assert not log.report.events
+                continue
             assert list(log.report.events) == ["stale-1"]
             event = log.report.events["stale-1"]
             assert (event.boundary, event.failure_kind, event.stage) == (
@@ -1343,7 +1354,7 @@ class TestRolloutCorrelation:
         client = TestClient(agent.setup_webserver())
 
         assert client.post("/ng-rollout/rid/v1/responses", json={"input": "hi"}).status_code == 200
-        assert seen["base_url"] == "http://h:1/ng-rollout/rid/v1"
+        assert re.fullmatch(r"http://h:1/ng-rollout/rid/ng-agent-instance/hermes\.[a-f0-9]+/v1", seen["base_url"])
 
         direct = asyncio.run(agent.responses(request=None, body=NeMoGymResponseCreateParamsNonStreaming(input="hi")))
         assert direct.metadata["hermes_commit"] == revision
@@ -1356,7 +1367,8 @@ class TestRolloutCorrelation:
                 rollout_id="rid",
             )
         )
-        assert seen["base_url"] == "http://h:1/ng-rollout/rid/v1"
+        instance = episode.observations.records[0].agent_instance
+        assert seen["base_url"] == f"http://h:1/ng-rollout/rid/ng-agent-instance/{instance}/v1"
         assert episode.observations.source == "hermes"
         assert episode.observations.records[0].invocation_id == "root"
 

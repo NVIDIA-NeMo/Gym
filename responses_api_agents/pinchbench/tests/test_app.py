@@ -462,7 +462,8 @@ async def test_run_returns_correlated_openclaw_observations(tmp_path, monkeypatc
     assert rollout_ids == ["1-2"]
     assert result.ng_agent_observations.source == "openclaw"
     assert _records(result.ng_agent_observations, AgentInvocation)[0].invocation_id == "session-1"
-    assert _records(result.ng_agent_observations, ToolCallObservation)[0].duration_ms == 500
+    (tool,) = _records(result.ng_agent_observations, ToolCallObservation)
+    assert [timing.duration_ms for timing in tool.timings] == [500]
 
 
 @pytest.mark.asyncio

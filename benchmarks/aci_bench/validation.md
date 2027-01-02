@@ -251,3 +251,40 @@ Still open, with the workload experimental and `verified: false`:
 3. The run time agreed with the Deployment PIC against the four-hour target. Against hosted endpoints a full run takes about seven minutes, and fifteen for GPT-5.
 
 No score band or certificate was created from these scores.
+
+## Jury B upgrade and token-cap study (2026-12-17)
+
+To test whether the MedHELM-proxy jury (`azure/openai/gpt-4.1`, `nvidia/meta/llama-3.3-70b-instruct`, `azure/anthropic/claude-sonnet-4-5`/`4-6`) was saturating on modern clinical models, all 120 saved ACI-Bench encounters across 11 models (`1,320` encounters; `1,308` non-empty notes and `12` empty notes scored `1.0` without judge calls) were re-graded on OpenRouter (`temperature = 0.0`, `max_tokens = 16384`, `$0.00` Inference Hub spend) using the exact `jury_prompt`, `parse_ratings`, and `score_grades` implementation in `resources_servers/aci_bench/verification.py`.
+
+### Why the default jury moved to Jury B
+
+- **Ceiling compression and length bias in the MedHELM-proxy jury:** `GPT-4.1` assigned `5` on `85.2%` of ratings and `Llama 3.3 70B` gave Clarity `5` on `99.5%`. Across the 8 non-Llama zero-empty models, the old jury spanned only `0.336` points (`4.534` to `4.870`), correlated strongly with note length (`r = +0.546`), and had low pairwise agreement (QWK `+0.320` to `+0.351`).
+- **Jury B (`openai/gpt-6.2-sol`, `deepseek/deepseek-v4.1-flash-1017`, `z-ai/glm-5.3`):** Expands dynamic range across those 8 models **3.1×** (`0.336 → 1.053`, `3.727` to `4.780`), eliminates positive length bias (`r = +0.546 → −0.108`; Accuracy `r = −0.537`, penalizing verbose fabricated details), achieves Spearman $\rho = 0.982$ across all 11 models ($\rho = 0.983$ across the 9 zero-empty models) against the `GPT-6.2 Sol + Claude Opus 5.5 + DeepSeek V4.1 Flash` reference jury (`$6.37/eval`), and cuts OpenRouter public-list cost to **`$1.92/eval`** (measured at 2026-12-17 list prices; 2 open + 1 proprietary models, all available on both NVIDIA Inference Hub and OpenRouter).
+- **Judge `max_tokens` bump (`4096 → 16384`) and timeout (`300s → 600s`):** At `max_tokens = 8192`, `deepseek/deepseek-v4.1-flash-1017` averaged ~3,750 reasoning tokens and truncated `5 / 1,308` calls. Raising `max_tokens` to `16384` recovered `4 / 5` of those calls (`1,307 / 1,308` valid; `1` remaining truncation on `gpt-6.2-sol: D2N147-aci`), while both `openai/gpt-6.2-sol` and `z-ai/glm-5.3` completed `1,308 / 1,308` (`0` failures, `0` truncations). Raising policy reasoning-model guidance from `--max-output-tokens 4000` to `--max-output-tokens 16384` avoids the empty-note `1.0` cliff observed on reasoning models (`9` empty notes on `nemotron-3.5-lightning`, `3` on `kimi-k3.1-pro` at 4,000 tokens).
+
+### 11-model comparison on identical saved encounters (120 encounters each)
+
+| Policy model | Empty | Old MedHELM proxy | Ref (`Sol+Opus+DSK`) | **Jury B (`Sol+DSK+GLM`)** | Sol | DSK | GLM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `claude-opus-5-5` | 0 | #3 (`4.789`) | #1 (`4.744`) | **#1 (`4.780`)** | 4.51 | 4.90 | 4.92 |
+| `gpt-6.2-sol` | 0 | #6 (`4.624`) | #2 (`4.724`) | **#2 (`4.725`)** | 4.69 | 4.75 | 4.74 |
+| `gemini-4-carbon` | 0 | #2 (`4.804`) | #3 (`4.657`) | **#3 (`4.710`)** | 4.49 | 4.82 | 4.82 |
+| `deepseek-v4.1-flash-1017` | 0 | #9 (`4.534`) | #5 (`4.513`) | **#4 (`4.623`)** | 4.39 | 4.78 | 4.70 |
+| `kimi-k3.1-pro` | 3 | #7 (`4.585`) | #4 (`4.543`) | **#5 (`4.571`; NE `4.663`)** | 4.52 | 4.75 | 4.72 |
+| `nemotron-3.5-super-vl` | 0 | #5 (`4.663`) | #6 (`4.401`) | **#6 (`4.514`)** | 4.27 | 4.63 | 4.65 |
+| `qwen4-35b-a3b` | 0 | #1 (`4.870`) | #7 (`4.332`) | **#7 (`4.494`)** | 4.13 | 4.63 | 4.72 |
+| `nemotron-3-ultra` | 0 | #4 (`4.772`) | #8 (`4.172`) | **#8 (`4.310`)** | 3.96 | 4.48 | 4.49 |
+| `nemotron-3-nano-30b` | 0 | #8 (`4.573`) | #10 (`3.548`) | **#9 (`3.727`)** | 3.31 | 4.01 | 3.86 |
+| `llama-3.3-70b` | 0 | #11 (`4.109`) | #9 (`3.605`) | **#10 (`3.726`)** | 3.65 | 3.69 | 3.83 |
+| `nemotron-3.5-lightning` | 9 | #10 (`4.146`) | #11 (`3.540`) | **#11 (`3.683`; NE `3.901`)** | 3.63 | 4.05 | 4.02 |
+
+### Inter-judge agreement (pooled non-empty ratings, `n = 3,921–3,924`)
+
+| Judge pair | Exact % | Within ±1 | QWK | Acc QWK | Cmp QWK | Clr QWK | Encounter $r$ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `GLM 5.3` vs `DeepSeek V4.1 Flash` | 79.6% | 99.9% | **+0.787** | +0.784 | +0.759 | +0.734 | +0.849 |
+| `GPT-6.2 Sol` vs `DeepSeek V4.1 Flash` | 59.6% | 99.5% | **+0.643** | +0.612 | +0.697 | +0.442 | +0.781 |
+| `GLM 5.3` vs `GPT-6.2 Sol` | 58.6% | 99.3% | **+0.616** | +0.553 | +0.688 | +0.531 | +0.793 |
+| *Old MedHELM proxy pairs (range)* | *58.5–67.2%* | *95.2–99.9%* | *+0.320–+0.351* | *+0.083–+0.206* | *+0.426–+0.542* | *+0.081–+0.624* | *+0.409–+0.591* |
+
+**Series boundary:** Jury B scores are a new measurement series and are not directly comparable to the historical MedHELM-proxy scores above. The MedHELM-proxy override command remains supported and documented in `README.md`.
