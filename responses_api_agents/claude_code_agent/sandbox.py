@@ -195,6 +195,10 @@ class ClaudeCodeSandboxSession(AgentSessionState):
         if skills_path:
             await self.stage_skills(skills_path)
         directory = self.session.session_dir
+        # Keep the system message out of the command line visible to other processes in the sandbox.
+        system_prompt = payload.pop("system_prompt", None)
+        if system_prompt is not None:
+            await upload_text(self.session.sandbox, path=f"{directory}/system_prompt.txt", text=system_prompt)
         # An optional prompt reaches the CLI on stdin; otherwise stdin is empty.
         stdin = "/dev/null"
         prompt = payload.pop("prompt", None)

@@ -412,8 +412,13 @@ async def test_native_events_outcome_and_shared_command_options(monkeypatch, tim
     payload = execute.await_args.args[0]
     assert payload["command"] == [
         "/runtime/claude",
-        *instance._build_command(instance.config.model, "Question", "System")[1:],
+        *instance._build_command(
+            instance.config.model, "Question", system_prompt_file=f"{state.session.session_dir}/system_prompt.txt"
+        )[1:],
     ]
+    assert payload["system_prompt"] == "System"
+    assert "--append-system-prompt-file" in payload["command"]
+    assert "System" not in payload["command"]
     assert payload["env"]["ANTHROPIC_BASE_URL"] == "https://model.example"
     assert "HOME" not in payload["env"]
     # A backgrounded command would keep the CLI, and so the run, alive after the final answer.
