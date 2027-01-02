@@ -1854,6 +1854,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         assert isinstance(state, OpenCodeSandboxSession)
         # The session's request becomes ``body`` after this hook, so the activation forwards the entries of ``body``.
         check_sandbox_access_env(body.sandbox_access, harness="OpenCode", reserved_prefixes=_RESERVED_ENV_PREFIXES)
+        if state.task_context:
+            self._check_task_mcp_grants(body, state.task_context)
         if state.session is not None:
             return state
         access = body.sandbox_access
@@ -2370,17 +2372,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 await self._import_session(state)
             if not owns_sandbox and self.supports_task_tool_context():
                 state.task_context = await self._read_task_context(sandbox)
-                # Refuse a declaration OpenCode cannot be given at seed, not at the first activation.
-                servers, _ = self._granted_mcp_servers(body, state.task_context)
-                # The grants were checked alone before the task's servers could be read; check them together.
-                colliding = _colliding_mcp_grants(list(servers))
-                if colliding:
-                    raise AgentSeedRejectedError(
-                        "OpenCode names each MCP tool <server>_<tool>, writing characters other than letters, "
-                        f"digits, '_' and '-' as '_', so the MCP servers {colliding[0]!r} and {colliding[1]!r} of "
-                        "the grants and the task can give two tools one name, and the later would replace the "
-                        "earlier: rename one of them"
-                    )
+                self._check_task_mcp_grants(body, state.task_context)
                 _task_skills_dir(state.task_context)
             if self.config.model_sidecar is not None:
                 state.session.model_sidecar = await start_model_sidecar(
@@ -2592,6 +2584,18 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if not isinstance(context, dict):
             raise AgentSeedRejectedError(f"{TASK_CONTEXT_FILE} is not a JSON object")
         return context
+
+    def _check_task_mcp_grants(self, request: AgentSeedSessionRequest, task_context: Mapping[str, Any]) -> None:
+        """Check the task's servers against the grants of this attempt, which may change after a restore."""
+        servers, _ = self._granted_mcp_servers(request, task_context)
+        colliding = _colliding_mcp_grants(list(servers))
+        if colliding:
+            raise AgentSeedRejectedError(
+                "OpenCode names each MCP tool <server>_<tool>, writing characters other than letters, "
+                f"digits, '_' and '-' as '_', so the MCP servers {colliding[0]!r} and {colliding[1]!r} of "
+                "the grants and the task can give two tools one name, and the later would replace the "
+                "earlier: rename one of them"
+            )
 
     def _granted_mcp_servers(
         self, request: AgentSeedSessionRequest, task_context: Mapping[str, Any] | None = None
