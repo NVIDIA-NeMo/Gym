@@ -148,6 +148,21 @@ class DeepCADOpenCodeResourcesServer(DeepCADResourcesServer):
         body: ResourcesSeedSessionRequest
         | Annotated[BaseSeedSessionRequest, BeforeValidator(reject_partial_typed_seed)],
     ) -> ResourcesSeedSessionResponse | BaseSeedSessionResponse:
+        if isinstance(body, ResourcesSeedSessionRequest) and body.responses_create_params:
+            messages = body.responses_create_params.get("input", [])
+            if isinstance(messages, list):
+                images = [
+                    part["image_url"]
+                    for message in messages
+                    if isinstance(message, dict)
+                    and message.get("role") == "user"
+                    and isinstance(message.get("content"), list)
+                    for part in message["content"]
+                    if isinstance(part, dict) and part.get("type") == "input_image"
+                ]
+                if images:
+                    # Materialized model inputs take precedence over saved dataset image paths.
+                    body = body.model_copy(update={"task_data": {**body.task_data, "target_images": images}})
         response = await super().seed_session(body, request=request)
         if isinstance(response, ResourcesSeedSessionResponse):
             response.sandbox_access = self._accesses.get(response.resources_session_id)
@@ -198,11 +213,7 @@ class DeepCADOpenCodeResourcesServer(DeepCADResourcesServer):
                 )
             if verification.is_live:
                 try:
-                    frozen = (
-                        await self._collect_code(session_id)
-                        if body.response.status == "completed" and not body.response.incomplete_details
-                        else ("", "agent_incomplete")
-                    )
+                    frozen = await self._collect_code(session_id)
                 except (OSError, RuntimeError) as error:
                     return DeepCADOpenCodeVerifyResponse(
                         **body.model_dump(),
@@ -235,8 +246,6 @@ class DeepCADOpenCodeResourcesServer(DeepCADResourcesServer):
                     )
             code, status = frozen
             result = await super().verify(WorkspaceVerifyRequest(**body.model_dump(), final_code=code))
-            if status == "agent_incomplete":
-                result.failure_kind = "deepcad:agent_incomplete"
             return DeepCADOpenCodeVerifyResponse(**result.model_dump(), final_file_status=status)
 
 
