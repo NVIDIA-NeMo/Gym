@@ -455,8 +455,17 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   failure (a retryable API error, 429 or 5xx, or a lost connection) and the sandbox still runs and answers
   a command. A model error OpenCode reported itself (an API error, a failure that the model server reported
   inside its reply, or context overflow on a completed turn) is not graded here: it keeps its classified
-  cause (`ng_agent_outcome`) for the Environment Server's outcome policy. Anything else stays an execution
-  error and the episode is retried.
+  cause (`ng_agent_outcome`) for the Environment Server's outcome policy. If the endpoint rejected the last
+  request of a failed run returned for grading, the response preserves the provider's message in `error.message`
+  and carries `model_request_error` and the HTTP status alongside `graded_agent_error`. For these rejections,
+  the default policy verifies HTTP 400, 413 and 422, retries 408 and 425, and skips verification for other
+  4xx responses that reach this path. A retry can start a full episode in a fresh sandbox.
+  For confirmed HTTP 401 or 403 refusals, Harbor reports `provider_credentials_rejected`. With
+  `require_complete=true`, the run stops without an aggregate score. After fixing the credentials, resume
+  to retry the affected episodes and reuse completed results. An explicit `fail` policy keeps a refusal terminal.
+  `agent_outcome_policy.by_status_code` overrides these actions. A task-folder run that enables
+  `forward_configuration_refusals` reports a 400 for invalid run settings as `model_request_rejected` and skips
+  verification. Other execution errors are retried.
 
 ## Prompt date
 

@@ -921,15 +921,23 @@ def _settled_rejection(output: Path, rejected: BaseException) -> BaseException:
     retry, not the state before it. The collection's own progress still counts. Unreadable evidence keeps the
     original rejection.
     """
+    from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
     from nemo_gym.rollouts import IncompleteEvaluationError, RolloutStore
+    from nemo_gym.rollouts.rollout_collection import _credentials_rejected_stop
     from nemo_gym.rollouts.rollout_recovery import unsettled_masked_note
 
+    kind = getattr(rejected, "failure_kind", None)
     try:
         store = RolloutStore.read(output, import_legacy=False)
-        coverage = store.coverage() if store is not None else None
+        if store is None:
+            return rejected
+        if kind == PROVIDER_CREDENTIALS_REJECTED:
+            # A manual resume can retry a refusal after repair. Automatic retries must still stop with exit 76.
+            if stop := _credentials_rejected_stop(store.iter_failures()):
+                return stop
+            kind = None  # The saved-answer pass cleared the refusal.
+        coverage = store.coverage()
     except Exception:
-        return rejected
-    if coverage is None:
         return rejected
     retryable = coverage["retryable"] > 0
     guidance = (
@@ -945,7 +953,7 @@ def _settled_rejection(output: Path, rejected: BaseException) -> BaseException:
         retryable=retryable,
         # exit code 1 is a retryable rejection that made no progress; any other rejection keeps progress.
         made_progress=getattr(rejected, "exit_code", 75) != 1,
-        failure_kind=getattr(rejected, "failure_kind", None),
+        failure_kind=kind,
     )
 
 

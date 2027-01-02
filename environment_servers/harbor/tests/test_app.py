@@ -1655,19 +1655,46 @@ class TestAgentStage:
         ]
         assert log.report.failure_id is None
 
-    @pytest.mark.parametrize("status_code, rejected", [(401, True), (403, True), (404, False)])
-    async def test_a_model_endpoint_that_refuses_the_credentials_fails_with_the_kind_that_stops_the_evaluation(
-        self, tmp_path, monkeypatch, status_code, rejected
+    @pytest.mark.parametrize(
+        "status_code, policy, terminal",
+        [
+            (401, {}, False),
+            (403, {}, False),
+            (404, {}, True),
+            (401, {"by_status_code": {401: "fail"}}, True),
+            (403, {"by_failure_kind": {"model_request_error": "fail"}}, True),
+            (401, {"default_action": "fail"}, True),
+        ],
+    )
+    async def test_credential_refusals_can_resume_unless_the_policy_forbids_it(
+        self, tmp_path, monkeypatch, status_code, policy, terminal
     ):
-        server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, agent_outcome_policy=policy)
         server.server_client.turn_response = self.failed_turn(
             f'{{"failure_kind":"model_request_error","status_code":{status_code}}}'
         )
 
         response = await run_episode(server, task)
 
-        assert response.failure.stage == "agent" and response.failure.terminal is True
-        assert (response.failure.failure_kind == "provider_credentials_rejected") is rejected
+        assert response.failure.stage == "agent" and response.failure.terminal is terminal
+        assert response.failure.failure_kind == (
+            "provider_credentials_rejected" if status_code in (401, 403) else "model_request_error"
+        )
+        assert response.failure.partial_response.status == "failed"
+        assert not any("test.sh" in call["command"] for call in sandbox.execs)
+
+    @pytest.mark.parametrize("reported_status", [404, None])
+    async def test_unconfirmed_credentials_do_not_trigger_recovery(self, tmp_path, monkeypatch, reported_status):
+        server, task, _, _ = make_server(tmp_path, monkeypatch)
+        reply = self.failed_turn('{"failure_kind":"model_request_error","status_code":401}')
+        report = reply["failure_report"]
+        report["events"][report["failure_id"]]["http_status"] = reported_status
+        server.server_client.turn_response = reply
+
+        response = await run_episode(server, task)
+
+        assert response.failure.terminal is True
+        assert response.failure.failure_kind != "provider_credentials_rejected"
 
     async def test_failed_agent_response_with_a_verify_cause_is_scored(self, tmp_path, monkeypatch):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)

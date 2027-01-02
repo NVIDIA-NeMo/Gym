@@ -4306,8 +4306,15 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 )
                 raise HTTPException(502, detail, headers=FailureHeader.encode(failure_report_for(unavailable)))
             raise HTTPException(502, detail)
+        # Even with partial work to grade, a rejected model request goes through the outcome policy.
+        # Preserve the provider's message for run summaries and configuration refusal checks.
+        graded_rejection = (
+            graded_error is not None
+            and status == "failed"
+            and _model_request_status(native_result.get("error") or {}) is not None
+        )
         reported_message = None
-        if reported_error and not context_limit:
+        if (reported_error and not context_limit) or graded_rejection:
             reported_message = _provider_error_message(native_result["error"])
         response = self._make_session_response(
             state,
@@ -4338,8 +4345,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             return self.report_outcome(
                 response, {"timed_out": deadline, "incomplete_reason": outcome.incomplete_reason}
             )
-        if graded_error is not None:
-            # A graded run is the agent's result, not a provider report for the outcome policy.
+        if graded_error is not None and not graded_rejection:
             return response
         if context_limit:
             return self.report_context_limit(response)

@@ -1,0 +1,31 @@
+# Terminal-Bench 4.1 with OpenCode, run through the Harbor environment server on the pinned task folders of
+# environments/harbor/terminal_bench_4 (`gym dataset pull terminal_bench_4` fetches them). The server owns each task
+# sandbox, its Compose group and the separate verifier, and lends the sandbox to opencode_agent's agent session; each
+# row carries the official instruction and the task's own agent budget. See README.md, "Run".
+harbor_target: terminal_bench_4
+# Admit up to one pass over the 66 tasks by default. --concurrency overrides this for the collector and OpenCode.
+num_samples_in_parallel: 66
+config_paths:
+- responses_api_agents/opencode_agent/configs/opencode_agent.yaml
+
+opencode_agent:
+  responses_api_agents:
+    opencode_agent:
+      # Give OpenCode the full 8-hour agent budget. A smaller value caps smoke runs.
+      timeout: ${oc.select:tb4_agent_max_timeout_sec,28800}
+      # Harbor's deadline is already running when the session starts. Let the collector limit concurrency
+      # so admitted tasks do not wait for one of the worker's eight default slots.
+      concurrency: ${num_samples_in_parallel}
+      # Grade a killed OpenCode run if its sandbox still runs. Retry setup and transient endpoint failures.
+      # Harbor applies agent_outcome_policy to rejected model requests, verifying 400, 413 and 422 by default.
+      verify_after_agent_error: true
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      # As in the mini-SWE profile, an episode runs under its task's budget (harness setup, the 8-hour agent budget,
+      # the verifier's timeout and grace), capped here; the server's default cap (21600 s) would cut a long run short.
+      default_episode_timeout_seconds: ${oc.select:tb4_episode_timeout_sec,54000}
+      # OpenCode's session setup may take up to its sandbox_install_timeout_seconds (600 s); the server's default
+      # allowance (300 s) would end a slow install as a task deadline.
+      harness_setup_allowance_s: 900

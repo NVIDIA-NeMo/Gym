@@ -20,6 +20,21 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
   agent sessions. It runs the task folders of
   [`environments/harbor/terminal_bench_4`](../../environments/harbor/terminal_bench_4/README.md)
   through the Harbor environment server (`harbor_target` in `miniswe.yaml`).
+- `terminal_bench_4/opencode`: OpenCode in
+  [`opencode_agent`](../../responses_api_agents/opencode_agent/README.md) agent sessions, on the same task
+  folders and Harbor environment server, with the episode bound and setup allowance of the mini-SWE profile
+  and OpenCode's run limit raised to the tasks' 8-hour agent budget. `--concurrency` sets both the collector
+  and OpenCode limits (default 66, one pass over the dataset). A run that died while its sandbox still
+  runs is graded as it stands (`verify_after_agent_error`), as a killed mini-SWE run is.
+  OpenCode uses a working `rg` on the task's `PATH`. Otherwise the agent server uploads pinned ripgrep 15.1.0
+  for OpenCode's grep and glob tools, including on Fedora (`retro-console-soc`). The agent server needs GitHub
+  access on a cache miss. For tasks without download access, supply the
+  [OpenCode binary](../../responses_api_agents/opencode_agent/README.md#offline-sandbox-runtimes-and-native-model-identity)
+  with `sandbox_executable_path` and `sandbox_executable_sha256` or use an image with the runtime cached.
+  If setup needs to install missing packages, exclude the three non-root tasks (`fp8-rmsnorm-gemm`,
+  `risk-scorer-replay`, `rs-archive-clone`) with `--exclude-tasks` or compare harnesses on the other 63 tasks
+  with `++task_ids_fpath=benchmarks/terminal_bench_4/root_image_tasks.txt`.
+  It has no step limit, so its scores are not comparable with the mini-SWE profile's Artificial Analysis settings.
 - `terminal_bench_4/openclaw`: OpenClaw in
   [`openclaw_agent`](../../responses_api_agents/openclaw_agent/README.md) agent sessions, on the same task folders
   and Harbor environment server, with the episode bound and setup allowance of `terminal_bench_4` and

@@ -65,6 +65,27 @@ def test_permission_profile_loads_with_cli_override(override: bool, monkeypatch:
     assert settings.opencode_version == OPENCODE_VERSION
 
 
+@pytest.mark.parametrize(("override", "expected"), [(None, 66), (9, 9), (132, 132)])
+def test_terminal_bench_4_allows_every_admitted_task_to_start(
+    override: int | None, expected: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # --concurrency must govern both admission and execution, including runs with multiple repeats.
+    cli_args = (f"+num_samples_in_parallel={override}",) if override is not None else ()
+    config = _resolve_config("benchmarks/terminal_bench_4/opencode.yaml", monkeypatch, cli_args=cli_args)
+    settings = get_first_server_config_dict(config, "opencode_agent")
+    agent = OpenCodeAgentConfig.model_validate(
+        OmegaConf.to_container(settings, resolve=True) | {"name": "opencode_agent"}
+    )
+    assert config.num_samples_in_parallel == agent.concurrency == expected
+
+
+def test_terminal_bench_4_gets_missing_ripgrep_from_the_agent_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The Fedora task image has neither apt-get nor apk and cannot rely on downloading rg during a run.
+    config = _resolve_config("benchmarks/terminal_bench_4/opencode.yaml", monkeypatch)
+    settings = get_first_server_config_dict(config, "opencode_agent")
+    assert settings.sandbox_ripgrep_upload and not settings.sandbox_ripgrep_download
+
+
 @pytest.mark.parametrize("recipe", ["opencode", "opencode_server_tools"])
 def test_agentic_mme_sessions_turn_off_automatic_compaction(recipe: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(Path(__file__).resolve().parents[3])

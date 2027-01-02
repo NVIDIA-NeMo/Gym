@@ -1462,21 +1462,28 @@ class HarborEnvironmentServer(
         The episode failure names the kind of the failure the reply selects and is raised from it, so the run summary
         and the dropped-rollout line say why the episode was not graded (``model_request_rejected`` for a request the
         endpoint refused for invalid run settings)."""
-        decision = decide_agent_turn(agent_response, config=self.config.agent_outcome_policy)
+        policy = self.config.agent_outcome_policy
+        rejected = agent_response.status == "failed" and agent_outcome_credentials_rejected(agent_response)
+        if rejected and "default_action" not in policy.model_fields_set:
+            # Stop this run, but allow a manual resume after repair. Explicit policy rules still take precedence.
+            policy = policy.model_copy(update={"default_action": OutcomeAction.RETRY})
+        decision = decide_agent_turn(agent_response, config=policy)
         if decision.scored_despite_failure:
             observe_scored_agent_failure(agent_response)
         if decision.action != OutcomeAction.VERIFY:
             cause = decision.cause
+            # Only a matching selected event confirms the refusal. Conflicting or missing evidence stays terminal.
+            confirmed = cause is not None and cause.http_status is not None
             raise self._failure(
                 stage="agent",
                 failure_reason=agent_response.error.message if agent_response.error else "Agent reported failure",
-                terminal=decision.action == OutcomeAction.FAIL,
+                terminal=decision.action == OutcomeAction.FAIL or (rejected and not confirmed),
                 partial_response=agent_response,
                 agent_observations=handle.observations,
                 trajectory=handle.trajectory,
                 failure_kind=(
                     failure_kinds.PROVIDER_CREDENTIALS_REJECTED
-                    if agent_outcome_credentials_rejected(agent_response)
+                    if rejected and confirmed
                     else cause.failure_kind
                     if cause is not None
                     else None

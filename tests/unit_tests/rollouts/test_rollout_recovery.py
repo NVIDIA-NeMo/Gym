@@ -2587,6 +2587,58 @@ async def test_a_resume_after_the_credentials_are_fixed_retries_the_rejected_rol
     assert RolloutStore.read(Path(runner_config.output_jsonl_fpath)).coverage()["complete"]
 
 
+def test_resume_retries_only_the_episode_with_rejected_credentials(runner_config, monkeypatch) -> None:
+    from nemo_gym.cli.eval import _collect_and_rejudge
+    from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
+    from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+    from nemo_gym.utils.path_utils import aggregate_metrics_path_for
+
+    Path(runner_config.input_jsonl_fpath).write_text(
+        "".join(json.dumps({"task_id": {"taskset": "tb4", "task_id": task}, "task_input": {}}) + "\n" for task in "ab")
+    )
+    runner_config.environment_server_routes = {"tb4": "environment"}
+    runner_config.require_complete = True
+    runner_config.disable_aggregation = False
+    calls = []
+
+    async def post(*, url_path, json, **kwargs):
+        if url_path == "/aggregate_metrics":
+            metrics = compute_aggregate_metrics([dict(row) for row in json.verify_responses])
+            return FakeResponse(200, metrics.model_dump(mode="json"))
+        task, attempt = json["task"]["task_id"], json["episode_id"]["attempt"]
+        calls.append((task["task_id"], attempt))
+        reply = {"episode_id": json["episode_id"], "task_id": task}
+        if task["task_id"] == "b" and attempt == 0:
+            partial = {"object": "response", "id": "r", "status": "failed", "output": [{"type": "function_call"}]}
+            reply["failure"] = {
+                "stage": "agent",
+                "failure_kind": "provider_credentials_rejected",
+                "failure_reason": "HTTP 401",
+                "terminal": False,
+                "partial_response": partial,
+            }
+        else:
+            reply["result"] = {"reward": 1.0 if task["task_id"] == "a" else 0.0}
+        return FakeResponse(200, reply)
+
+    client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    client.global_config_dict = OmegaConf.create({"environment": {"environment_servers": {"harbor": {}}}})
+    output = Path(runner_config.output_jsonl_fpath)
+    aggregate = aggregate_metrics_path_for(output)
+    with pytest.raises(IncompleteEvaluationError, match="refused the credentials") as stopped:
+        _collect_and_rejudge(RolloutCollectionHelper(), runner_config, {}, output)
+    assert stopped.value.exit_code == 76
+    assert calls == [("a", 0), ("b", 0)]
+    assert not aggregate.exists()
+    [failure] = RolloutStore.read(output).failures()
+    assert failure["_ng_failure_partial_response"]["output"] == [{"type": "function_call"}]
+
+    runner_config.resume_from_cache = True
+    asyncio.run(RolloutCollectionHelper().run_from_config(runner_config))
+    assert calls == [("a", 0), ("b", 0), ("b", 1)]
+    assert json.loads(aggregate.read_text())[0]["agent_metrics"]["mean/reward"] == 0.5
+
+
 def _seed_failure(sandbox_kind: str | None) -> NgFailureEvent:
     """An environment server's retryable seed failure, as Harbor raises it: the sandbox failure that caused it sits
     below the foreign HTTP error Harbor reports. ``provider_create_unrecorded`` wraps the create's own timeout, as the

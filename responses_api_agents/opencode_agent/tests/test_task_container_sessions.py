@@ -16,14 +16,25 @@ from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
 from nemo_gym.agents import (
+    AGENT_OUTCOME_METADATA_KEY,
     AgentCloseSessionRequest,
     AgentOutcome,
+    AgentOutcomePolicyConfig,
     AgentSeedSessionRequest,
     OutcomeAction,
     agent_outcome_policy,
+    decide_agent_turn,
 )
 from nemo_gym.agents.utils.supervisor_client import CLEANUP_RECEIPT_FILE, LAUNCH_CLAIM_FILE
-from nemo_gym.core import ModelCallSampling, NeMoGymResponse, encode_model_sampling, model_sampling_context
+from nemo_gym.core import (
+    AGENT_TIMEOUT,
+    MODEL_REQUEST_ERROR,
+    MODEL_REQUEST_REJECTED,
+    ModelCallSampling,
+    NeMoGymResponse,
+    encode_model_sampling,
+    model_sampling_context,
+)
 from nemo_gym.sandbox import SandboxStatus
 from responses_api_agents.opencode_agent.app import _CACHED_DATE_PLUGIN as CACHED_DATE_PLUGIN
 from responses_api_agents.opencode_agent.app import _REMAINING_CONTEXT_PLUGIN as REMAINING_CONTEXT_PLUGIN
@@ -325,6 +336,7 @@ def failed_export(sandbox, error):
 
 
 API_ERROR = {"name": "APIError", "data": {"message": "Bad request: invalid tool call", "statusCode": 400}}
+MALFORMED_API_ERROR = {"name": "APIError", "data": "not a mapping"}
 RETRYABLE = {"name": "APIError", "data": {"message": "Service Unavailable", "statusCode": 503, "isRetryable": True}}
 RESET = {"name": "APIError", "data": {"message": "Connection reset by server", "isRetryable": True}}
 FETCH = {"name": "UnknownError", "data": {"message": "TypeError: fetch failed"}}
@@ -377,8 +389,10 @@ LAST_TURN_ERRORS = {
     [
         # OpenCode killed mid-turn (an OOM kill, an agent's pkill) while its sandbox still runs.
         ("killed", 200, "failed"),
-        # A request the endpoint rejects would fail the same way again: graded.
+        # A rejected tool call still leaves work to verify.
         ("rejected", 200, "failed"),
+        # A malformed error has no trustworthy status. Keep the partial work available for grading.
+        ("malformed", 200, "failed"),
         # The budget ran out before the first model turn ended: graded as a timeout.
         ("timeout", 200, "incomplete"),
         # A model error OpenCode reported itself (exit 1, a completed APIError turn): never graded here; the
@@ -419,7 +433,13 @@ def test_failed_run_is_graded_only_while_its_sandbox_runs(setup, tmp_path, case,
         sandbox.events = json.dumps(export)
         sandbox.result["return_code"] = 1
     else:
-        error = {"rejected": API_ERROR, "endpoint": RETRYABLE, "reset": RESET, "fetch": FETCH}[case]
+        error = {
+            "rejected": API_ERROR,
+            "malformed": MALFORMED_API_ERROR,
+            "endpoint": RETRYABLE,
+            "reset": RESET,
+            "fetch": FETCH,
+        }[case]
         sandbox.events = failed_export(sandbox, error)
     if case != "unreadable":
         capture_observations(sandbox, tmp_path)
@@ -434,8 +454,21 @@ def test_failed_run_is_graded_only_while_its_sandbox_runs(setup, tmp_path, case,
         assert body["metadata"]["ng_agent_outcome"] == expected
     elif expected is not None:
         body = response.json()
-        assert (body["status"], body["error"]) == (expected, None)
+        assert body["status"] == expected
         assert "graded_agent_error" in body["metadata"]
+        if case == "rejected":
+            assert body["error"]["message"] == "HTTP 400: Bad request: invalid tool call"
+            assert AgentOutcome.model_validate_json(body["metadata"][AGENT_OUTCOME_METADATA_KEY]) == AgentOutcome(
+                failure_kind=MODEL_REQUEST_ERROR, status_code=400
+            )
+        elif case == "timeout":
+            assert body["error"] is None
+            assert AgentOutcome.model_validate_json(body["metadata"][AGENT_OUTCOME_METADATA_KEY]) == AgentOutcome(
+                failure_kind=AGENT_TIMEOUT
+            )
+        else:
+            assert body["error"] is None
+            assert AGENT_OUTCOME_METADATA_KEY not in body["metadata"]
         if case != "timeout":
             # The partial transcript reaches the verifier with the run's state.
             assert [item["type"] for item in body["output"]][:3] == [
@@ -448,7 +481,58 @@ def test_failed_run_is_graded_only_while_its_sandbox_runs(setup, tmp_path, case,
         )
         assert invocation["status"] == expected
     probes = [call for call in sandbox.exec.await_args_list if call.args[0] == "true"]
-    assert len(probes) == int(case in ("killed", "rejected", "timeout", "reply_refusal"))
+    assert len(probes) == int(case in ("killed", "rejected", "malformed", "timeout", "reply_refusal"))
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["direct", "streamed"])
+@pytest.mark.parametrize(
+    "policy,status_code,forward_refusals,message,action",
+    [
+        # Only a run that opts into forwarding configuration refusals excludes invalid settings.
+        ({}, 400, False, "Unsupported parameter: 'max_tokens'", OutcomeAction.VERIFY),
+        ({}, 400, True, "Unsupported parameter: 'max_tokens'", OutcomeAction.FAIL),
+        ({}, 400, True, "Invalid tool call", OutcomeAction.VERIFY),
+        # An Environment Server that excludes such attempts, or runs them again, now can.
+        ({"by_status_code": {400: "fail"}}, 400, False, "Invalid tool call", OutcomeAction.FAIL),
+        ({"by_status_code": {400: "retry"}}, 400, False, "Invalid tool call", OutcomeAction.RETRY),
+        # A status the default policy does not verify is not graded as the agent's result either.
+        ({}, 401, False, "Unauthorized", OutcomeAction.FAIL),
+        ({"by_status_code": {401: "verify"}}, 401, False, "Unauthorized", OutcomeAction.VERIFY),
+        ({}, 408, False, "Request Timeout", OutcomeAction.RETRY),
+        ({}, 425, False, "Too Early", OutcomeAction.RETRY),
+    ],
+)
+def test_a_graded_run_that_ended_on_a_rejected_request_follows_the_outcome_policy(
+    setup, tmp_path, policy, status_code, forward_refusals, message, action, streamed
+):
+    """The failed response an opted-in run returns reaches the policy an Environment Server applies before it
+    verifies, with the endpoint's status and the partial work."""
+    agent, sandbox = setup
+    agent.config.verify_after_agent_error = True
+    agent.server_client.global_config_dict["forward_configuration_refusals"] = forward_refusals
+    sandbox.status = AsyncMock(return_value=SandboxStatus.RUNNING)
+    if streamed:
+        rejection = {"name": "UnknownError", "data": {"message": json.dumps(f"HTTP {status_code}: {message}")}}
+    else:
+        rejection = {"name": "APIError", "data": {"message": message, "statusCode": status_code}}
+    sandbox.events = failed_export(sandbox, rejection)
+    capture_observations(sandbox, tmp_path)
+    result, _, _ = run_session(agent, sandbox)
+    assert result.status_code == 200, result.text
+    response = NeMoGymResponse.model_validate(result.json())
+    assert response.status == "failed"
+    assert message in response.error.message
+    assert "graded_agent_error" in response.metadata
+    decision = decide_agent_turn(response, config=AgentOutcomePolicyConfig(**policy))
+    assert decision.action == action
+    assert decision.cause is not None
+    if forward_refusals and action == OutcomeAction.FAIL:
+        assert decision.cause.failure_kind == MODEL_REQUEST_REJECTED
+    else:
+        assert decision.cause.failure_kind == MODEL_REQUEST_ERROR
+        assert decision.cause.http_status == status_code
+    # Whatever the policy decides, the work done before the rejection stays in the response.
+    assert [item.type for item in response.output][:3] == ["reasoning", "function_call", "function_call_output"]
 
 
 @pytest.mark.parametrize("verify", [False, True])
@@ -668,7 +752,7 @@ def test_model_endpoint_failures_are_recognized():
     assert _is_model_endpoint_failure({"name": "APIError", "data": {"message": "Too many", "statusCode": 429}})
     assert not any(_is_model_endpoint_failure(error) for error in (API_ERROR, REPLY_400, REPLY_REFUSAL))
     assert not _is_model_endpoint_failure({"name": "ContextOverflowError", "data": {"message": "too long"}})
-    assert not _is_model_endpoint_failure({"name": "APIError", "data": "not a mapping"})
+    assert not _is_model_endpoint_failure(MALFORMED_API_ERROR)
     assert not _is_model_endpoint_failure(None)
 
 
