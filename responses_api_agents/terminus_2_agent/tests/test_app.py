@@ -134,6 +134,24 @@ class TestLocalTmuxSession:
 
 class TestStandaloneTerminus2:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("record", [False, True])
+    async def test_a_recording_session_gives_harbor_its_recording_path(self, tmp_path: Path, record: bool) -> None:
+        # Harbor's tmux setup installs asciinema, next to tmux, only for a session with a remote recording path.
+        llm = NemoGymLLM(model_name="m", api_base="http://model/v1")
+        agent = StandaloneTerminus2(logs_dir=tmp_path, model_name="m", llm=llm, record_terminal_session=record)
+        with patch("responses_api_agents.terminus_2_agent.terminus.LocalTmuxSession") as session:
+            session.return_value.start = AsyncMock()
+            await agent.setup(LocalEnvironment(tmp_path, command_timeout_sec=5))
+
+        expected = tmp_path / "recording.cast" if record else None
+        kwargs = session.call_args.kwargs
+        assert (kwargs["local_asciinema_recording_path"], kwargs["remote_asciinema_recording_path"]) == (
+            expected,
+            expected,
+        )
+        session.return_value.start.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_tracks_two_consecutive_completion_claims(self) -> None:
         agent = object.__new__(StandaloneTerminus2)
         agent._consecutive_completion_claims = 0
@@ -407,6 +425,15 @@ class TestConfig:
         assert config.concurrency == 1
         assert config.record_terminal_session is False
         assert config.trajectory_config == {"raw_content": False}
+
+    @pytest.mark.parametrize("record", [False, True])
+    def test_the_recording_setting_reaches_host_and_sandbox_runs(self, tmp_path: Path, record: bool) -> None:
+        agent = _make_agent(record_terminal_session=record)
+        body = NeMoGymResponseCreateParamsNonStreaming(input="solve it")
+
+        # The sandbox runner gets these settings; the host run builds Terminus from the same ones.
+        assert agent._terminus_settings(body)["record_terminal_session"] is record
+        assert agent._build_agent(body, tmp_path, "http://model/v1")._record_terminal_session is record
 
     @pytest.mark.parametrize(("field", "value"), [("reasoning_effort", "high"), ("max_thinking_tokens", 1024)])
     def test_settings_harbor_applies_only_to_its_own_client_are_refused(self, field: str, value: object) -> None:

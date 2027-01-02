@@ -55,6 +55,13 @@ limit while the agent works is the model's result, not an infrastructure ending:
 harness's `report_agent_sandbox_oom`, and the row scores 0 with `failure_kind: provider_oom_killed` and
 `failure_outcome_action: count_as_zero`. An OOM kill while the sandbox starts or the verifier runs is still retried
 or masked. See the [`harbor` environment server](../../environment_servers/harbor/README.md#what-it-does).
+`terminal_bench_2_1` also labels every sandbox `nemo.nvidia.com/oom-kill: process`, so a sandbox at its memory limit
+loses its largest process and keeps running, as on Docker, instead of being killed as a whole.
+
+`terminal_bench_2_1` turns on `terminus_2_agent`'s `record_terminal_session`, as Harbor's Terminus records by
+default. Harbor's setup then installs `asciinema` next to `tmux` non-interactively, which brings `python3` into the
+many task images that lack it. Without it an agent's own `apt-get install python3` can stop at the `tzdata` prompt
+and leave `dpkg` broken, and the task's `tests/test.sh` then fails to set up and the rollout scores 0.
 
 ### Tasks the resources server repairs
 

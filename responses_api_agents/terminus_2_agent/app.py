@@ -296,6 +296,7 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
             "tmux_pane_height": self.config.tmux_pane_height,
             "store_all_messages": self.config.store_all_messages,
             "interleaved_thinking": self.config.interleaved_thinking,
+            "record_terminal_session": self.config.record_terminal_session,
         }
 
     def _build_agent(
@@ -317,7 +318,6 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
             logs_dir=logs_dir,
             model_name=model_name,
             api_base=api_base,
-            record_terminal_session=self.config.record_terminal_session,
             llm=llm,
             **self._terminus_settings(body),
         )

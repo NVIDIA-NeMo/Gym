@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The sandbox runner, run as the supervisor runs it: a separate process next to its harness files."""
 
+import asyncio
 import importlib
 import json
 import os
@@ -68,6 +69,41 @@ def test_the_runner_modules_import_without_nemo_gym() -> None:
     )
 
     subprocess.run([sys.executable, "-I", "-c", code], check=True, capture_output=True, timeout=120)
+
+
+@pytest.mark.parametrize(
+    ("settings", "record"),
+    [({}, False), ({"record_terminal_session": False}, False), ({"record_terminal_session": True}, True)],
+)
+def test_the_runner_records_the_terminal_only_when_asked(tmp_path: Path, settings: dict, record: bool) -> None:
+    runner = _runner_module()
+    built: dict = {}
+
+    class Built(Exception):
+        pass
+
+    def build(**kwargs: object) -> None:
+        built.update(kwargs)
+        raise Built
+
+    payload = {
+        "instruction": "solve it",
+        "model": "test-model",
+        "model_base_url": "http://model/v1",
+        "chat_params": {},
+        "invocation_id": "terminus2_test",
+        "model_timeout_sec": 60,
+        "command_timeout_sec": 30,
+        "logs_dir": str(tmp_path / "logs"),
+        "stop_request_path": str(tmp_path / "stop.request"),
+        "workdir": str(tmp_path),
+        "terminus": {"collect_rollout_details": False, "model_info": {}, **settings},
+    }
+    with mock.patch("responses_api_agents.terminus_2_agent.terminus.StandaloneTerminus2", side_effect=build):
+        with pytest.raises(Built):
+            asyncio.run(runner._run(payload, tmp_path / "output.json"))
+
+    assert built["record_terminal_session"] is record
 
 
 def test_an_unreadable_input_still_writes_a_result(tmp_path: Path) -> None:

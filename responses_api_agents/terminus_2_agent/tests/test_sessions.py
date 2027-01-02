@@ -640,6 +640,17 @@ class TestActivation:
         assert payload["terminus"]["max_turns"] == 7
         assert payload["invocation_id"] == activation.state.invocation_id
 
+    @pytest.mark.parametrize(("config", "record"), [({}, False), ({"record_terminal_session": True}, True)])
+    async def test_the_runner_gets_the_terminal_recording_setting(
+        self, monkeypatch: pytest.MonkeyPatch, config: dict, record: bool
+    ) -> None:
+        activation = _Activation(monkeypatch, **config)
+
+        await activation.respond()
+
+        [payload] = activation.payloads
+        assert payload["terminus"]["record_terminal_session"] is record
+
     async def test_a_completed_run_returns_the_trajectory_and_its_evidence(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
