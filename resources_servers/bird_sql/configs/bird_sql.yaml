@@ -13,9 +13,9 @@ bird_sql_resources_server:
       sql_execution_timeout_s: 30.0
       # Set to `sandbox` (with a provider config such as
       # nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml) to run the gold and the model's SQL in a
-      # fresh sandbox per verification instead of on this host, in any dialect. The server then needs no databases,
-      # Spark or PostgreSQL of its own, and max_concurrency caps the sandboxes running at once. See the README
-      # ("Running SQL in a sandbox").
+      # fresh sandbox per verification instead of on this host, in any dialect but snowflake (refused at startup). The
+      # server then needs no databases, Spark or PostgreSQL of its own, and max_concurrency caps the sandboxes running
+      # at once. See the README ("Running SQL in a sandbox").
       sandbox_provider: null
       sandbox_config:
         image: ${oc.env:BIRD_SQL_SANDBOX_IMAGE,null}
