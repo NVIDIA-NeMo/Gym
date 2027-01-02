@@ -14,6 +14,11 @@ from nemo_gym.core.run_token import RUN_TOKEN_DIR_ENV, RUN_TOKEN_ENV
 from tests.unit_tests.data.tasks.harbor.harbor_registry_fakes import FakeRegistryClient
 
 
+# No unit test sends usage telemetry to NVIDIA or writes an install ID to the developer's home, even when telemetry is
+# turned on in their shell or by default. The usage telemetry tests clear this themselves.
+os.environ["DO_NOT_TRACK"] = "1"
+
+
 def _use_fake_registry(monkeypatch: pytest.MonkeyPatch) -> type[FakeRegistryClient]:
     from nemo_gym.data.tasks.harbor import image_configs as image_configs_module
 
