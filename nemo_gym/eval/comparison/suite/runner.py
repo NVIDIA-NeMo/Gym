@@ -40,6 +40,18 @@ def invoked_command() -> str:
     return shlex.join(["gym", "eval", "compare-suite", *hide_secrets_in_overrides(sys.argv[1:])])
 
 
+def _source_file_identity(path: Path) -> tuple[int, int] | Path:
+    """Recognize hard links as well as symlinks without reading the rollout contents."""
+    try:
+        info = path.stat()
+    except OSError:
+        # A suite can compare saved aggregates even when rollout files are unreachable.
+        return path.resolve()
+    if info.st_ino == 0:
+        return path.resolve()
+    return info.st_dev, info.st_ino
+
+
 def build_suite_comparison(
     config: SuiteComparisonConfig,
     command: str,
@@ -56,7 +68,7 @@ def build_suite_comparison(
     cells = []
     warnings = []
     per_model = []
-    observed_sources: dict[tuple[str, Path, str], str] = {}
+    observed_sources: dict[tuple[str, tuple[int, int] | Path, str], str] = {}
     for model, benchmarks in manifest.models.items():
         model_cells = []
         for benchmark, sources in benchmarks.items():
@@ -68,7 +80,7 @@ def build_suite_comparison(
                     if len(runs) > 1:
                         label += f" source {index}"
                     for source_kind, source_path in (("aggregate", run.aggregate_metrics), ("rollouts", run.rollouts)):
-                        identity = source_kind, source_path.resolve(), run.agent
+                        identity = source_kind, _source_file_identity(source_path), run.agent
                         if identity in observed_sources:
                             raise ConfigError(
                                 f"{label} reuses the same {source_kind} file and agent as {observed_sources[identity]}. "
