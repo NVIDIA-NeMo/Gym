@@ -702,6 +702,27 @@ class TestOpenAIUtils:
         assert exc_info.value.status == 429
         assert exc_info.value.response_content == body
 
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [(401, b'{"error":{"code":"invalid_api_key"}}'), (429, b'{"error":{"code":"insufficient_quota"}}')],
+    )
+    async def test_permanent_error_can_be_formatted_as_text(
+        self, monkeypatch: pytest.MonkeyPatch, status: int, body: bytes
+    ) -> None:
+        response = SimpleNamespace(status=status, content=SimpleNamespace(read=AsyncMock(return_value=body)))
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", AsyncMock(return_value=response))
+        client = NeMoGymAsyncOpenAI(api_key="abc", base_url="https://example.com/v1")
+
+        # The call the provider rejects and the later call that is skipped both raise the error.
+        for _ in range(2):
+            with pytest.raises(PermanentEndpointError) as exc_info:
+                await client.create_chat_completion(model="judge", messages=[])
+
+            text = str(exc_info.value)
+            assert text.startswith(f"{status}, message=")
+            assert "https://example.com/v1/chat/completions" in text
+            assert body.decode() in text
+
 
 def _busy(status: int = 429, retry_after: str | None = None) -> SimpleNamespace:
     return SimpleNamespace(
