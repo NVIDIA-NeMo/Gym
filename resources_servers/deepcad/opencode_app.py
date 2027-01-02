@@ -70,6 +70,9 @@ class DeepCADOpenCodeVerifyResponse(DeepCADVerifyResponse):
 
 
 class DeepCADOpenCodeResourcesServer(DeepCADResourcesServer):
+    # The lent workspaces live only in this worker's memory, so a checkpoint restarts these rollouts.
+    checkpoint_mode = "restart_only"
+    checkpoint_verify = "wait"
     config: DeepCADOpenCodeConfig
     seed_request_model: ClassVar[type[BaseSeedSessionRequest]] = WorkspaceSeedRequest
     _workspaces: LentSandboxes = PrivateAttr()

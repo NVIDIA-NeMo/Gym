@@ -136,6 +136,11 @@ def _extract_input_text(responses_create_params) -> str:
 
 
 class LCNIAHResourcesServer(SimpleResourcesServer):
+    # Each verification grades the answer against the request's expected answer and its reasoning against the
+    # input: there is no session state to export, and a checkpoint can re-run a verification after a crash
+    # instead of waiting for it.
+    checkpoint_mode = "stateless"
+    checkpoint_verify = "replay"
     config: LCNIAHResourcesServerConfig
 
     async def verify(self, body: LCNIAHVerifyRequest) -> LCNIAHVerifyResponse:

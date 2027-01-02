@@ -271,6 +271,10 @@ class MultiObjectTrackingVerifier:
 
 
 class MultiObjectTrackingResourcesServer(MultiObjectTrackingVerifier, SimpleResourcesServer):
+    # Each verification scores the predicted boxes against the request's ground-truth boxes: there is no session
+    # state to export, and a checkpoint can re-run a verification after a crash instead of waiting for it.
+    checkpoint_mode = "stateless"
+    checkpoint_verify = "replay"
     config: MultiObjectTrackingResourcesServerConfig
 
     def compute_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:

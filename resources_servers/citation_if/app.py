@@ -123,6 +123,11 @@ class CitationIfVerifyResponse(BaseVerifyResponse):
 
 
 class CitationIfResourcesServer(SimpleResourcesServer):
+    # Each verification scores the response text against the request's verifier data, and the catch-all tool
+    # returns a fixed string: there is no session state to export, and a checkpoint can re-run a verification
+    # after a crash instead of waiting for it.
+    checkpoint_mode = "stateless"
+    checkpoint_verify = "replay"
     config: CitationIfResourcesServerConfig
 
     def setup_webserver(self) -> FastAPI:
