@@ -54,6 +54,7 @@ def stage(
         "env": {"GYM_VALUE": "it's set", **(env or {})},
         "settings": {},
         "mcp_config": None,
+        "required_mcp_servers": [],
         "skills_path": None,
     }
     return asyncio.run(state.stage_activation(payload)).argv
