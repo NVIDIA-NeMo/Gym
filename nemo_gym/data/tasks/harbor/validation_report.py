@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from nemo_gym.config.config_types import ConfigError
-from nemo_gym.data.tasks.harbor.digest import DIGEST_KEY
+from nemo_gym.data.tasks.harbor.digest import DIGEST_KEY, TASKSET_VERSION_KEY
 from nemo_gym.utils.path_utils import failures_path_for
 
 
@@ -161,5 +161,41 @@ def summarize_validation(
 
 
 def _task_digests(rows: list[dict[str, object]], key: Any) -> dict[Any, object]:
-    """``key(row) -> task digest`` for materialized rows; shared by the eval and validation resume checks."""
+    """``key(row) -> task digest`` for callers of the former Harbor CLI module."""
     return {key(row): _dig(row, "task_input", "task_data", DIGEST_KEY) for row in rows}
+
+
+def resume_differences(cached: list[dict[str, object]], current: list[dict[str, object]], *, validation: bool) -> str:
+    """Compare selected tasks and explicit versions. Validation also checks the repeat schedule."""
+
+    def inputs(rows: list[dict[str, object]]) -> dict[tuple[object, ...], tuple[object, object]]:
+        result = {}
+        for row in rows:
+            key = _validation_key(row)
+            data = _dig(row, "task_input", "task_data")
+            result[key if validation else key[:2]] = (_dig(data, DIGEST_KEY), _dig(data, TASKSET_VERSION_KEY))
+        return result
+
+    before, after = inputs(cached), inputs(current)
+    removed = sorted({str(key[1]) for key in before.keys() - after.keys()})
+    added = sorted({str(key[1]) for key in after.keys() - before.keys()})
+    changed = set()
+    versions = set()
+    for key in before.keys() & after.keys():
+        digest, version = before[key]
+        new_digest, new_version = after[key]
+        if digest != new_digest:
+            changed.add(str(key[1]))
+        if version is not None and new_version is not None and version != new_version:
+            versions.add(f"{version} -> {new_version}")
+    parts = []
+    if removed:
+        parts.append(f"no longer selected: {', '.join(removed)}")
+    if added:
+        parts.append(f"newly selected: {', '.join(added)}")
+    if changed:
+        reason = "task digests have changed" if validation else "changed digest"
+        parts.append(f"{reason}: {', '.join(sorted(changed))}")
+    if versions:
+        parts.append(f"changed taskset version: {', '.join(sorted(versions))}")
+    return ", ".join(parts)

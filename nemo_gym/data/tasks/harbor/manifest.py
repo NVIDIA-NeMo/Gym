@@ -550,7 +550,7 @@ def check_task_manifest(task: Path, *, digests: dict[str, str] | None = None) ->
     return previous
 
 
-def check_manifest(folder: Path, *, digests: dict[str, str] | None = None) -> Manifest:
+def check_manifest(folder: Path, *, digests: dict[str, str] | None = None, write: bool = True) -> Manifest:
     """Recompute the manifest of ``folder`` from disk and reconcile it with the one on disk.
 
     - No manifest: the folder is a local dataset; one is written with source ``local``, unless git
@@ -578,7 +578,7 @@ def check_manifest(folder: Path, *, digests: dict[str, str] | None = None) -> Ma
       and the rewrite says which.
 
     ``digests`` are folder digests a loader already computed, extended in place with the rest.
-    Returns the manifest now on disk.
+    With write=False, perform all checks in memory and leave the on-disk record untouched.
     """
     folder = Path(folder)
     previous = Manifest.read(folder)
@@ -599,7 +599,8 @@ def check_manifest(folder: Path, *, digests: dict[str, str] | None = None) -> Ma
                 f"{folder} out of {above}"
             )
     source = previous.source if previous is not None else LOCAL_SOURCE
-    pins = previous.pins if previous is not None else None
+    # Only a fetch can have outstanding pins. A deleted local folder no longer belongs to the dataset.
+    pins = previous.pins if previous is not None and source != LOCAL_SOURCE else None
     ref = previous.ref if previous is not None else None
     if previous is not None and source != LOCAL_SOURCE and previous.records_content:
         # A pin without a digest in a manifest that records digests is a task the fetch never finished:
@@ -612,6 +613,8 @@ def check_manifest(folder: Path, *, digests: dict[str, str] | None = None) -> Ma
             )
     fresh = Manifest.build(folder, source=source, pins=pins, digests=digests, ref=ref)
     if previous is None:
+        if not write:
+            return fresh
         if tracked_by_git(folder):
             print(
                 f"Dataset digest {fresh.digest[:12]} computed in memory: git tracks {folder}, no {MANIFEST_FILE} written"
@@ -638,7 +641,7 @@ def check_manifest(folder: Path, *, digests: dict[str, str] | None = None) -> Ma
         why = f"task folders changed ({differences})"
     else:
         why = gym_layer_change(previous, fresh)
-    if _write_or_warn(fresh, folder):
+    if write and _write_or_warn(fresh, folder):
         report_rewrite(folder, previous, fresh, why)
     return fresh
 

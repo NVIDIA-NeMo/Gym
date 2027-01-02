@@ -4219,10 +4219,21 @@ def test_eval_run_resume_refuses_a_changed_selection_or_digest(tmp_path, monkeyp
     assert "newly selected: beta" in refused("--resume")
     assert len(dispatched) == 6
 
-    # Registering the taskset does not prevent resuming an existing selection.
+    # A cache from before catalog adoption remains usable. Save a versioned selection for the next resumes.
     write_taskset(folder, name="ds", version="v1")
     invoke("--resume", "--limit", "1")
     assert len(dispatched) == 7
+    assert "_ng_taskset_version" not in rows.read_text()
+    invoke("--limit", "1")
+    materialized_path_for(rollouts).write_text(rows.read_text().splitlines(keepends=True)[0])
+    (beta / "instruction.md").write_text("An unrelated correction")
+    (folder / "dataset.toml").write_text("# comment only\n")
+    invoke("--resume", "--limit", "1")
+    assert len(dispatched) == 9
+    write_taskset(folder, name="ds", version="v2")
+    message = refused("--resume", "--limit", "1")
+    assert "changed taskset version: v1 -> v2" in message and "changed digest" not in message
+    assert len(dispatched) == 9
 
 
 def test_eval_run_resume_reports_a_config_error_cleanly(tmp_path, monkeypatch, capsys):

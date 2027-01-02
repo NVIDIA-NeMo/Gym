@@ -29,6 +29,75 @@ The `harbor_task` sandbox label and some environment server logs use the task fo
 For example, in Terminal-Bench 2.1 a log can show `fix-git` while the result records
 `terminal-bench/fix-git` in `_ng_task_id.task_id`.
 
+## Taskset versions
+
+Each catalog version has a `taskset-index.json` beside `taskset.yaml` in Git. The index lists every
+task and its checksums, including tasks excluded from a run. Compare two versions in Git to see which
+tasks changed. Keep the original inputs available for rollback. An index cannot restore missing files.
+
+**Verify an existing version.** Terminal-Bench 2.1 already has an index. Pull the tasks and check all
+89 against that file. The check leaves the index and task files untouched.
+
+```bash
+gym dataset pull terminal_bench_2_1
+folder=environments/harbor/terminal_bench_2_1
+gym dataset index "$folder" --output "$folder/taskset-index.json" --check
+```
+
+**Publish a version.** Set `version` in `taskset.yaml` and prepare the full taskset. Set `folder` to the
+entry directory. For the first version, generate the index directly there. For an update, generate it
+at a fresh path outside the taskset, review the changes and replace the tracked file. NeMo Gym refuses
+to overwrite an existing index.
+
+```bash
+# First version only
+gym dataset index "$folder" --output "$folder/taskset-index.json"
+
+# For each version, verify before committing
+gym dataset index "$folder" --output "$folder/taskset-index.json" --check
+git add "$folder/taskset.yaml" "$folder/taskset-index.json"
+```
+
+Commit any changed inputs with these files. Git keeps the previous index at the previous commit.
+Only publish entries where the task names and source references can be shared with every reader.
+
+The index copies `name` and `version` from `taskset.yaml` into `taskset_id` and `taskset_version`.
+`taskset_id` is the stable catalog name. For example, a run can use `taskset: wordle:train` while
+the index records `wordle`. Use `taskset_id`, `taskset_version` and `task_id` together to look up
+a task because different tasksets can reuse the same task ID.
+
+| To find | Look for |
+| --- | --- |
+| The version a result came from | Match `_ng_taskset`, `_ng_taskset_version` and `_ng_dataset_digest` to `taskset_id`, `taskset_version` and `dataset_digest` in the index. |
+| A specific task | Match `_ng_task_id.task_id` in the result to `task_id` in the index. For example, both record `terminal-bench/fix-git`. |
+| A task change | Compare `digest` with the result's `_ng_digest`. It covers the task files, settings that apply to that task and any shared verifier it uses. `folder_digest` covers the task files alone. The index separately lists executable files. |
+| The task folder | To match a log line, look up `folder` (for example, `fix-git`). If the field is absent, use `task_id`. For a conversion, `original_task_id` records an earlier ID that could not be kept as the folder name. |
+| A Harbor package | `task_id` comes from `[task].name` or the folder name if the table is absent. `task_version` appears only when Harbor declares a version. Use `digest` for content checks. |
+
+Use a new taskset version and regenerate the index when the tasks change. A shared verifier fix can change
+NeMo Gym scores while the upstream dataset version stays the same. Pre-commit requires the index and
+checks its name and version. It requires a version change for edits to tracked tasks, templates,
+`dataset.toml`, shared `task_data.py` or `verifier.py`, source revisions, original ID mappings or index content.
+Editing maintainers or the description in `taskset.yaml` leaves the index unchanged.
+
+For example, increasing the verifier timeout for `fix-git` in `dataset.toml` changes that task's
+`digest` and the `dataset_digest`. All 89 task folders stay the same, so their `folder_digest` values
+stay the same too. The index covers image references in task files. To reproduce the container,
+also record the image digest resolved by the build or the run.
+
+The unit tests rebuild indexes for task folders and templates in Git. For external tasks, they check
+the source and recompute the dataset checksum from the recorded folder checksums and files in Git.
+Pull or generate the tasks and run `--check` to verify the actual files and each task's settings.
+
+The dataset digest covers the bytes of `dataset.toml`, including comments and line endings. When resuming,
+Gym compares the selected tasks' digests and any taskset version recorded on both sides. It accepts older
+caches without a version. A run that started with folder IDs keeps those IDs when resumed, including on
+the remaining tasks. Start a fresh run to switch to Harbor names or a different taskset version.
+Earlier runs could include an empty override in a task's digest because another task had an override.
+On resume, NeMo Gym verifies that earlier digest against the current files and preserves it for the run.
+A fresh run uses the folder digest when no settings or shared verifier apply.
+Select one task with `--only-tasks` on the dataset to retain the full dataset identity.
+
 ## Pulled datasets
 
 Pulled datasets live in the **datasets folder**: `environments/harbor/` in the Gym checkout, or under the working

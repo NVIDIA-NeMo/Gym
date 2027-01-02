@@ -392,12 +392,19 @@ HuggingFace commands require an `HF_TOKEN` environment variable (or `huggingface
 Use `--from-manifest FILE --version VERSION --data-access ACCESS --intended-use USE` to generate the file
 once. See [Add a Benchmark](/main/contribute/environments/adding-a-benchmark#contribute-a-taskset).
 
-For a taskset with `taskset.yaml`, results use the Harbor task name when available. For example, when
+### `gym dataset index`
+
+Run `gym dataset index FOLDER --output FOLDER/taskset-index.json` after preparing the full taskset.
+Commit the [taskset index](/main/reference/task-folder-storage#taskset-versions) beside `taskset.yaml`.
+Add `--check` to verify an existing index without writing files. To update a version, generate the
+replacement outside the taskset first. NeMo Gym refuses to overwrite a file. Neither operation needs
+network access or image builds once the tasks are present.
+
+For a taskset with `taskset.yaml`, the index and results share the same task ID. For example, when
 running `gym eval run` or `gym dataset validate`, both `--only-tasks fix-git` and
 `--only-tasks terminal-bench/fix-git` select the Terminal-Bench 2.1 task whose ID is
 `terminal-bench/fix-git`. `--exclude-tasks` follows the same rule. Patterns containing `/` match
 the full ID. Other patterns match folder names, so `fix-*` still selects the same folders.
-A run that started with folder IDs keeps them on resume. Start a fresh run to switch to Harbor names.
 
 ### `gym dataset init`
 
