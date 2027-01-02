@@ -6,7 +6,12 @@ import math
 
 import pytest
 
-from resources_servers.audio_eval._scoring.evaluation.metrics.audio_metrics import AudioMetrics, compute_corpus_bleu
+from resources_servers.audio_eval._scoring.evaluation.metrics.audio_metrics import (
+    AudioMetrics,
+    InvalidJudgeRating,
+    check_judgement,
+    compute_corpus_bleu,
+)
 from resources_servers.audio_eval._scoring.evaluation.metrics.base import BaseMetrics
 
 
@@ -64,16 +69,40 @@ def test_compute_corpus_bleu_single_and_mixed_tokenizers():
     [
         ("Explanation... Rating: 4", (True, 4.0)),
         ("rating: 2.5", (False, 2.5)),
-        ("Rating: 9", (True, 5.0)),  # clamped to 5
+        ("Rating: 0", (False, 0.0)),
+        ("Rating: 3", (True, 3.0)),
+        ("Rating: 5", (True, 5.0)),
+        ("Rating: 3/5", (True, 3.0)),
+        ("Rating: 2.5/5.0", (False, 2.5)),
         ("Judgement: Yes", (True, 5.0)),
         ("judgement: no", (False, 0.0)),
         ("I think yes, it matches", (True, 5.0)),
         ("clearly no match", (False, 0.0)),
-        ("unclear", (False, 0.0)),
     ],
 )
 def test_extract_judge_result(text, expected):
     assert AudioMetrics()._extract_judge_result(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Rating: 8/10",  # another scale: neither clamped to 5 nor rescaled
+        "Rating: 4/10",
+        "Rating: 8",
+        "Rating: 6",
+        "Rating: 5.1",
+        "Rating: -1",
+        "Rating: 9 yes",  # a stray yes cannot stand in for the grade
+        "Rating: high, yes",  # a Rating label without a number
+        "unclear",
+    ],
+)
+def test_extract_judge_result_rejects_a_grade_outside_the_rubric_or_none(text):
+    with pytest.raises(InvalidJudgeRating):
+        AudioMetrics()._extract_judge_result(text)
+    with pytest.raises(ValueError):
+        check_judgement(text)
 
 
 def test_get_score_dict_selects_judge_or_automatic_correctness():

@@ -8,7 +8,7 @@ import asyncio
 import inspect
 import logging
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Optional
@@ -17,7 +17,7 @@ from fastapi import HTTPException
 from pydantic import ConfigDict, Field, PrivateAttr
 
 from nemo_gym.config import AggregateMetrics, AggregateMetricsRequest, ModelServerRef, get_global_config_dict
-from nemo_gym.core import NeMoGymChatCompletion
+from nemo_gym.core import JUDGE_UNPARSEABLE, NeMoGymChatCompletion
 from nemo_gym.metrics import compute_aggregate_metrics
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -26,7 +26,7 @@ from nemo_gym.server_runtime import (
     ReverifyMode,
     SimpleResourcesServer,
 )
-from nemo_gym.verification import VerifierFixture, call_judge
+from nemo_gym.verification import JudgeError, VerifierFixture, call_judge
 from resources_servers.audio_eval._scoring.text import cleanup_generation_loops
 from resources_servers.audio_eval.judges import (
     TEMPLATE_JUDGE,
@@ -45,7 +45,6 @@ from resources_servers.audio_eval.score import (
     generation_failure,
     locate,
     loop_options,
-    resolve,
     score_rows,
 )
 from resources_servers.audio_eval.verifier_fixture import create_server
@@ -93,6 +92,9 @@ class Profile:
     judge: str | None
     hooks: JudgeHooks | None = None
     report_cleaned: bool = False
+    # The profile's metrics module may define ``check_judgement(text)``, which raises ``ValueError`` for a template
+    # judge reply that has a grade outside the profile's rubric.
+    judgement_check: Callable[[str], None] | None = None
 
 
 class AudioEvalResourcesServer(SimpleResourcesServer):
@@ -124,7 +126,7 @@ class AudioEvalResourcesServer(SimpleResourcesServer):
                     if inspect.isclass(evaluator):
                         # ``score_rows`` applies the loop settings itself; the evaluator never sees them.
                         evaluator({key: value for key, value in settings.items() if key not in SERVER_SETTINGS})
-                resolve("metrics", contract["skills"]["METRICS_TYPE"])
+                metrics_module, _ = locate("metrics", contract["skills"]["METRICS_TYPE"])
                 judge = judge_kind(contract, hooks, settings)
             except (KeyError, TypeError, ValueError) as error:
                 raise ValueError(f"Profile {name} is invalid: {error}") from error
@@ -137,7 +139,14 @@ class AudioEvalResourcesServer(SimpleResourcesServer):
                 raise ValueError(f"Profile {name} is judged: set judge_model_server")
             if judge is not None:
                 self._require_judge_endpoint(name)
-            self._profiles[name] = Profile(contract, cleanup, judge, hooks, report_cleaned)
+            self._profiles[name] = Profile(
+                contract,
+                cleanup,
+                judge,
+                hooks,
+                report_cleaned,
+                getattr(metrics_module, "check_judgement", None),
+            )
         for name, profile in self._profiles.items():
             clashing = [other for other in self._profiles if other.startswith(name + LOOP_CLEANED_SUFFIX)]
             if profile.report_cleaned and clashing:
@@ -183,7 +192,14 @@ class AudioEvalResourcesServer(SimpleResourcesServer):
                 response_model=NeMoGymChatCompletion,
             )
         if profile.judge == TEMPLATE_JUDGE:
-            return {"judgement": template_judgement(completion)}
+            judgement = template_judgement(completion)
+            if profile.judgement_check is not None:
+                try:
+                    profile.judgement_check(judgement)
+                except ValueError as error:
+                    # The judge answered without a usable grade: mask the row and judge it again from its answer.
+                    raise JudgeError(f"Invalid judge grade: {error}", failure_kind=JUDGE_UNPARSEABLE) from error
+            return {"judgement": judgement}
         return profile.hooks.fields(completion, row)
 
     async def verify(self, body: AudioEvalVerifyRequest) -> AudioEvalVerifyResponse:
