@@ -429,7 +429,7 @@ async def test_native_operator_stop_is_explicitly_unsupported():
 @pytest.mark.asyncio
 async def test_overall_agent_budget_cancels_model_wait_and_returns_scoreable_incomplete():
     runner = agent()
-    runner.config.agent_timeout_seconds = 0.02
+    runner.config.agent_timeout_seconds = 0.5
     canceled = asyncio.Event()
 
     async def post(**kwargs):

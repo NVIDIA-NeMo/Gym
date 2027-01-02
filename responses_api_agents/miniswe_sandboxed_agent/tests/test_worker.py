@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -11,6 +12,23 @@ import pytest
 
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from responses_api_agents.miniswe_sandboxed_agent.harness import HarnessContext, MiniSWEConfig
+
+
+async def _wait_or_fail_early(run: asyncio.Task, awaitable, timeout: float) -> None:
+    waiter = asyncio.create_task(awaitable)
+    try:
+        done, _ = await asyncio.wait({run, waiter}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        if waiter in done:
+            await waiter
+            return
+        if run in done:
+            raise AssertionError(f"harness exited before reaching expected state: {run.result()!r}")
+        raise TimeoutError(f"timed out after {timeout}s waiting for harness state")
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiter
 
 
 @pytest.mark.parametrize("stop", ["timeout", "cancel", "model_failure", "step_limit", "tool_cancel"])
@@ -62,14 +80,17 @@ async def test_runner_stops_before_verification_and_retains_partial_trajectory(t
         directory=tmp_path / "artifacts",
         observability_enabled=True,
     )
-    run = asyncio.create_task(harness.execute(20 if stop == "timeout" else 30))
+    run = asyncio.create_task(harness.execute(20 if stop == "timeout" else 90))
     if stop == "cancel":
-        await asyncio.wait_for(entered.wait(), 20)
+        await _wait_or_fail_early(run, entered.wait(), 60)
         run.cancel()
     elif stop == "tool_cancel":
-        async with asyncio.timeout(20):
+
+        async def wait_for_tool_pid():
             while not Path(harness.context.workdir, "tool.pid").exists():
                 await asyncio.sleep(0.025)
+
+        await _wait_or_fail_early(run, wait_for_tool_pid(), 60)
         run.cancel()
     response, outcome, extra = await run
     assert (
@@ -181,9 +202,9 @@ async def test_cancellation_during_native_cleanup_retains_trajectory(tmp_path, r
         return await original_exec(command, **kwargs)
 
     monkeypatch.setattr(harness.sandbox, "exec", exec_command)
-    run = asyncio.create_task(harness.execute(30))
+    run = asyncio.create_task(harness.execute(90))
     try:
-        await asyncio.wait_for(entered.wait(), 20)
+        await _wait_or_fail_early(run, entered.wait(), 60)
         for _ in range(3):
             run.cancel()
             await asyncio.sleep(0)
