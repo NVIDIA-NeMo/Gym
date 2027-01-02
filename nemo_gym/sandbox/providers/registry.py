@@ -183,6 +183,12 @@ def _load_e2b_provider() -> ProviderClass:
     return E2BProvider
 
 
+def _load_k3s_box_provider() -> ProviderClass:
+    from nemo_gym.sandbox.providers.k3s_box import K3sBoxProvider
+
+    return K3sBoxProvider
+
+
 def _load_local_provider() -> ProviderClass:
     from nemo_gym.sandbox.providers.local import LocalProvider
 
@@ -202,6 +208,7 @@ _BUILTIN_PROVIDER_LOADERS["docker"] = _load_docker_provider
 _BUILTIN_PROVIDER_LOADERS["e2b"] = _load_e2b_provider
 _BUILTIN_PROVIDER_LOADERS["ecs_fargate"] = _load_ecs_fargate_provider
 _BUILTIN_PROVIDER_LOADERS["enroot"] = _load_enroot_provider
+_BUILTIN_PROVIDER_LOADERS["k3s_box"] = _load_k3s_box_provider
 _BUILTIN_PROVIDER_LOADERS["local"] = _load_local_provider
 _BUILTIN_PROVIDER_LOADERS["opensandbox"] = _load_opensandbox_provider
 _BUILTIN_PROVIDER_LOADERS["openshell"] = _load_openshell_provider

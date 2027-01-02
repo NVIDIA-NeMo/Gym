@@ -1,0 +1,12 @@
+# Incident Arena on the Harbor task shape: the committed entry for the 20 tasks at the commit
+# benchmarks/incident_arena/prepare_harbor_env.py pins. `python -m benchmarks.incident_arena.prepare_harbor_env`
+# writes the task folders into this folder (they and the manifest.toml the loader writes are gitignored);
+# `gym dataset validate incident_arena` and `gym eval run incident_arena ...` then resolve the entry name to it.
+[gym]
+type = "benchmark"
+domain = "agent"
+license = "Apache 2.0"
+
+[gym.defaults]
+# The leaderboard reports pass@1 over seven runs of every task.
+num_repeats = 7
