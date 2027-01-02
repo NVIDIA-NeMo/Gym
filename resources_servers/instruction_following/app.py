@@ -40,14 +40,22 @@ from resources_servers.instruction_following.indicifeval import (
     aggregate_scores,
     score_response,
 )
+from resources_servers.instruction_following.keyword_counts import (
+    CountIncrementWordChecker,
+    KeywordFrequencyChecker,
+    KeywordFrequencyCheckerDifferent,
+)
 
 
 # The upstream count:counting_composition and count:count_unique checkers count punctuation tokens as
 # words, so responses that follow their instruction fail (https://github.com/NVIDIA-NeMo/Gym/issues/4613,
-# https://github.com/NVIDIA-NeMo/Gym/issues/5067). Both are replaced by local fixes. Every other
-# instruction uses the upstream checker unchanged.
+# https://github.com/NVIDIA-NeMo/Gym/issues/5067). The local keyword counters
+# also require whole-word matches.
 INSTRUCTION_DICT = {
     **instructions_registry.INSTRUCTION_DICT,
+    "count:count_increment_word": CountIncrementWordChecker,
+    "keywords:frequency": KeywordFrequencyChecker,
+    "keywords:word_count_different_numbers": KeywordFrequencyCheckerDifferent,
     "count:counting_composition": CountingCompositionChecker,
     "count:count_unique": CountUniqueChecker,
 }
