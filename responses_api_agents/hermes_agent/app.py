@@ -23,6 +23,7 @@ import tempfile
 import threading
 from asyncio import Semaphore
 from collections.abc import Iterable, Mapping
+from itertools import pairwise
 from pathlib import Path
 from time import monotonic, time
 from typing import Any, Callable, ClassVar, Optional
@@ -300,18 +301,29 @@ def _gym_mcp_tool_name(name: str, server_names: list[str]) -> str:
     return name
 
 
-def _indistinguishable_mcp_servers(server_names: Iterable[str]) -> list[list[str]]:
-    """Groups of different server names whose tools Hermes names with one prefix, such as ``a-b`` and ``a_b``."""
-    by_prefix: dict[str, set[str]] = {}
-    for server in server_names:
-        by_prefix.setdefault(_hermes_mcp_prefix(server), set()).add(server)
-    return sorted(sorted(names) for names in by_prefix.values() if len(names) > 1)
+def _indistinguishable_mcp_servers(server_names: Iterable[str]) -> tuple[str, str] | None:
+    """Find two servers that could register the same tool, including a delimiter inside a server name."""
+    # Sorting puts a prefix directly before its first extension. For example, store's sales__read and
+    # store--sales' read both become mcp__store__sales__read.
+    prefixes = sorted((_hermes_mcp_prefix(name), name) for name in set(server_names))
+    for (prefix, server), (other_prefix, other) in pairwise(prefixes):
+        if other_prefix.startswith(prefix):
+            return server, other
+    return None
 
 
 # Entries of ``disabled_toolsets`` that take a task's tools away, as Hermes resolves them. ``all`` and ``*`` name
 # every toolset. The skill tools are the ``skills`` toolset, which Hermes also accepts as ``skills_tools``.
 _EVERY_TOOLSET = frozenset({"all", "*"})
 _SKILL_TOOLSETS = frozenset({"skills", "skills_tools"})
+
+
+async def _colliding_mcp_toolsets(server_names: set[str]) -> list[str]:
+    """Bare aliases that Hermes resolves as a wildcard, a built-in, or another server's canonical toolset."""
+    if not server_names:
+        return []
+    reserved = _EVERY_TOOLSET | {f"mcp-{name}" for name in server_names} | await asyncio.to_thread(builtin_toolsets)
+    return sorted(server_names & reserved)
 
 
 def _withheld_task_toolsets(disabled: Iterable[str], *, server_names: Iterable[str], has_skills: bool) -> list[str]:
@@ -321,17 +333,12 @@ def _withheld_task_toolsets(disabled: Iterable[str], *, server_names: Iterable[s
     toolset ``mcp-<server>`` and accepts the bare server name for it.
     """
     servers = set(server_names)
-    withheld = []
-    for entry in sorted(set(disabled)):
-        if entry in _EVERY_TOOLSET:
-            hides = bool(servers) or has_skills
-        elif entry in _SKILL_TOOLSETS:
-            hides = has_skills
-        else:
-            hides = entry in servers or entry.removeprefix("mcp-") in servers
-        if hides:
-            withheld.append(entry)
-    return withheld
+    selectors = servers | {f"mcp-{name}" for name in servers}
+    if has_skills:
+        selectors.update(_SKILL_TOOLSETS)
+    if selectors:
+        selectors.update(_EVERY_TOOLSET)
+    return sorted(selectors.intersection(disabled))
 
 
 def _model_call_timeout_failures(raw_observations: object) -> list[NgFailureEvent]:
@@ -566,13 +573,10 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 "Hermes Agent supports only MCP tool grants; required grants it cannot use: "
                 + ", ".join(sorted(unsupported)),
             )
-        # Hermes exposes each MCP server as a toolset of the same name, so a name must not shadow a built-in one.
-        granted = [access.name for access in tool_accesses if isinstance(access, MCPToolAccess)]
-        colliding = sorted(set(granted) & await asyncio.to_thread(builtin_toolsets)) if granted else []
+        granted = {access.name for access in tool_accesses if isinstance(access, MCPToolAccess)}
+        colliding = await _colliding_mcp_toolsets(granted)
         if colliding:
-            raise AgentSeedRejectedError(
-                "MCP tool grants collide with Hermes toolsets: " + ", ".join(sorted(colliding))
-            )
+            raise AgentSeedRejectedError("MCP tool grants collide with Hermes toolsets: " + ", ".join(colliding))
         return await self._initialize_agent_session_state(body.agent_session_id, body)
 
     def _require_agent_session(self, agent_session_id: str) -> HermesSandboxSession:
@@ -791,20 +795,19 @@ class HermesAgent(SimpleResponsesAPIAgent):
         servers = task_mcp_servers(task_context)
         skills_dir = task_skills_dir(task_context)
         granted = {access.name for access in self.effective_tool_accesses(body) if isinstance(access, MCPToolAccess)}
-        # Hermes exposes each MCP server as a toolset of the same name, so a name must not shadow a built-in one.
-        own = set(servers) - granted
-        colliding = sorted(own & await asyncio.to_thread(builtin_toolsets)) if own else []
+        server_names = granted | set(servers)
+        colliding = await _colliding_mcp_toolsets(server_names) if servers else []
         if colliding:
             raise AgentSeedRejectedError(
                 "The task's MCP servers collide with Hermes toolsets: " + ", ".join(colliding)
             )
         # One name used by a grant and the task is one server; two names with one prefix are two servers whose
         # calls the response could not tell apart.
-        indistinguishable = _indistinguishable_mcp_servers(granted | set(servers))
+        indistinguishable = _indistinguishable_mcp_servers(server_names)
         if indistinguishable:
             raise AgentSeedRejectedError(
                 "Hermes gives the tools of these MCP servers the same name prefix: "
-                + "; ".join(" and ".join(names) for names in indistinguishable)
+                + " and ".join(indistinguishable)
             )
         # The worker passes disabled_toolsets on, and Hermes applies it after the toolsets it enables.
         withheld = _withheld_task_toolsets(

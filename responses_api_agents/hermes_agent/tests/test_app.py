@@ -457,6 +457,11 @@ class TestSanity:
         ("unsupported", "reason"),
         [
             ({"tool_accesses": [_mcp_access("terminal")]}, "MCP tool grants collide with Hermes toolsets: terminal"),
+            ({"tool_accesses": [_mcp_access("all")]}, "MCP tool grants collide with Hermes toolsets: all"),
+            (
+                {"tool_accesses": [_mcp_access("sample"), _mcp_access("mcp-sample")]},
+                "MCP tool grants collide with Hermes toolsets: mcp-sample",
+            ),
             # No sandbox_access, and this config names no sandbox_provider either.
             ({}, "Hermes requires sandbox_access or a configured sandbox_provider for an episode session"),
         ],
