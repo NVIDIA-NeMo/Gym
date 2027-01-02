@@ -521,7 +521,13 @@ class WmtTranslationResourcesServer(SimpleResourcesServer):
         from pathlib import Path
 
         raw = os.environ.get("WMT_COMET_CHECKPOINT_JSONL")
-        path = Path(raw) if raw else Path("/results/evaluator_rollouts.jsonl")
+        if raw:
+            path = Path(raw)
+        elif bench_dir := os.environ.get("NEMO_GYM_BENCH_DIR"):
+            # The job driver supplies the submit-time run directory to its servers.
+            path = Path(bench_dir) / "artifacts" / "rollouts.jsonl"
+        else:
+            path = Path("/results/evaluator_rollouts.jsonl")
         if not path.exists():
             return
         by_key = {}
