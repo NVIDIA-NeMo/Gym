@@ -24,6 +24,7 @@ import nemo_gym.artifacts.exporters
 from nemo_gym.artifacts.rollout_rows import NG_FAILURE_CLASS_KEY
 from nemo_gym.artifacts.run_files import QUALITY_SUMMARY_FILENAME
 from nemo_gym.cli.eval import _health_check_collected_rollouts
+from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import (
     AGENT_REF_KEY_NAME,
     ATTEMPT_INDEX_KEY_NAME,
@@ -47,6 +48,7 @@ from nemo_gym.rollouts.rollout_collection import (
     RolloutCollectionHelper,
 )
 from nemo_gym.rollouts.rollout_health import health_check_run_dir
+from nemo_gym.rollouts.rollout_store import RolloutStore
 from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record
 from nemo_gym.utils.path_utils import failures_path_for
 from tests.unit_tests.rollouts.test_rollout_collection import (  # noqa: F401 - fixture
@@ -838,6 +840,50 @@ async def test_offline_aggregation_writes_the_same_section(
     )
 
     assert orjson.loads((tmp_path / QUALITY_SUMMARY_FILENAME).read_bytes())["run"]["stats"]["timeouts"] == after_run
+
+
+async def test_metrics_only_aggregation_does_not_parse_a_large_trajectory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config
+) -> None:
+    _fake_servers(monkeypatch)
+    output = tmp_path / "rollouts.jsonl"
+    await RolloutCollectionHelper().run_from_config(
+        RolloutCollectionConfig(
+            input_jsonl_fpath=str(_input(tmp_path, 3)),
+            output_jsonl_fpath=str(output),
+            num_samples_in_parallel=1,
+            dispatch_reservation_interval_s=0.0,
+        )
+    )
+    metrics_path = tmp_path / "rollouts_aggregate_metrics.json"
+    [before] = orjson.loads(metrics_path.read_bytes())
+    metrics_path.unlink()
+    # A saved row whose trajectory is too large to parse: any whole-row parse of it fails.
+    lines = output.read_bytes().splitlines(keepends=True)
+    row = orjson.loads(lines[0])
+    row["ng_trajectory"] = {"blob": "TOO_LARGE" + "x" * 4096}
+    lines[0] = orjson.dumps(row) + b"\n"
+    output.write_bytes(b"".join(lines))
+    monkeypatch.setattr("nemo_gym.rollouts.rollout_records.PROJECTED_ROW_BYTES", 1024)
+    original_loads = orjson.loads
+
+    def loads(raw):
+        if b"TOO_LARGE" in bytes(raw):
+            raise orjson.JSONDecodeError("Not enough memory to allocate buffer for parsing", "", 0)
+        return original_loads(raw)
+
+    monkeypatch.setattr(orjson, "loads", loads)
+    with pytest.raises(ConfigError, match="Not enough memory"):
+        RolloutStore.read(output, import_legacy=False)
+
+    await RolloutAggregationHelper().run_from_config(
+        RolloutAggregationConfig(
+            input_glob=str(output), output_jsonl_fpath=str(output), merge_shards=False, disable_health_check=True
+        )
+    )
+
+    [after] = original_loads(metrics_path.read_bytes())
+    assert after["key_metrics"] == before["key_metrics"]
 
 
 def _saved_run(tmp_path: Path) -> Path:
