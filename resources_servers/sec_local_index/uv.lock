@@ -1905,7 +1905,7 @@ requires-dist = [
     { name = "coverage", extras = ["toml"], marker = "extra == 'dev'" },
     { name = "cuda-toolkit", extras = ["nvcc"], marker = "sys_platform != 'darwin' and extra == 'vllm'" },
     { name = "datasets" },
-    { name = "daytona", marker = "extra == 'sandbox'", specifier = ">=0.179.0" },
+    { name = "daytona", marker = "extra == 'sandbox'", specifier = ">=0.179.0,<1" },
     { name = "defusedxml", marker = "extra == 'dev'", specifier = ">=0.7.1" },
     { name = "devtools" },
     { name = "docker" },
