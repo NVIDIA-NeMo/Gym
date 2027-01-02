@@ -14,8 +14,11 @@
 # limitations under the License.
 
 
+import math
 import sys
+import warnings
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import orjson
@@ -1085,6 +1088,165 @@ class TestCoverageBelongsToTheAgentThatEarnedIt:
         results = [self._result(0, 0)]
 
         assert coverage_by_agent(rows, results) == {}
+
+
+def build_grouped_oracle_records(
+    grouped_frame: pd.core.groupby.generic.DataFrameGroupBy,
+    profiler: RewardProfiler,
+) -> list[dict[str, Any]]:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        expected_frame = grouped_frame.apply(profiler.describe_dataframe, include_groups=False)
+    expected_frame.columns = expected_frame.columns.map("/".join)
+    expected_records = expected_frame.reset_index().to_dict("records")
+    return [
+        {key: value for key, value in record.items() if value is not None and pd.notna(value)}
+        for record in expected_records
+    ]
+
+
+def build_grouped_case(case_name: str) -> tuple[pd.core.groupby.generic.DataFrameGroupBy, bool]:
+    if case_name == "mixed_nan_single_and_all_nan":
+        frame = pd.DataFrame(
+            {
+                "task_id": [0, 0, 1, 2, 2, 3, 3],
+                "reward": [1.0, 2.0, 3.0, np.nan, np.nan, 1.0, np.nan],
+                "tokens": [10, 20, np.nan, np.nan, np.nan, np.nan, 2.0],
+                "constant": [1, 1, 5, np.nan, np.nan, 1, 1],
+            }
+        )
+        return frame.groupby("task_id"), True
+    elif case_name == "complete_multi_index":
+        frame = pd.DataFrame(
+            {
+                "task_id": [0, 0, 0, 1, 1],
+                "agent_name": ["alpha", "alpha", "beta", "alpha", "alpha"],
+                "reward": [0.0, 1.0, 0.5, 0.25, 0.75],
+                "tokens": [10, 20, 30, 40, 50],
+            }
+        )
+        return frame.groupby(["task_id", "agent_name"]), True
+    elif case_name == "empty_rows":
+        frame = pd.DataFrame({"task_id": pd.Series([], dtype=int), "reward": pd.Series([], dtype=float)})
+        return frame.groupby("task_id"), False
+    elif case_name == "no_value_columns":
+        frame = pd.DataFrame({"task_id": [0, 0, 1]})
+        return frame.groupby("task_id"), False
+    elif case_name == "all_nan_values":
+        frame = pd.DataFrame({"task_id": [0, 0, 1], "reward": [np.nan, np.nan, np.nan]})
+        return frame.groupby("task_id"), False
+    else:
+        raise ValueError(f"Unknown grouped case: {case_name}")
+
+
+def assert_metric_records_match_oracle(
+    actual_records: list[dict[str, Any]],
+    expected_records: list[dict[str, Any]],
+) -> None:
+    assert len(actual_records) == len(expected_records), (
+        f"Expected {len(expected_records)} metric rows, got {len(actual_records)}"
+    )
+    for actual_row, expected_row in zip(actual_records, expected_records, strict=True):
+        assert set(actual_row) == set(expected_row), (
+            f"Metric keys diverged: extra={set(actual_row) - set(expected_row)}, "
+            f"missing={set(expected_row) - set(actual_row)}"
+        )
+        for key, expected_value in expected_row.items():
+            actual_value = actual_row[key]
+            if key.startswith("histogram/"):
+                assert actual_value.to_json() == expected_value.to_json(), f"Histogram mismatch for {key}"
+            elif isinstance(expected_value, float) or isinstance(actual_value, float):
+                assert math.isclose(actual_value, expected_value, rel_tol=1e-12, abs_tol=1e-12), (
+                    f"Float mismatch for {key}: {actual_value} != {expected_value}"
+                )
+            else:
+                assert actual_value == expected_value, (
+                    f"Value mismatch for {key}: {actual_value!r} != {expected_value!r}"
+                )
+
+
+class TestVectorizedMetricAggregation:
+    @pytest.mark.parametrize(
+        "case_name",
+        [
+            "mixed_nan_single_and_all_nan",
+            "complete_multi_index",
+            "empty_rows",
+            "no_value_columns",
+            "all_nan_values",
+        ],
+    )
+    @pytest.mark.parametrize("wandb_installed", [True, False], ids=["with_wandb", "without_wandb"])
+    def test_calculate_metrics_single_df_matches_oracle_across_group_shapes(
+        self,
+        case_name: str,
+        wandb_installed: bool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        if wandb_installed:
+            pytest.importorskip("wandb")
+        else:
+            monkeypatch.setitem(sys.modules, "wandb", None)
+        grouped_frame, has_values = build_grouped_case(case_name)
+        profiler = RewardProfiler()
+        expected_records = build_grouped_oracle_records(grouped_frame, profiler)
+
+        def fail_on_apply_fallback(frame: pd.DataFrame) -> pd.DataFrame:
+            raise AssertionError("Vectorized calculate_metrics_single_df must not call describe_dataframe")
+
+        monkeypatch.setattr(profiler, "describe_dataframe", fail_on_apply_fallback)
+
+        with warnings.catch_warnings(record=True) as recorded_warnings:
+            warnings.simplefilter("always")
+            actual_records = profiler.calculate_metrics_single_df(grouped_frame)
+
+        assert_metric_records_match_oracle(actual_records, expected_records)
+        wandb_warnings = [
+            warning for warning in recorded_warnings if "pip install nemo-gym[wandb]" in str(warning.message)
+        ]
+        expected_warning_count = 1 if (not wandb_installed and has_values) else 0
+        assert len(wandb_warnings) == expected_warning_count, (
+            f"Expected {expected_warning_count} missing-wandb warnings, got {len(wandb_warnings)}"
+        )
+
+    def test_profile_from_data_warns_once_when_wandb_is_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setitem(sys.modules, "wandb", None)
+        rows = [_row(task_index, rollout_index) for task_index in range(3) for rollout_index in range(2)]
+        results = [
+            _result(task_index, rollout_index, reward=float(rollout_index), total_tokens=10 + rollout_index)
+            for task_index in range(3)
+            for rollout_index in range(2)
+        ]
+
+        with warnings.catch_warnings(record=True) as recorded_warnings:
+            warnings.simplefilter("always")
+            group_metrics, agent_metrics, _ = RewardProfiler().profile_from_data(rows, results)
+
+        wandb_warnings = [
+            warning for warning in recorded_warnings if "pip install nemo-gym[wandb]" in str(warning.message)
+        ]
+        assert len(wandb_warnings) == 1, f"Expected 1 missing-wandb warning, got {len(wandb_warnings)}"
+        assert len(group_metrics) == 3, f"Expected 3 group rows, got {len(group_metrics)}"
+        assert agent_metrics[0]["mean/reward"] == pytest.approx(0.5), "Agent mean reward must remain unchanged"
+        assert not any(key.startswith("histogram/") for key in group_metrics[0]), (
+            "Missing wandb must omit histogram keys"
+        )
+
+    def test_describe_dataframe_warns_once_across_columns_when_wandb_is_missing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setitem(sys.modules, "wandb", None)
+        frame = pd.DataFrame({"reward": [1.0, 2.0], "tokens": [10.0, 20.0], "score": [0.5, 0.5]})
+
+        with warnings.catch_warnings(record=True) as recorded_warnings:
+            warnings.simplefilter("always")
+            described = RewardProfiler().describe_dataframe(frame)
+
+        wandb_warnings = [
+            warning for warning in recorded_warnings if "pip install nemo-gym[wandb]" in str(warning.message)
+        ]
+        assert len(wandb_warnings) == 1, f"Expected 1 missing-wandb warning across columns, got {len(wandb_warnings)}"
+        assert described[("mean", "reward")] == pytest.approx(1.5), "describe_dataframe mean must remain accurate"
 
 
 def test_importing_reward_profile_loads_no_numpy_pandas_or_scipy() -> None:
