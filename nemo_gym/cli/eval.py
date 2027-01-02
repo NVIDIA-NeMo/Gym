@@ -439,6 +439,7 @@ def e2e_rollout_collection():  # pragma: no cover
 
     rch = RolloutCollectionHelper()
     rch._termination_requested = lambda: _terminated
+    rch._check_servers = supervisor.poll
 
     # A benchmark can plug in a custom rollout-collection procedure via the
     # ``rollout_collection_driver`` config field (a ``module.path:function``).
@@ -890,9 +891,10 @@ def _collect_and_rejudge(
     With ``require_complete``, ``run_from_config`` raises ``IncompleteEvaluationError`` when completed is below
     expected, and a masked judge failure is not completed: the pass runs first, and the rejection stands unless the
     saved run is complete afterwards, by the rule ``check_completion`` applies. Whether a rejected run is retried is
-    then read from the settled run (``_settled_rejection``). A non-strict run, a terminated run and a run stopped
+    then read from the settled run (``_settled_rejection``). A non-strict run, a terminated run, a run stopped
     because its sandbox deployment takes no creates up (``provider_create_unrecorded``: the pass cannot complete it)
-    keep the error as raised. A custom ``rollout_collection_driver`` runs neither this pass nor this check.
+    and a run stopped because a server exited (the pass needs the servers) keep the error as raised. A custom
+    ``rollout_collection_driver`` runs neither this pass nor this check.
 
     A resumed run checks the saved identity before grading saved answers again, then runs missing and retryable
     rollouts. The collector checks the identity again under its own lock after the re-judgment pass.
@@ -906,7 +908,12 @@ def _collect_and_rejudge(
     try:
         asyncio.run(rch.run_from_config(config))
     except IncompleteEvaluationError as rejected:
-        if not config.require_complete or _terminated or rejected.failure_kind == PROVIDER_CREATE_UNRECORDED:
+        if (
+            not config.require_complete
+            or _terminated
+            or rejected.server_exited
+            or rejected.failure_kind == PROVIDER_CREATE_UNRECORDED
+        ):
             raise
         if not _rejudge_saved_judge_failures(global_config_dict, output, config, complete_only=True):
             raise _settled_rejection(output, rejected) from None

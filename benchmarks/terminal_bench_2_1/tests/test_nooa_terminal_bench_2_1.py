@@ -291,6 +291,7 @@ def test_documented_cli_uses_imported_dataset_and_private_overrides(
             ]
         )
         monkeypatch.setattr(cli_eval.ServerSupervisor, "start", lambda *_: None)
+        monkeypatch.setattr(cli_eval.ServerSupervisor, "poll", lambda *_: None)
         monkeypatch.setattr(cli_eval.ServerSupervisor, "shutdown", lambda *_: None)
         monkeypatch.setattr(cli_eval, "_interrupt_on_sigterm", lambda: None)
         monkeypatch.setattr(cli_eval, "_health_check_collected_rollouts", lambda *_: None)

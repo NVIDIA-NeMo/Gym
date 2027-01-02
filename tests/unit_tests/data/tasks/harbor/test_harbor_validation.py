@@ -442,6 +442,7 @@ def oracle_collection(monkeypatch, validation_cli):
         return SimpleNamespace(global_config_dict=global_config.get_global_config_dict())
 
     monkeypatch.setattr(ServerSupervisor, "start", lambda *args: None)
+    monkeypatch.setattr(ServerSupervisor, "poll", lambda *args: None)
     monkeypatch.setattr(ServerSupervisor, "shutdown", lambda *args: None)
     # Resume checks the deployment synchronously before the collector starts its event loop.
     monkeypatch.setattr(ServerClient, "load_from_global_config", server_client)

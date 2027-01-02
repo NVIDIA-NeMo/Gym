@@ -133,9 +133,9 @@ _INSTALL_LOG = (
 
 _DRIVER_FAILURE_STOPS = {
     "provider_credentials_rejected": (
-        "Previous job 100 ended FAILED: provider_credentials_rejected: the provider refused the "
-        "credentials; the chain does not retry it; fix the credentials, then continue with gym eval resubmit "
-        "--recover"
+        "Previous job 100 ended FAILED: provider_credentials_rejected: the provider refused the account; "
+        "the chain does not retry it; fix the provider account (its key or its credits), then continue with "
+        "gym eval resubmit --recover"
     ),
     "provider_quota_exhausted": (
         "Previous job 100 ended FAILED: provider_quota_exhausted: the grading provider's quota is exhausted; the "

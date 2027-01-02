@@ -49,6 +49,7 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
     TaskId,
 )
+from nemo_gym.core.failure_kinds import CREDENTIALS_REJECTED_EXIT_CODE
 from nemo_gym.sandbox import (
     AsyncSandbox,
     SandboxSpec,
@@ -523,22 +524,28 @@ def _is_content_refusal(body: str) -> bool:
 
 
 def _check_auth_failure(provider: str, status: int, body: str) -> None:
-    """A 401/403: raise SearchProviderRefusal for a content refusal, otherwise abort as a bad key."""
+    """A status that refuses the account: raise SearchProviderRefusal for a content refusal, otherwise abort."""
     if status == 403 and _is_content_refusal(body):
         print(f"[browsecomp][tool_fail][{provider}_refused] HTTP {status}: {body[:300]}", flush=True)
         raise SearchProviderRefusal(f"{provider} refused this request: {body[:200]}")
-    _abort_on_invalid_api_key(provider, status, body)
+    _abort_on_rejected_account(provider, status, body)
 
 
-def _abort_on_invalid_api_key(provider: str, status: int, body: str) -> None:
-    """A 401, or a 403 that is not a content refusal, means the API key is bad: every search in
-    the run would silently degrade, so kill the benchmark instead of producing a garbage score."""
+def _abort_on_rejected_account(provider: str, status: int, body: str) -> None:
+    """A 401, or a 403 that is not a content refusal, means the API key is bad. Exa's 402 and Tavily's 432 and 433
+    mean the account has no credits left or is over its limit. Every search in the run would silently degrade, so
+    exit with the code that makes the run stop instead of producing a garbage score."""
+    tag, problem = (
+        ("payment_required", "account is out of credits or over its limit")
+        if status in (402, 432, 433)
+        else ("invalid_api_key", "API key rejected")
+    )
     print(
-        f"[browsecomp][fatal][{provider}_invalid_api_key] HTTP {status}: search-provider API key "
-        f"rejected — aborting benchmark. body={body[:300]}",
+        f"[browsecomp][fatal][{provider}_{tag}] HTTP {status}: search-provider {problem} "
+        f"— aborting benchmark. body={body[:300]}",
         flush=True,
     )
-    os._exit(1)
+    os._exit(CREDENTIALS_REJECTED_EXIT_CODE)
 
 
 class TavilySearchAIOHTTPClientResponse(BaseModel):
@@ -578,7 +585,7 @@ class TavilySearchAIOHTTPClient(BaseModel):
             tries += 1
             response = await request(**request_kwargs)
 
-            if response.status in (401, 403):
+            if response.status in (401, 403, 432, 433):
                 _check_auth_failure("tavily", response.status, (await response.content.read()).decode())
 
             if response.status in RETRY_ERROR_CODES:
@@ -659,7 +666,7 @@ class ExaAIOHTTPClient(BaseModel):
             tries += 1
             response = await request(**request_kwargs)
 
-            if response.status in (401, 403):
+            if response.status in (401, 402, 403):
                 _check_auth_failure("exa", response.status, (await response.content.read()).decode())
 
             if response.status in RETRY_ERROR_CODES:
@@ -677,6 +684,16 @@ class ExaAIOHTTPClient(BaseModel):
                 )
                 await sleep(_PROVIDER_RETRY_SLEEP_S)
                 continue
+
+            if response.status >= 400:
+                # Exa's error body is JSON without "results", so returning it would read as a search that found nothing.
+                content = await response.content.read()
+                print(
+                    f"[browsecomp][tool_fail][exa_error] endpoint={endpoint} status={response.status} "
+                    f"body={content.decode()[:300]}",
+                    flush=True,
+                )
+                await raise_for_status(response, content)
 
             data = await response.json()
             if self.debug:

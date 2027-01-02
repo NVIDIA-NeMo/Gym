@@ -1824,6 +1824,8 @@ class IncompleteEvaluationError(RuntimeError):
     """Saved partial results are valid, but the evaluation still has unfinished work."""
 
     exit_code = 75
+    # Whether a Gym server exited, so nothing can be graded until the next run starts the servers again.
+    server_exited = False
 
     def __init__(
         self, message: str, *, retryable: bool = True, made_progress: bool = True, failure_kind: str | None = None

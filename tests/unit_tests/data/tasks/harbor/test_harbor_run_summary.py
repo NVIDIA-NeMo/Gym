@@ -692,6 +692,7 @@ def test_fresh_start_that_dies_before_the_collector_clears_its_outputs_reports_n
 
     # A fresh start that reaches the collector: it clears and rewrites the files, which are then this run's.
     monkeypatch.setattr(ServerSupervisor, "start", lambda *args: None)
+    monkeypatch.setattr(ServerSupervisor, "poll", lambda *args: None)
     monkeypatch.setattr(global_config, "_GLOBAL_CONFIG_DICT", None)
     validation_cli("+disable_aggregation=true", "+resume_from_cache=false")
     assert len(oracle_collection.dispatched) == 2
