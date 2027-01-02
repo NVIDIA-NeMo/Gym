@@ -1,0 +1,13 @@
+policy_model:
+  responses_api_models:
+    audio_transcription_model:
+      entrypoint: app.py
+      base_url: ${policy_base_url}
+      api_key: ${policy_api_key}
+      model: ${policy_model_name}
+      default_language: null
+      audio_root: null
+      num_concurrent_requests: 32
+      request_timeout_s: 600
+      collapse_whitespace: true
+      stream_for_usage: true

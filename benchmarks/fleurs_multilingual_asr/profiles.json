@@ -1,0 +1,13 @@
+{
+  "defaults": {
+    "prompt_override": null,
+    "request": "greedy",
+    "skills": {
+      "EVAL_ARGS": "++eval_type=audio ++eval_config.normalization_mode=multilingual",
+      "METRICS_TYPE": "audio"
+    }
+  },
+  "profiles": {
+    "fleurs-multilingual-asr": {}
+  }
+}

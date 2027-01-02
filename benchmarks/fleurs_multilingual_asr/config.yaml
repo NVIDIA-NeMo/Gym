@@ -1,0 +1,32 @@
+config_paths:
+- resources_servers/audio_eval/configs/audio_eval.yaml
+
+fleurs_multilingual_asr_resources_server:
+  _inherit_from: audio_eval
+  resources_servers:
+    audio_eval:
+      profile_contracts: benchmarks/fleurs_multilingual_asr/profiles.json
+
+fleurs_multilingual_asr_simple_agent:
+  _inherit_from: audio_eval_simple_agent
+  responses_api_agents:
+    simple_agent:
+      resources_server:
+        name: fleurs_multilingual_asr_resources_server
+      datasets:
+      - name: fleurs_multilingual_asr
+        type: benchmark
+        taskset: fleurs_multilingual_asr
+        jsonl_fpath: benchmarks/fleurs_multilingual_asr/data/fleurs_multilingual_asr_benchmark.jsonl
+        prepare_script: benchmarks/fleurs_multilingual_asr/prepare.py
+        license: Creative Commons Attribution 4.0 International
+
+fleurs_multilingual_asr_environment_server:
+  _inherit_from: audio_eval_environment_server
+  environment_servers:
+    single_agent_turn_legacy:
+      agent_server:
+        name: fleurs_multilingual_asr_simple_agent
+      resources_server:
+        type: resources_servers
+        name: fleurs_multilingual_asr_resources_server

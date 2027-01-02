@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[project]
+name = "gym-responses-api-models-local-nemo-asr-model"
+version = "0.0.0"
+requires-python = ">=3.13.14"
+dependencies = [
+    "nemo-gym[dev]",
+    # NeMo main, as the Nemotron 3.5 ASR Streaming model card asks, at the commit this server was validated with
+    # (2026-12-16): identical transcripts to NeMo's speech_to_text_cache_aware_streaming_infer.py.
+    "nemo_toolkit[asr] @ git+https://github.com/NVIDIA-NeMo/NeMo@a6ad2e07411695f6bf8fb17522b8cf55288c36cd",
+    # torch 2.16 removed torch.jit.script, which this NeMo commit uses; 2.15.0 is the version validated.
+    "torch==2.15.0",
+]
+
+[tool.uv]
+package = false
+# A CUDA GPU server: resolve for CPython on Linux only. NeMo's own sources route torch to the PyTorch CPU index
+# elsewhere, and PyTorch publishes no PyPy wheels.
+environments = ["sys_platform == 'linux' and platform_python_implementation == 'CPython'"]
+constraint-dependencies = [
+    "grpcio>=1.84.1,!=1.85.0rc1",
+    "certifi>=2026.10.19",
+    "msgpack>=1.2.1",
+    "pyarrow>=25.0.1",
+    "transformers>=5.17.0",
+]
+override-dependencies = [
+    "spacy>=3.8.13",
+    "wcwidth; sys_platform == 'never'",
+    "opencv-python-headless; sys_platform == 'never'",
+    "pynvvideocodec; sys_platform == 'never'",
+    "torchcodec; sys_platform == 'never'",
+    "torchvision; sys_platform == 'never'",
+    "torchaudio; sys_platform == 'never'",
+    "pycountry; sys_platform == 'never'",
+    "gprof2dot; sys_platform == 'never'",
+    "pathspec; sys_platform == 'never'",
+    # Component exceptions (scripts/component-lock-policy.json): nemo_toolkit[asr] pins hydra-core<1.4 and
+    # omegaconf<2.4, while Gym requires hydra-core>=1.4.0rc3 (security fix) and omegaconf>=2.4.1rc2. Gym's versions
+    # win; NeMo uses them to read the checkpoint's config.
+    "hydra-core>=1.4.0rc3",
+    "omegaconf>=2.4.1rc2",
+]
+exclude-dependencies = [
+    "orjson",
+    "fasttext-wheel",
+    "alembic",
+    "blinker",
+    "flask",
+    "flask-cors",
+    "graphene",
+    "graphql-core",
+    "graphql-relay",
+    "gunicorn",
+    "huey",
+    "prettytable",
+    "skops",
+    "sqlalchemy",
+    "werkzeug",
+    "waitress",
+    "diskcache",
+]
+required-version = ">=0.13.4"
+
+[tool.uv.sources]
+"nemo-gym" = { path = "../..", editable = true }
+
+[tool.uv.sources.nemo-lens]
+git = "https://github.com/NVIDIA-NeMo/Lens.git"
+rev = "4d045c03186b90afdc815db46b671f6a21bc7e98"
+[project.optional-dependencies]
+telemetry = ["nemo-gym[telemetry]"]
+
+[tool.uv.workspace]
+members = []

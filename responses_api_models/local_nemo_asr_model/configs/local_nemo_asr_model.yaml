@@ -1,0 +1,39 @@
+# Local NeMo cache-aware streaming ASR deployment on one GPU (the first visible one; set CUDA_VISIBLE_DEVICES to choose). Serves the model passed via `--model`
+# (i.e. `policy_model_name`): a Hugging Face model id or URL, a local .nemo file, or a folder holding one .nemo file.
+#
+# Example:
+#   gym eval run --benchmark fleurs_multilingual_asr --model-type local_nemo_asr_model \
+#       --model nvidia/nemotron-3.5-asr-streaming-0.6b
+policy_model:
+  responses_api_models:
+    local_nemo_asr_model:
+      entrypoint: app.py
+      model: ${policy_model_name}
+      # Hugging Face revision (branch, tag or commit); null = main.
+      model_revision: null
+      # Hugging Face home for the download; null = $HF_HOME (Gym sets it to <Gym>/cache/huggingface unless you set it).
+      hf_home: null
+
+      # Streaming inference, as NeMo's speech_to_text_cache_aware_streaming_infer.py runs it.
+      # [left, right] attention context in encoder frames; [56, 3] = 320 ms chunks. null = the model's default.
+      att_context_size: [56, 3]
+      amp: true
+      amp_dtype: float16
+      strip_lang_tags: true
+      matmul_precision: high
+
+      # Server-side batching: up to max_batch_size clips of one language per batch.
+      max_batch_size: 128
+      max_wait_ms: 50
+
+      # Client side (audio_transcription_model). Keep num_concurrent_requests above max_batch_size so batches fill.
+      default_language: null
+      audio_root: null
+      num_concurrent_requests: 256
+      request_timeout_s: 600
+      collapse_whitespace: true
+      stream_for_usage: true
+
+      # null waits for as long as the server process is running (the first run downloads the checkpoint).
+      server_ready_timeout_seconds: null
+      debug: false

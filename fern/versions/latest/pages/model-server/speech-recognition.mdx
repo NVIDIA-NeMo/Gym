@@ -1,0 +1,56 @@
+---
+title: "Speech Recognition Models"
+description: "Evaluate transcription-only ASR models through /v1/audio/transcriptions"
+position: 10
+---
+
+Audio LLMs take audio inside a chat request and are served with [vLLM](/model-server/vllm). Transcription-only speech recognition (ASR) models, such as RNN-T or CTC models, have no chat endpoint: they take an audio file and return its transcript. Two model servers cover them. Both send each row's audio (`metadata.audio_path` or `metadata.audio_data`) and language (`metadata.language`) to an OpenAI-style `POST /v1/audio/transcriptions` endpoint and return the transcript as the assistant message, so the `audio_eval` resources server scores them like any other model.
+
+| Model server | Use it when |
+| --- | --- |
+| `audio_transcription_model` | You already run a transcription endpoint, such as `vllm serve` of an ASR model, a Whisper server, or a hosted transcription API. |
+| `local_nemo_asr_model` | You want Gym to launch a NeMo cache-aware streaming ASR checkpoint, such as Nemotron 3.5 ASR Streaming, on a local GPU. |
+
+The text prompt of a row is not sent: transcription endpoints take no instruction.
+
+## Gym-managed NeMo ASR models
+
+`local_nemo_asr_model` needs only the model. Gym builds its environment (NeMo included) from `responses_api_models/local_nemo_asr_model/uv.lock`, downloads the `.nemo` checkpoint from the Hugging Face Hub on first use, starts the NeMo server as a child process on the first visible GPU, and stops it with the run. It needs no Ray and no separate NeMo install.
+
+```bash
+gym eval prepare --benchmark fleurs_multilingual_asr
+gym eval run --benchmark fleurs_multilingual_asr --model-type local_nemo_asr_model \
+    --model nvidia/nemotron-3.5-asr-streaming-0.6b \
+    --split benchmark --num-repeats 1 --output results/fleurs_multilingual_asr/rollouts.jsonl
+```
+
+`--model` takes a Hugging Face model id or URL, a local `.nemo` file, or a local folder that holds one `.nemo` file. Inference repeats NeMo's `speech_to_text_cache_aware_streaming_infer.py`: each clip is streamed chunk by chunk with encoder caches, the row's language selects the model's language prompt, and clips of one language are batched together.
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `att_context_size` | `[56, 3]` | Left and right attention context in encoder frames (`[56, 3]` is 320 ms chunks); `null` uses the model's default |
+| `model_revision` | `null` | Hugging Face branch, tag, or commit |
+| `max_batch_size` | `128` | Clips per batch; a batch holds one language |
+| `num_concurrent_requests` | `256` | Requests in flight; keep it above `max_batch_size` so batches fill |
+| `amp`, `amp_dtype` | `true`, `float16` | Autocast, as NeMo's reference decode runs |
+| `base_url` | `null` | Use an already running server instead of launching one |
+
+Override a setting on the command line, for example `++policy_model.responses_api_models.local_nemo_asr_model.att_context_size=[56,13]`. Choose the GPU with `CUDA_VISIBLE_DEVICES`. The environment is locked for Linux.
+
+<Note>
+Batches form from the requests in flight, so their composition differs from run to run. Under fp16 autocast, padding then changes a few transcripts: about ±0.03 WER for a language between runs of the same model. With NeMo's batching, the transcripts are identical to NeMo's reference script.
+</Note>
+
+## Transcription endpoints you run
+
+Point `audio_transcription_model` at the endpoint:
+
+```bash
+gym eval run --benchmark fleurs_multilingual_asr --model-type audio_transcription_model \
+    --model-url http://localhost:8000/v1 --model my-asr --model-api-key dummy \
+    --split benchmark --num-repeats 1 --output results/fleurs_multilingual_asr/rollouts.jsonl
+```
+
+It requests the streamed response form by default (`stream_for_usage: true`), because vLLM reports token usage only there and Gym's rollout health checks read it. Set `default_language` for rows without `metadata.language`.
+
+The full settings of both model servers are in their READMEs: `responses_api_models/audio_transcription_model/README.md` and `responses_api_models/local_nemo_asr_model/README.md`.
