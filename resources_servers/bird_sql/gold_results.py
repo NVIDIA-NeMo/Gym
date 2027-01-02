@@ -51,8 +51,10 @@ def gold_result_path(gold_results_dir: str, db_id: str, gold_sql: str) -> str:
     return f"{gold_results_dir.rstrip('/')}/{db_id}/{digest}.json"
 
 
-def _encode_value(value: Any) -> Any:
+def _encode_value(value: Any, *, prediction: bool = False) -> Any:
     # bool is an int subclass, and SQLite never returns one: storing it as a number would change its type.
+    if prediction and type(value) is bool:
+        return value
     if value is None or type(value) in (int, str):
         return value
     if type(value) is float:
@@ -75,6 +77,13 @@ def _decode_value(value: Any) -> Any:
 def encode_rows(rows: list[ResultRow]) -> str:
     """The rows as JSON text. Raises ``TypeError`` for a value that cannot be stored exactly."""
     return json.dumps({"rows": [[_encode_value(value) for value in row] for row in rows]}, allow_nan=False)
+
+
+def encode_prediction_rows(rows: list[ResultRow]) -> str:
+    """Encode normalized Spark predictions, including booleans, without widening SQLite gold storage."""
+    return json.dumps(
+        {"rows": [[_encode_value(value, prediction=True) for value in row] for row in rows]}, allow_nan=False
+    )
 
 
 def decode_rows(text: str) -> list[ResultRow]:

@@ -15,6 +15,7 @@ scoring it zero. A query that fails or times out comes back as a normal result.
 """
 
 import functools
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -53,6 +54,16 @@ _ENGINE_START_S = {"sqlite": 0, "postgres": 120, "spark": 240, "mysql": 180}
 Dialect = Literal["sqlite", "postgres", "spark", "mysql"]
 
 ErrorTag = Literal["gold_sql_error", "gold_sql_timeout", "pred_sql_error", "pred_sql_timeout", "database_missing"]
+
+
+def validate_sandbox_provider(provider: Mapping[str, Any] | SandboxProvider, dialect: Dialect) -> None:
+    """Reject a local Spark grader that cannot launch the isolated, unprivileged prediction worker."""
+    local = "local" in provider if isinstance(provider, Mapping) else provider.name == "local"
+    if dialect == "spark" and local and os.geteuid() != 0:
+        raise ValueError(
+            "dialect spark with the local provider needs a root grader to isolate its prediction worker; "
+            "use a container provider with a root grader"
+        )
 
 
 class _RunnerResult(BaseModel):
@@ -116,6 +127,7 @@ async def execute_and_compare_in_sandbox(
     ``gold_result_path`` is where the sandbox would hold the gold query's stored result
     (``gold_results.gold_result_path``). If that file exists the gold query is not run; if not, it runs as usual.
     """
+    validate_sandbox_provider(provider, dialect)
     request: dict[str, Any] = {
         "dialect": dialect,
         "db_path": db_path,
