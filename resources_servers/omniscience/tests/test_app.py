@@ -19,7 +19,7 @@ import pytest
 from pytest import approx, fixture
 
 from nemo_gym.client import ServerClient
-from nemo_gym.config import ModelServerRef
+from nemo_gym.config import AggregateMetricsRequest, ModelServerRef
 from nemo_gym.core import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -217,6 +217,55 @@ class TestOmniscienceServer:
             tool_choice="none",
             tools=[],
         ).model_dump()
+
+    @pytest.mark.parametrize(
+        ("second_task_indices", "masked_index", "expected_by_repeat", "expected_full_run"),
+        [
+            # The full run weights tasks equally, so after a gap it is not the mean of the repeats.
+            pytest.param((0, 1, 2), 1, [0, 100, 0], 100 / 6, id="masked"),
+            pytest.param((0, 2), None, [0, 100, 0], 100 / 6, id="missing"),
+            pytest.param((2, 1, 0), None, [0, 0, 0], 0, id="reordered"),
+        ],
+    )
+    async def test_omni_index_groups_rollouts_by_repeat(
+        self,
+        config: OmniscienceConfig,
+        second_task_indices: tuple[int, ...],
+        masked_index: int | None,
+        expected_by_repeat: list[int],
+        expected_full_run: float,
+    ) -> None:
+        server = OmniscienceServer(config=config, server_client=MagicMock(spec=ServerClient))
+        verdicts = (("correct", "correct", "incorrect"), ("incorrect", "incorrect", "correct"))
+        rows = [
+            {
+                "_ng_task_index": task,
+                "_ng_rollout_index": repeat,
+                "verdict": verdicts[task][repeat],
+                "reward": float(verdicts[task][repeat] == "correct"),
+                "mask_sample": task == 1 and repeat == masked_index,
+            }
+            for task, indices in enumerate(((1, 0, 2), second_task_indices))
+            for repeat in indices
+        ]
+        result = await server.aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))
+        assert result.agent_metrics["per_sample_aggregate"]["judge_omni_index"] == expected_by_repeat
+        assert result.key_metrics["pass@1[avg-of-3]/judge_omni_index"] == approx(expected_full_run)
+
+    async def test_omni_index_leaves_out_a_repeat_without_scored_rollouts(self, config: OmniscienceConfig) -> None:
+        server = OmniscienceServer(config=config, server_client=MagicMock(spec=ServerClient))
+        rows = [
+            {
+                "_ng_task_index": 0,
+                "_ng_rollout_index": repeat,
+                "verdict": verdict,
+                "reward": float(verdict == "correct"),
+                "mask_sample": repeat == 1,
+            }
+            for repeat, verdict in enumerate(("correct", "correct", "incorrect"))
+        ]
+        result = await server.aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))
+        assert result.agent_metrics["per_sample_aggregate"]["judge_omni_index"] == [100, -100]
 
     async def test_verify_correct(self, config: OmniscienceConfig) -> None:
         server_mock = MagicMock(spec=ServerClient)
@@ -838,7 +887,11 @@ def test_compute_metrics_index_and_hallucination_rate() -> None:
     # NeMo Skills OmniMetrics: index = 100 * (correct - incorrect) / n; hallucination = 100 * incorrect / not correct.
     assert metrics["pass@1[avg-of-4]/judge_correct"] == approx(100 * 2 / 8)
     assert metrics["pass@1[avg-of-4]/judge_omni_index"] == approx(100 * (2 - 3) / 8)
+    assert metrics["per_sample_aggregate"]["judge_correct"] == [50, 0, 50, 0]
+    assert metrics["per_sample_aggregate"]["judge_omni_index"] == [0, -100, 50, 0]
     assert metrics["pass@1[avg-of-4]/judge_omni_hallucination"] == approx(100 * 3 / 6)
     key_metrics = server.get_key_metrics(metrics)
     for name in ("judge_omni_index", "judge_correct", "judge_omni_hallucination"):
         assert f"pass@1[avg-of-4]/{name}" in key_metrics
+
+    assert server.compute_metrics([]) == {}

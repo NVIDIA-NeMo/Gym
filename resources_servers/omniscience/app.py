@@ -32,6 +32,7 @@ https://huggingface.co/datasets/ArtificialAnalysis/AA-Omniscience-Public-v1.1
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from pathlib import Path
 from typing import List, Optional, Union
 
@@ -39,7 +40,7 @@ import yaml
 from fastapi import FastAPI
 from pydantic import ConfigDict, Field
 
-from nemo_gym.config import ModelServerRef
+from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, ModelServerRef
 from nemo_gym.core import (
     NeMoGymChatCompletion,
     NeMoGymChatCompletionCreateParamsNonStreaming,
@@ -288,11 +289,23 @@ class OmniscienceServer(SimpleResourcesServer):
 
     def compute_metrics(self, tasks: List[List[dict]]) -> dict:
         """Compute omniscience metrics: pass@k, omni_index, hallucination rate."""
-        metrics, _, _, _ = compute_pass_majority_metrics(
+        metrics, task_scores, _, _ = compute_pass_majority_metrics(
             tasks,
             score_fn=self._omni_score_fn,
             answer_key="extracted_answer",
         )
+
+        # Masked or missing rollouts can leave gaps in a task's repeat indices.
+        scores_by_repeat: dict[int, list[float]] = defaultdict(list)
+        for task, scores in zip(tasks, task_scores, strict=True):
+            for rollout, score in zip(task, scores, strict=True):
+                repeat = rollout.get(ROLLOUT_INDEX_KEY_NAME, 0)
+                # judge_incorrect is already negative.
+                scores_by_repeat[repeat].append(score["judge_correct"] + score["judge_incorrect"])
+        if scores_by_repeat:
+            metrics["per_sample_aggregate"]["judge_omni_index"] = [
+                100 * sum(values) / len(values) for _, values in sorted(scores_by_repeat.items())
+            ]
 
         # Compute derived omniscience metrics for each aggregation level
         for prefix in list(metrics.keys()):
