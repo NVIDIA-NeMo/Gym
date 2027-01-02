@@ -127,6 +127,11 @@ def output_fpath_for(
 _QUOTED_TABLE_HEADING = re.compile(r"^- `[^`]+`\.`([^`]+)`:$", re.MULTILINE)
 
 
+def _task_id(version: str, question_id: int) -> str:
+    # Mini-Dev 2026 renumbered its questions independently of full dev.
+    return f"{version}:{question_id}" if version == "minidev_20261028" else str(question_id)
+
+
 def is_prepared_data_current(fpath: Path) -> bool:
     """Whether a cached prepared file can be reused (``gym eval prepare +use_cached_prepared_benchmarks=true``).
 
@@ -137,13 +142,21 @@ def is_prepared_data_current(fpath: Path) -> bool:
     fpath = Path(fpath)
     if not fpath.is_file():
         return False
-    if "_spark_" not in fpath.name:
+    spark = "_spark_" in fpath.name
+    if not spark and "minidev_20261028" not in fpath.name:
         return True
     with fpath.open() as f_in:
         for line in f_in:
             if not line.strip():
                 continue
-            for table in _QUOTED_TABLE_HEADING.findall(json.loads(line).get("sql_context", "")):
+            row = json.loads(line)
+            if row.get("bird_version") == "minidev_20261028" and row.get("task_id") != _task_id(
+                row["bird_version"], row["question_id"]
+            ):
+                return False
+            if not spark:
+                continue
+            for table in _QUOTED_TABLE_HEADING.findall(row.get("sql_context", "")):
                 if not re.fullmatch(
                     r"\w+", table
                 ):  # == spark_table_name(table) != table, without importing pyspark deps
@@ -387,7 +400,7 @@ def prepare(
                 question = entry["question"]
             assert question, f"Entry {i} (db_id={db_id!r}) has no question"
             row = {
-                "task_id": str(entry["question_id"]),
+                "task_id": _task_id(version, entry["question_id"]),
                 "question": question,
                 "gt_sql": entry["SQL"],
                 "sql_context": db_handles[db_id].sql_context_for_question(question),
@@ -419,7 +432,7 @@ def _write_schema_only(
         for i, entry in enumerate(entries):
             evidence = (entry.get("evidence") or "").strip() if include_evidence else ""
             row = {
-                "task_id": str(entry["question_id"]),
+                "task_id": _task_id(version, entry["question_id"]),
                 "question": entry["question"],
                 "evidence_section": f"\n\n### Evidence\n{evidence}" if evidence else "",
                 "gt_sql": entry["SQL"],
