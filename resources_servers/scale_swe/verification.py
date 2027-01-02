@@ -46,6 +46,9 @@ PASSED = "PASSED"
 
 _STATUS_WORDS = ("PASSED", "FAILED", "ERROR", "XFAIL", "XPASS")
 
+# A repo whose pytest config forces color wraps the status word, and part of the id, in these.
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
 
 def extract_statuses(log: str, target_ids: Iterable[str]) -> dict[str, str]:
     """Map each of ``target_ids`` to its pytest status, read from a ``-rA`` short summary.
@@ -73,7 +76,7 @@ def extract_statuses(log: str, target_ids: Iterable[str]) -> dict[str, str]:
     """
     ids_by_length = sorted(set(target_ids), key=len, reverse=True)
     statuses: dict[str, str] = {}
-    for line in log.splitlines():
+    for line in _ANSI.sub("", log).splitlines():
         for status in _STATUS_WORDS:
             prefix = status + " "
             if not line.startswith(prefix):
