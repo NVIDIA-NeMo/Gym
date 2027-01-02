@@ -44,6 +44,13 @@ lists the task settings NeMo Gym supports.
 - For the agent run, a model endpoint that serves the OpenAI API and that the machine running `gym` can reach.
   Sandboxes must reach that machine, because some harnesses call Gym's Model Server from inside them.
 
+## Hello World example
+
+The checked-in [Hello World task](https://github.com/NVIDIA-NeMo/Gym/tree/main/environments/hello_world) is a complete
+example to inspect before writing your own. It asks the agent to create `/workspace/hello-gym.txt` containing
+`Hello from NeMo Gym!`. Its [verifier](https://github.com/NVIDIA-NeMo/Gym/blob/main/environments/hello_world/tests/test.sh)
+awards reward `1` for that exact text, with or without a final newline, and `0` otherwise.
+
 ## Scaffold a dataset
 
 ```bash
