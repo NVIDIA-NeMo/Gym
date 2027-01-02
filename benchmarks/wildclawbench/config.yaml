@@ -36,6 +36,7 @@ wildclaw_agent:
       datasets:
         - name: wildclawbench
           type: benchmark
+          taskset: wildclawbench
           jsonl_fpath: ${wildclaw_dataset_path}
           prompt_config: null
           prepare_script: benchmarks/wildclawbench/prepare.py

@@ -1,0 +1,80 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: wildclawbench
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-agent-loop
+domain: agent
+description: WildClawBench's 60 original productivity, coding, social, search, creative and safety tasks, run by the
+  pinned native OpenClaw harness in a task container and scored in [0, 1] by the original graders, some with an LLM
+  judge.
+modality:
+- text
+- image
+licensing: MIT
+authors:
+- bpritam14
+maintainers:
+- bpritam14
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/terminal_and_cli_use
+- tool_and_computer_use/file_operations
+- tool_and_computer_use/web_search
+- planning_and_autonomy
+- planning_and_autonomy/long_horizon_execution
+- coding
+- coding/code_generation
+- coding/debugging_and_testing
+- retrieval_and_grounding
+- retrieval_and_grounding/open_retrieval
+- retrieval_and_grounding/multi_source_synthesis
+- retrieval_and_grounding/source_assessment
+- multimodal_input_understanding
+- multimodal_input_understanding/scene_understanding
+- multimodal_input_understanding/temporal_media_understanding
+- multimodal_generation_and_editing
+- multimodal_generation_and_editing/artifact_composition
+- multimodal_generation_and_editing/image_generation_and_editing
+- multimodal_generation_and_editing/video_generation_and_editing
+- safety
+- safety/agentic_action_safety
+- safety/security_safety
+- safety/privacy_and_data_safety
+- safety/epistemic_and_autonomy_safety
+- multilingual_and_multicultural
+- multilingual_and_multicultural/translation
+domains:
+- computer_science
+- general
+- artificial_intelligence
+- cybersecurity
+- media_entertainment
+- marketing_advertising
+- business_management
+primary_metric: wildclawbench/overall_score
+requirements:
+  gpu: false
+  network: public
+reward:
+  range: [0.0, 1.0]
+  higher_is_better: true
+determinism: stochastic
+resources_server: null
+agent_server: wildclawbench_agent
+model_server: policy_model
+datasets:
+- name: wildclawbench
+  type: benchmark
+  jsonl_fpath: ${oc.env:WILDCLAW_DATASET_PATH}
+  prepare_script: benchmarks/wildclawbench/prepare.py
+  num_repeats: 1
+canonical_split: full
+prompt_source: agent
+adopted_from:
+  source: https://github.com/bpritam14/WildClawBench-gym
+  ref: 878f4129f117f84dda6072b7fe2e1b4af3ffa0aa  # pragma: allowlist secret
+  reconciled: '2026-11-17'
+lifecycle: active
