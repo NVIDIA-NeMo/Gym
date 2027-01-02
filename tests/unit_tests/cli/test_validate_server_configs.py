@@ -238,10 +238,10 @@ def test_the_osworld_transport_version_resolves_to_an_int_under_any_oc_env(
     else:
         monkeypatch.setenv("OSWORLD_EXACT_TRACE_TRANSPORT_VERSION", variable)
     stand_in = lambda key, default="stand-in": __import__("os").environ.get(key, default)  # noqa: E731
-    OmegaConf.register_new_resolver("oc.env", oc_env if resolver == "built-in" else stand_in, replace=True)
+    OmegaConf.register_resolver("oc.env", oc_env if resolver == "built-in" else stand_in, replace=True)
     try:
         value = OmegaConf.create({"version": _osworld_transport_version_line()}).version
     finally:
-        OmegaConf.register_new_resolver("oc.env", oc_env, replace=True)
+        OmegaConf.register_resolver("oc.env", oc_env, replace=True)
 
     assert value == expected and type(value) is int
