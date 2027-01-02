@@ -326,6 +326,8 @@ def test_slurm_export_runs_gym_export_on_the_login_host_with_the_saved_settings(
         assert not (tmp_path / "args").exists()
         return
     assert entrypoints[0]["ref"] == "a" * 40 and entrypoints[0]["extras"] == ("mlflow",)
+    # It runs on the login host, where the uv in the account's home belongs to everything that runs there.
+    assert entrypoints[0]["private_uv"]
     args = (tmp_path / "args").read_text().splitlines()
     # Only the run's MLflow settings reach the export; the rest of the run config is the driver's.
     assert args == [

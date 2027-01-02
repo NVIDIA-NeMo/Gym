@@ -353,7 +353,9 @@ _DECLARED_EXTRAS_FILTER = (
 # and `uv sync`, with an error that never reaches the reader's report. The requirement is only known after the
 # checkout, so a private copy of the caller's uv is checked then: one that is too old is replaced by a fresh private
 # install (the one used when no uv runs at all), and the read fails with both versions named only when that install
-# cannot meet the requirement either. Run inside the checkout, with the private uv first on PATH.
+# cannot meet the requirement either. A newer uv can refuse the checkout's lock file (0.13.10 and later refuse some), so
+# a copy that does is replaced as well. Run inside the checkout, with the private uv first on PATH.
+_PRIVATE_UV_INSTALL = 'curl -LsSf https://astral.sh/uv/0.13.8/install.sh | env UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin" sh || true; hash -r; '
 _UV_VERSION_CHECK = (
     "_gym_uv_old() { "
     "_gym_uv_req=\"$(sed -n 's/^required-version *= *\"\\(>=\\)\\{0,1\\} *\\([0-9][0-9.]*\\).*/\\2/p' "
@@ -361,11 +363,13 @@ _UV_VERSION_CHECK = (
     "_gym_uv_have=\"$(uv --version | awk '{print $2}')\"; "
     '[ -n "$_gym_uv_req" ] && '
     '[ "$(printf \'%s\\n%s\\n\' "$_gym_uv_req" "$_gym_uv_have" | sort -V | head -n 1)" != "$_gym_uv_req" ]; }; '
-    "if _gym_uv_old; then "
-    'curl -LsSf https://astral.sh/uv/0.13.8/install.sh | env UV_UNMANAGED_INSTALL="$GYM_SRC/uv-bin" sh || true; hash -r; '
+    f"if _gym_uv_old; then {_PRIVATE_UV_INSTALL}"
     "if _gym_uv_old; then "
     'echo "gym: uv $_gym_uv_have is older than the $_gym_uv_req this Gym checkout requires '
-    "(required-version in pyproject.toml); update it with 'uv self update'\" >&2; exit 1; fi; fi"
+    "(required-version in pyproject.toml); update it with 'uv self update'\" >&2; exit 1; fi; "
+    "elif [ -f uv.lock ] && ! uv lock --check >/dev/null 2>&1; then "
+    'echo "gym: uv $_gym_uv_have refuses the uv.lock of this Gym checkout, installing uv 0.13.8 for it" >&2; '
+    f"{_PRIVATE_UV_INSTALL}fi"
 )
 
 
