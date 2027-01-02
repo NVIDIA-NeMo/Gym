@@ -21,6 +21,8 @@ import os
 import re
 from copy import deepcopy
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Lock
 from time import monotonic, time, time_ns
 from typing import Any, Awaitable, Callable, ClassVar, Dict, List, Literal, Optional, Union, get_args
@@ -72,6 +74,7 @@ from nemo_gym.models import (
     note_generation_backend,
     note_generation_request,
     pop_dynamo_call_result,
+    reconstruct_upstream_chat_completion,
     split_dynamo_capture_refusal,
     split_responses_input_output_items,  # noqa: F401
     start_model_execution,
@@ -967,6 +970,11 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # Total time limit for each HTTP attempt to the engine, not for the whole call; None means no limit.
     # A timed-out attempt is retried like any other transport error, so the call's attempt count is unchanged.
     request_timeout_seconds: Optional[PositiveFloat] = None
+    # Preserve upstream delivery evidence for benchmarks that require a real stream.
+    upstream_chat_stream: bool = False
+    # Replay one text message per Responses input item, including adjacent assistant turns.
+    preserve_chat_message_layout: bool = False
+    upstream_chat_capture_dir: Path | None = None
     # Wall-clock cap on connection-error retries per model call, on every client including
     # rebuilt endpoint clients. None waits without limit so a training run can ride out an engine restart.
     endpoint_connection_retry_timeout_s: Optional[float] = Field(default=None, gt=0)
@@ -1024,6 +1032,7 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "inline_tool_output_images",
                 "preserve_thinking_blocks",
                 "stream_keepalive_s",
+                "upstream_chat_stream",
             ):
                 if getattr(self, option):
                     raise ValueError(
@@ -1048,6 +1057,10 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "preserve_thinking_blocks requires use_completions_api=false: /v1/completions has no assistant "
                 "messages to carry the thinking blocks on"
             )
+        if self.upstream_chat_stream and (self.use_completions_api or self.dynamo_frontend):
+            raise ValueError("upstream_chat_stream requires a vLLM Chat Completions backend")
+        if self.upstream_chat_capture_dir is not None and not self.upstream_chat_stream:
+            raise ValueError("upstream_chat_capture_dir requires upstream_chat_stream")
         if self.match_hermes_parallel_tool_ids and not self.match_chat_tool_reasoning:
             raise ValueError("match_hermes_parallel_tool_ids requires match_chat_tool_reasoning=true")
         if self.match_chat_tool_reasoning and (
@@ -1603,6 +1616,40 @@ class VLLMModel(SimpleResponsesAPIModel):
         chat = self._converter.responses_to_chat_completion_create_params(
             body, drop_unrepresentable_request_fields=self.config.drop_unrepresentable_request_fields
         )
+        if self.config.preserve_chat_message_layout:
+            # Chat has a participant name and distinct assistant turns that the standard
+            # Responses conversion cannot represent after it folds adjacent output items.
+            if not isinstance(body.input, list) or body.instructions or body.tools:
+                raise HTTPException(422, "Preserving Chat layout requires a list of text messages without tools")
+            try:
+                names = json.loads((body.metadata or {}).get("chat_message_names", "{}"))
+            except (TypeError, ValueError) as error:
+                raise HTTPException(422, "Expected a JSON object of Chat participant names") from error
+            if not isinstance(names, dict) or not all(isinstance(value, str) for value in names.values()):
+                raise HTTPException(422, "Invalid Chat participant name or message index")
+            messages = []
+            for index, item in enumerate(body.input):
+                message = item.model_dump(mode="json", exclude_none=True)
+                if message.get("type") != "message" or message.get("role") not in {
+                    "user",
+                    "assistant",
+                    "system",
+                    "developer",
+                }:
+                    raise HTTPException(422, "Expected text messages for Chat replay")
+                content = message["content"]
+                if isinstance(content, list):
+                    if any(part.get("type") != "input_text" for part in content):
+                        raise HTTPException(422, "Expected input_text for Chat replay")
+                    content = [{"type": "text", "text": part["text"]} for part in content]
+                messages.append({"role": message["role"], "content": content})
+                if str(index) in names:
+                    messages[-1]["name"] = names.pop(str(index))
+            if names:
+                raise HTTPException(422, "Unknown Chat participant message index")
+            chat = NeMoGymChatCompletionCreateParamsNonStreaming.model_validate(
+                chat.model_dump(exclude_unset=True) | {"messages": messages}
+            )
         effort = getattr(request.state, _UNLISTED_REASONING_EFFORT_STATE, None) if request is not None else None
         if self.config.forward_unvalidated_reasoning_effort and isinstance(effort, str):
             # Assigned, not validated: the chat params type reasoning_effort with the SDK literal
@@ -1628,7 +1675,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             chat_completion=chat_completion_response,
             # Keep the backend envelope id only for captured requests. Terminal
             # attribution matches it to the ledger row.
-            preserve_envelope_id=self._preserve_envelope_id(),
+            preserve_envelope_id=self._preserve_envelope_id() or self.config.upstream_chat_stream,
         )
 
         execution = getattr(request.state, "nemo_gym_model_execution", {})
@@ -1936,6 +1983,12 @@ class VLLMModel(SimpleResponsesAPIModel):
                 else:
                     raise NotImplementedError
 
+        if self.config.preserve_chat_message_layout:
+            # These fields configure the conversion, not the engine.
+            for key in ("chat_message_names", "extra_body", "chat_template_kwargs"):
+                metadata.pop(key, None)
+            if not metadata:
+                body_dict.pop("metadata", None)
         if extra_body:
             body_dict = merge_chat_extra_body(body_dict, extra_body=extra_body)
         if row_effort is not None:
@@ -3272,7 +3325,46 @@ class VLLMModel(SimpleResponsesAPIModel):
         """One chat call to the engine; a compaction summary call goes through the summary recovery."""
         if summary:
             return await self._create_compaction_summary(client, {**transport_options, **body})
+        if self.config.upstream_chat_stream:
+            raw = await self._call_endpoint(
+                client, client.read_chat_completion_stream(headers=transport_options.get("_headers"), **body)
+            )
+            result = reconstruct_upstream_chat_completion(raw)
+            stream_sha256 = hashlib.sha256(raw).hexdigest()
+            result["metrics"] = {"upstream_chat_stream_sha256": stream_sha256}
+            if (capture_dir := self.config.upstream_chat_capture_dir) is not None:
+                capture = await asyncio.to_thread(self._capture_upstream_chat, capture_dir, body, raw, stream_sha256)
+                result["metrics"]["upstream_chat_capture_sha256"] = capture
+            return result
         return await self._call_endpoint(client, client.create_chat_completion(**transport_options, **body))
+
+    @staticmethod
+    def _capture_upstream_chat(directory: Path, body: dict, raw: bytes, stream_sha256: str) -> str:
+        directory = directory.expanduser().resolve()
+        if any(
+            (parent / ".git").is_file() or (parent / ".git/HEAD").is_file()
+            for parent in (directory, *directory.parents)
+        ):
+            raise ValueError("Keep upstream Chat captures outside Git")
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
+            raise ValueError("The upstream Chat capture directory must be owner-only")
+        request = {**body, "stream": True, "stream_options": {"include_usage": True}}
+        capture = {"request": request, "response_sha256": stream_sha256}
+        encoded = json.dumps(
+            capture, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode()
+        capture_sha256 = hashlib.sha256(encoded).hexdigest()
+        for filename, data in ((f"{stream_sha256}.sse", raw), (f"{capture_sha256}.json", encoded)):
+            with NamedTemporaryFile(dir=directory, delete=False) as stream:
+                staging = Path(stream.name)
+                try:
+                    stream.write(data)
+                    stream.flush()
+                    staging.replace(directory / filename)
+                finally:
+                    staging.unlink(missing_ok=True)
+        return capture_sha256
 
     async def _create_compaction_summary(self, client: NeMoGymAsyncOpenAI, body: Dict[str, Any]) -> Dict[str, Any]:
         """Serve a compaction summary the session can use, or refuse with 422 after the configured attempts.
@@ -3359,7 +3451,7 @@ class VLLMModel(SimpleResponsesAPIModel):
                 },
             )
 
-    async def _call_endpoint(self, client: NeMoGymAsyncOpenAI, call: Awaitable[Dict[str, Any]]) -> Dict[str, Any]:
+    async def _call_endpoint[T](self, client: NeMoGymAsyncOpenAI, call: Awaitable[T]) -> T:
         """Await one engine call and record how the endpoint answered.
 
         A 5xx or a connection error counts against the endpoint. Any other answer, a 4xx

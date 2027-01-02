@@ -39,7 +39,7 @@ from typing import (
     Optional,
 )
 
-from aiohttp import ClientError, ClientResponseError, ClientTimeout, ConnectionTimeoutError
+from aiohttp import ClientError, ClientPayloadError, ClientResponseError, ClientTimeout, ConnectionTimeoutError
 from pydantic import (
     BaseModel,
     Field,
@@ -1010,6 +1010,31 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
         body = await self._read_response_json(response)
         await alog_api_cost("/chat/completions", kwargs, getattr(response, "headers", None), body)
         return with_reported_cost(body, getattr(response, "headers", None))
+
+    async def read_chat_completion_stream(self, *, headers: dict[str, str] | None = None, **kwargs: Any) -> bytes:
+        """Read one upstream Chat Completions event stream without redispatching a disconnected request."""
+        options = {
+            "url": f"{self.base_url}/chat/completions",
+            "json": {**kwargs, "stream": True, "stream_options": {"include_usage": True}},
+            "allow_redirects": False,
+            "_resend_after_disconnect": False,
+        }
+        if headers:
+            options["headers"] = headers
+        response = await self._request(method="POST", **options)
+        async with response:
+            await self._raise_for_status(response, options)
+            if response.content_type != "text/event-stream":
+                raise ValueError("The upstream Chat Completions response is not an event stream")
+            raw = bytearray()
+            try:
+                async for chunk in response.content.iter_any():
+                    raw.extend(chunk)
+            except ClientPayloadError:
+                # The caller validates complete SSE semantics. A truncated HTTP trailer does not undo [DONE].
+                if not raw.rstrip().endswith(b"\ndata: [DONE]"):
+                    raise
+            return bytes(raw)
 
     async def create_completion(self, **kwargs):
         request_kwargs = dict(
