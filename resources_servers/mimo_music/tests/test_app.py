@@ -249,7 +249,7 @@ async def test_real_timeout_reaps_renderer(tmp_path):
     def renderer_stat():
         try:
             return status.read_text().rsplit(") ", 1)[1].split()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return None
 
     initial_stat = renderer_stat()
