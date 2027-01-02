@@ -41,7 +41,7 @@ def collection_boundary(monkeypatch, tmp_path):
                 "benchmark": "visualwebarena",
                 "task_id": i,
                 "intent": intent,
-                "sites": ["classifieds" if i in {"678", "751"} else "shopping"],
+                "sites": [state.STATE_SITES.get(i, "shopping")],
             }
         }
         for i, intent in {"0": "Read a page", "1": "Write a page", "2": "Read another page", **INTENTS}.items()
@@ -105,12 +105,12 @@ def test_normal_waves_and_six_reset_epochs_reconcile_every_task(collection_bound
         ["336"],
         ["335"],
         ["340"],
-        ["92"],
+        ["92", "602"],
     ]
     assert control.resets == 7
     output = runner._read_jsonl(path)
     assert {r["task_id"] for r in output} == set(rows) and len(output) == len(rows)
-    assert len(list(arguments["state_root"].glob("*/epoch-*-task-*.json"))) == 8
+    assert len(list(arguments["state_root"].glob("*/epoch-*-task-*.json"))) == 9
     assert json.loads((arguments["output_dir"] / "summary.json").read_text())["complete"]
 
 
@@ -450,3 +450,53 @@ def test_phase_resume_keeps_cleanup_manifest_and_cached_result_guards(collection
     assert count == (2 if problem == "changed_cached" else 1)
     assert control.resets == 1 and not (arguments["output_dir"] / "summary.json").exists()
     assert bool(list(arguments["state_root"].glob("requires-recovery-*.json"))) == (problem == "busy")
+
+
+def test_mutating_schedule_applies_resource_locks_and_lpt_priority() -> None:
+    by_id = {
+        "1": {
+            "web_task": {
+                "benchmark": "visualwebarena",
+                "task_id": "1",
+                "sites": ["shopping"],
+                "original_metadata": {"id": "1", "eval": {"program_html": [{"url": "last", "locator": ""}]}},
+            }
+        },
+        "2": {
+            "web_task": {
+                "benchmark": "visualwebarena",
+                "task_id": "2",
+                "sites": ["shopping"],
+                "original_metadata": {
+                    "id": "2",
+                    "eval": {"program_html": [{"url": "func:shopping_get_latest_order_url()", "locator": ""}]},
+                },
+            }
+        },
+        "3": {
+            "web_task": {
+                "benchmark": "visualwebarena",
+                "task_id": "3",
+                "sites": ["reddit", "shopping"],
+                "original_metadata": {"id": "3", "eval": {"program_html": [{"url": "last", "locator": ""}]}},
+            }
+        },
+    }
+    ordered, locks = runner._mutating_schedule(by_id, {"1", "2", "3"}, lock_granularity="resource")
+    assert ordered == ["3", "2", "1"]
+    assert locks["2"] == ["shopping:cart"]
+    assert locks["1"] == ["shopping:task:1"]
+    assert locks["3"] == ["reddit:task:3", "shopping:task:3"]
+
+    ordered_site, locks_site = runner._mutating_schedule(by_id, {"1", "2", "3"}, lock_granularity="site")
+    assert ordered_site == ["1", "2", "3"] and locks_site == {}
+
+
+def test_read_only_schedule_interleaves_sites_round_robin() -> None:
+    by_id = {
+        "1": {"web_task": {"sites": ["shopping"]}},
+        "2": {"web_task": {"sites": ["shopping"]}},
+        "3": {"web_task": {"sites": ["reddit", "wikipedia"]}},
+        "4": {"web_task": {"sites": ["classifieds"]}},
+    }
+    assert runner._read_only_schedule(by_id, {"1", "2", "3", "4"}) == ["1", "4", "3", "2"]

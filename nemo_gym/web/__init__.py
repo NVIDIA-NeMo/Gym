@@ -47,6 +47,8 @@ if TYPE_CHECKING:
     )
     from nemo_gym.web.evaluation_collision import (
         build_collision_plan,
+        build_collision_plans,
+        derive_resource_site_locks,
         extract_helper_calls,
         has_collision_mitigation,
         snapshot_target_key,
@@ -164,8 +166,10 @@ _PUBLIC_API = {
     "adapt_webarena_records": "datasets",
     "adapt_webvoyager_record": "datasets",
     "build_collision_plan": "evaluation_collision",
+    "build_collision_plans": "evaluation_collision",
     "compact_webvoyager_judge_evidence": "judge_evidence",
     "create_browser_session_provider": "browser_session",
+    "derive_resource_site_locks": "evaluation_collision",
     "ensure_chromium": "chromium",
     "expand_webvoyager_judge_screenshots": "judge_evidence",
     "extract_helper_calls": "evaluation_collision",

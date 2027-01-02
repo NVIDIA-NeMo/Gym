@@ -21,8 +21,13 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from nemo_gym.web import WebTask
-from resources_servers.webarena_browser.shared_state import STATE_EPOCHS, STATE_INTENTS, validate_state_identity
+from nemo_gym.web import WebTask, build_collision_plans, derive_resource_site_locks
+from resources_servers.webarena_browser.shared_state import (
+    STATE_EPOCHS,
+    STATE_INTENTS,
+    STATE_SITES,
+    validate_state_identity,
+)
 
 
 POPULATION_INTENT_SHA256 = (
@@ -187,8 +192,8 @@ def _check_results(
             receipt = (verifier.get("metadata") or {}).get("shared_state") or {}
             if (receipt.get("run_id"), receipt.get("epoch"), receipt.get("task_id")) != (run_id, epoch, task_id):
                 raise RuntimeError("protected rollout is missing its verified initial-state receipt")
-            site = "classifieds" if task_id in {"678", "751"} else "shopping"
-            if state_root is None or receipt.get("site") != site:
+            site = STATE_SITES.get(task_id)
+            if state_root is None or site is None or receipt.get("site") != site:
                 raise RuntimeError("protected rollout receipt has no matching state evidence")
             evidence_dir = state_root / run_id
             recorded = json.loads((evidence_dir / f"epoch-{epoch}-task-{task_id}.json").read_text())
@@ -276,6 +281,82 @@ def _collect_phase(
     raise RuntimeError("phase output has missing or extra task IDs after bounded native resumes")
 
 
+def _interleave_buckets(buckets: list[list[str]]) -> list[str]:
+    """Round-robin interleave non-empty task buckets to avoid head-of-line blocking."""
+    active = [list(bucket) for bucket in buckets if bucket]
+    ordered: list[str] = []
+    idx = 0
+    while active:
+        idx %= len(active)
+        ordered.append(active[idx].pop(0))
+        if not active[idx]:
+            active.pop(idx)
+        else:
+            idx += 1
+    return ordered
+
+
+def _read_only_schedule(by_id: dict[str, dict[str, Any]], ids: set[str]) -> list[str]:
+    """Interleave read-only tasks across sites so every site pool stays busy."""
+    by_site: dict[str, list[str]] = {}
+    for tid in sorted(ids, key=int):
+        sites = [str(s).strip().lower() for s in (by_id[tid]["web_task"].get("sites") or ()) if str(s).strip()]
+        primary = next((s for s in sites if s != "wikipedia"), sites[0] if sites else "other")
+        by_site.setdefault(primary, []).append(tid)
+    # Largest site buckets first for balanced round-robin draining.
+    ordered_buckets = [by_site[site] for site in sorted(by_site, key=lambda s: (-len(by_site[s]), s))]
+    return _interleave_buckets(ordered_buckets)
+
+
+def _mutating_schedule(
+    by_id: dict[str, dict[str, Any]],
+    ids: set[str],
+    *,
+    lock_granularity: Literal["resource", "site"],
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Derive lock keys and site/resource-interleaved LPT dispatch order."""
+    if lock_granularity == "site":
+        return sorted(ids, key=int), {}
+
+    ordered_all = sorted(by_id, key=int)
+    raw_configs = [dict(by_id[tid]["web_task"].get("original_metadata") or {}) for tid in ordered_all]
+    for tid, cfg in zip(ordered_all, raw_configs, strict=True):
+        cfg.setdefault("id", tid)
+    plans = {tid: plan for tid, plan in zip(ordered_all, build_collision_plans(raw_configs), strict=True)}
+
+    locks_by_id: dict[str, list[str]] = {}
+    for tid in ids:
+        web_task = by_id[tid]["web_task"]
+        meta = web_task.get("original_metadata")
+        sites = list(web_task.get("sites") or ())
+        if isinstance(meta, dict) and meta:
+            plan = web_task.get("task_kwargs", {}).get("collision_plan") or plans.get(tid)
+            locks_by_id[tid] = derive_resource_site_locks(meta, plan, sites=sites, task_id=tid)
+        elif sites:
+            locks_by_id[tid] = sites
+
+    # Longest-processing-time cross-site tasks lead, then interleave serialized
+    # shopping:cart tasks with independent Shopping/Reddit/Classifieds writers so
+    # browser slots never starve waiting behind a contiguous cart block.
+    cross_site: list[str] = []
+    buckets: dict[str, list[str]] = {}
+    for tid in sorted(ids, key=int):
+        sites = [str(s).strip().lower() for s in (by_id[tid]["web_task"].get("sites") or ()) if str(s).strip()]
+        locks = locks_by_id.get(tid) or ()
+        if len(sites) > 1:
+            cross_site.append(tid)
+        elif "shopping:cart" in locks:
+            buckets.setdefault("shopping:cart", []).append(tid)
+        else:
+            primary = next((s for s in sites if s != "wikipedia"), sites[0] if sites else "other")
+            buckets.setdefault(primary, []).append(tid)
+
+    ordered_buckets = [
+        buckets[k] for k in sorted(buckets, key=lambda k: (0 if k == "shopping:cart" else 1, -len(buckets[k]), k))
+    ]
+    return cross_site + _interleave_buckets(ordered_buckets), locks_by_id
+
+
 def run(
     *,
     config: Path,
@@ -288,6 +369,7 @@ def run(
     phase_timeout_seconds: float = 86400,
     phase_max_attempts: int = 3,
     stage: Literal["all", "read-only", "mutating", "protected"] = "all",
+    lock_granularity: Literal["resource", "site"] = "resource",
 ) -> Path:
     """Collect normal waves then protected epochs, retaining all native Gym artifacts."""
     by_id, read_only = _population(_read_jsonl(input_path))
@@ -316,6 +398,7 @@ def run(
     manifest = {
         "protocol": "visualwebarena-clean-state-v1",
         "stage": stage,
+        "lock_granularity": lock_granularity,
         "requested_concurrency": concurrency,
         "phase_max_attempts": phase_max_attempts,
         "run_id": run_id,
@@ -371,10 +454,18 @@ def run(
                         lease.seek(0)
                         if json.load(lease).get("run_id") != run_id:
                             raise RuntimeError("site reset ownership changed before ordinary collection")
+                if name == "mutating":
+                    ordered_ids, site_locks_by_id = _mutating_schedule(by_id, ids, lock_granularity=lock_granularity)
+                elif name == "read-only" and lock_granularity == "resource":
+                    ordered_ids, site_locks_by_id = _read_only_schedule(by_id, ids), {}
+                else:
+                    ordered_ids, site_locks_by_id = sorted(ids, key=int), {}
                 inputs = []
-                for task_id in sorted(ids, key=int):
+                for task_id in ordered_ids:
                     row = copy.deepcopy(by_id[task_id])
                     row["web_task"]["mutation_class"] = "read_only" if name == "read-only" else "state_changing"
+                    if task_id in site_locks_by_id:
+                        row["web_task"]["site_locks"] = site_locks_by_id[task_id]
                     if epoch:
                         row["web_task"].setdefault("task_kwargs", {})["shared_state"] = {
                             "run_id": run_id,
@@ -477,6 +568,7 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--phase-max-attempts", type=int, default=3)
     parser.add_argument("--stage", choices=["all", "read-only", "mutating", "protected"], default="all")
+    parser.add_argument("--lock-granularity", choices=["resource", "site"], default="resource")
     args = parser.parse_args()
     control = SiteControl(
         reset_url=args.reset_url,
@@ -495,6 +587,7 @@ def main() -> None:
         concurrency=args.concurrency,
         phase_max_attempts=args.phase_max_attempts,
         stage=args.stage,
+        lock_granularity=args.lock_granularity,
     )
 
 

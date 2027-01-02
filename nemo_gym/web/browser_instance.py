@@ -317,6 +317,12 @@ def serve(*, host: str, port: int, token: str, parent_pid: int | None = None) ->
                 state.backend.close()
             except BaseException:  # noqa: BLE001
                 LOG.exception("event=browser_instance_shutdown_close_failed session=%s", state.session_id)
+        try:
+            from nemo_gym.web.visual_browser import close_reusable_browsers
+
+            close_reusable_browsers()
+        except BaseException:  # noqa: BLE001
+            LOG.exception("event=browser_instance_reusable_close_failed")
         server.server_close()
     return state.exit_code or 0
 

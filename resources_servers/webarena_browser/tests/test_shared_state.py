@@ -20,6 +20,7 @@ INTENTS = {
     "340": "Change my default shipping address to the place shown in the image.",
     "345": "Prepend the country code of South Korea to the phone number of my account profile.",
     "346": "Prepend the country code of the country shown in the image to the phone number of my account profile.",
+    "602": "Change my username to the first name of the recipient in the image.",
     "678": "Navigate to my listing of the white car and change the price to $25000. Update the price in the description as well.",
     "751": "Navigate to my listing of the all-black bike and change the price (including in the description) to one dollar more than the cheapest bike on the site (ignoring bikes that cost $1).",
 }
@@ -31,7 +32,7 @@ def _protected(task_id, *, epoch=1, run_id=RUN_ID):
         benchmark="visualwebarena",
         task_id=task_id,
         intent=INTENTS[task_id],
-        sites=["classifieds" if task_id in {"678", "751"} else "shopping"],
+        sites=[state.STATE_SITES[task_id]],
         task_kwargs={"shared_state": {"run_id": run_id, "epoch": epoch}},
     )
 
@@ -120,3 +121,47 @@ def test_shared_normal_lease_cannot_impersonate_a_protected_epoch(monkeypatch, t
 def test_visualwebarena_policy_does_not_change_webarena_task_kwargs():
     task = WebTask(benchmark="webarena", task_id="345", task_kwargs={"shared_state": {"unrelated": True}})
     assert state.verify_initial_state(task, None, {}, state_root=None, required=True) is None
+
+
+def test_reddit_task_602_verifies_seed_username_and_rejects_renamed_profile(monkeypatch, active_site):
+    from unittest.mock import MagicMock
+
+    root, epoch = active_site
+    epoch(6)
+    monkeypatch.setenv("WA_REDDIT_USERNAME", "MarvelsGrantMan136")
+
+    def make_page(*, profile_status=200, heading="MarvelsGrantMan136"):
+        probe = MagicMock()
+
+        def fake_goto(target, wait_until="load"):
+            probe.url = target
+            response = MagicMock()
+            response.status = profile_status if "/user/" in target else 200
+            return response
+
+        probe.goto.side_effect = fake_goto
+        probe.locator.return_value.first.inner_text.return_value = heading
+        parent = MagicMock()
+        parent.context.new_page.return_value = probe
+        return parent, probe
+
+    parent, probe = make_page()
+    receipt = state.verify_initial_state(
+        _protected("602", epoch=6),
+        parent,
+        {"reddit": "http://sites.test:9999"},
+        state_root=str(root),
+        required=True,
+    )
+    assert receipt["site"] == "reddit"
+    assert receipt["task_id"] == "602"
+    assert json.loads((root / RUN_ID / "baseline-reddit.json").read_text()) == {
+        "username": "MarvelsGrantMan136",
+        "profile_heading": "MarvelsGrantMan136",
+    }
+    probe.close.assert_called_once_with()
+
+    missing_parent, missing_probe = make_page(profile_status=404)
+    with pytest.raises(EvaluatorInfrastructureError, match="unavailable or redirected"):
+        state._observe_account_state(missing_parent, _protected("602", epoch=6), {"reddit": "http://sites.test:9999"})
+    missing_probe.close.assert_called_once_with()
