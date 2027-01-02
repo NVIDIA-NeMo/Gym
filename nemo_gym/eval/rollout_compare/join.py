@@ -159,16 +159,32 @@ def _match_plain_to_keyed(
     plain, labels_by_id, plain_prefix, keyed_prefix = _join_sides(plain, labels_by_id)
     matched: Groups = {}
     ambiguous: dict[str, list[str]] = {}
+    # A plain id such as "b/x" can also name task x in taskset b. Reserve both sides'
+    # ids before assigning display labels to unmatched groups, regardless of row order.
+    plain_ids = plain.keys() | labels_by_id.keys()
+    reserved = plain_ids | keyed.keys()
     for task_id, labels in labels_by_id.items():
         chosen = labels
         if task_id in plain and len(labels) > 1:
             own_taskset = _task_identity(plain[task_id][0], plain_key)[0]
             chosen = [label for label in labels if taskset_of_label[label] == own_taskset] or labels
-        if len(chosen) == 1:
-            matched[task_id] = keyed[chosen[0]]
-            matched.update((label, keyed[label]) for label in labels if label != chosen[0])
-        else:
-            matched.update((label, keyed[label]) for label in labels)
-            if task_id in plain:
-                ambiguous[task_id] = labels
+        selected = chosen[0] if len(chosen) == 1 else None
+        if selected is not None:
+            matched[task_id] = keyed[selected]
+        unmatched = []
+        for label in labels:
+            if label == selected:
+                continue
+            display = label
+            if display in plain_ids:
+                display = f"{label} (taskset)"
+                suffix = 1
+                while display in reserved:
+                    suffix += 1
+                    display = f"{label} (taskset {suffix})"
+                reserved.add(display)
+            matched[display] = keyed[label]
+            unmatched.append(display)
+        if selected is None and task_id in plain:
+            ambiguous[task_id] = unmatched
     return plain, matched, plain_prefix, keyed_prefix, ambiguous

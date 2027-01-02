@@ -18,6 +18,7 @@ import io
 import json
 import re
 import sys
+from itertools import permutations
 from pathlib import Path
 
 import pytest
@@ -396,6 +397,32 @@ class TestTaskKey:
             "taskset/task_id): x (tb-a/x, tb-b/x)"
         )
         assert "note: 1 task id(s) recur across tasksets" in render_report(result, roots=[])
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_plain_id_cannot_overwrite_a_taskset_label(self, reverse: bool) -> None:
+        def row(taskset: str, task: str, reward: float) -> dict:
+            return new_row(task, reward, _ng_task_id={"taskset": taskset, "task_id": task})
+
+        plain = [row("a", "x", 1.0), row("a", "b/x", 1.0)]
+        extra = row("b", "x", 0.0)
+        for order in permutations([*plain, extra]):
+            old, new = (list(order), plain) if reverse else (plain, list(order))
+            result = compare_rollouts(old, new)
+            assert [(t.task, t.category) for t in result.tasks if t.category != "missing"] == [
+                ("b/x", "identical"),
+                ("x", "identical"),
+            ]
+            (missing,) = [t for t in result.tasks if t.category == "missing"]
+            assert missing.task not in {"x", "b/x"}
+            side = missing.old if reverse else missing.new
+            assert side is not None and side.rows == [extra]
+
+    def test_ambiguous_labels_do_not_join_unrelated_plain_ids(self) -> None:
+        plain = [{"task_name": task, "reward": 1.0} for task in ("x", "b/x", "b/x (taskset)")]
+        keyed = [new_row("x", 1.0, _ng_task_id={"taskset": name, "task_id": "x"}) for name in ("a", "b")]
+        result = compare_rollouts(plain, keyed)
+        assert result.counts()["missing"] == 5
+        assert "b/x (taskset 2)" in result.notes[-1]
 
     def test_single_taskset_side_picks_its_own_taskset_when_the_id_recurs(self) -> None:
         # The plain side knows its taskset (tb-a), which settles an id that recurs on the two-taskset side.
