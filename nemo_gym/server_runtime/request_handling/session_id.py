@@ -51,6 +51,7 @@ class SessionIDMiddleware:
         new_session_id = scope.get(SESSION_ID_SCOPE_KEY) or str(uuid4())
         acquire = scope.get(SESSION_ACQUIRE_SCOPE_KEY)
         session = scope["session"]
+        initial_session = dict(session)
         minted = SESSION_ID_KEY not in session
         # Always assign so Starlette 1.0+ marks session.modified=True and re-sends Set-Cookie.
         session[SESSION_ID_KEY] = session.get(SESSION_ID_KEY, new_session_id)
@@ -59,6 +60,12 @@ class SessionIDMiddleware:
         if tracks_access:
             session.accessed = False
         refused = False
+
+        def discard_session() -> None:
+            session.clear()
+            session.update(initial_session)
+            if hasattr(session, "modified"):
+                session.modified = False
 
         async def send_settled(message: Message) -> None:
             nonlocal refused
@@ -72,7 +79,7 @@ class SessionIDMiddleware:
                         # A failed request keeps nothing under a new session, so its reply names none.
                         # A seed refused for another episode's resources_session_id must not hand this client that
                         # session's cookie.
-                        del session[SESSION_ID_KEY]
+                        discard_session()
                 else:
                     # With several workers, a session nobody owns, new or named by a cookie whose ownership ended,
                     # becomes this worker's only if the route uses it, before the reply leaves this worker,
@@ -81,20 +88,23 @@ class SessionIDMiddleware:
                     if tracks_access:
                         # The reply keeps its Vary: Cookie header, as for any request that reads the session.
                         session.mark_accessed()
-                    if used and not acquire():
+                    if minted and (not used or failed):
+                        # No cookie names an ID that nothing holds, so a later request cannot name a session nobody
+                        # owns.
+                        # A failed request hands out no cookie and takes no ownership, as with one worker.
+                        discard_session()
+                    elif used and not acquire():
                         # Another worker took ownership of the same ID meanwhile.
                         # Serving the request here would split the session.
+                        # Restore the incoming session before sending the 409 so a new session never hands out a
+                        # cookie for the other worker's ID and an existing cookie is neither mutated nor cleared.
+                        discard_session()
                         refused = True
                         conflict = JSONResponse(
                             {"detail": "This session's ID is already owned by another worker. Retry it."}, 409
                         )
                         await conflict(scope, receive, send)
                         raise _ReplyReplaced
-                    if minted and (not used or failed):
-                        # No cookie names an ID that nothing holds, so a later request cannot name a session nobody
-                        # owns.
-                        # A failed request hands out no cookie, as with one worker.
-                        del session[SESSION_ID_KEY]
             await send(message)
 
         try:
