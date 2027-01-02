@@ -225,19 +225,49 @@ def render_gym_cmd(subcommand: str, var_name: str, args: list[str]) -> str:
     return f"{var_name}=(\n    " + "\n    ".join(entries) + "\n)"
 
 
-def render_repo_checkout(repo: str, ref: str, dest: str | None = None) -> str:
-    """Render checkout steps that each fail immediately under the driver's ``set -e``.
+# Seconds to wait before the second and each later attempt to fetch a checkout.
+_CHECKOUT_RETRY_WAITS_S = (15, 30, 60)
+# A fetch that receives nothing for this long is cut off, so a dead connection does not hold the job's nodes for the
+# many minutes TCP takes to give up on it.
+_CHECKOUT_STALL_TIMEOUT_S = 60
 
-    `dest` is emitted verbatim so it may be a shell expression (the driver passes
-    `"$GYM_SRC/gym"` to clone outside the job directory); omit it to clone into a
-    directory named after the repo in the current one.
+
+def render_repo_checkout(repo: str, ref: str, dest: str) -> str:
+    """Render steps that clone `repo` at `ref` into `dest` and `cd` into it.
+
+    `dest` is emitted verbatim so it may be a shell expression (the driver passes `"$GYM_SRC/gym"` to clone outside
+    the job directory). Each attempt deletes `dest` first, so it must be a path nothing else uses.
+
+    Both the clone and the checkout download from `repo` (the clone is partial), so both are repeated together when
+    either fails. Any failure is repeated, because git exits 128 for a dropped connection and for a ref that does not
+    exist alike; the last attempt's output and exit code are the ones reported. The output of a repeated attempt is
+    prefixed with `| `, which the auto-resume prologue skips when it names the error that ended an install.
     """
-    repo_name = repo.rstrip("/").split("/")[-1].removesuffix(".git")
-    target = dest if dest is not None else shlex.quote(repo_name)
     ensure_git = "command -v git >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq git)"
-    return (
-        f"({ensure_git})\ngit clone --filter=blob:none --no-checkout {shlex.quote(repo)} {target}\n"
-        f"cd {target}\ngit checkout {shlex.quote(ref)}"
+    log = f"{dest}.log"
+    waits = " ".join(str(wait) for wait in _CHECKOUT_RETRY_WAITS_S)
+    return "\n".join(
+        [
+            f"({ensure_git})",
+            "_gym_checkout() (",
+            f"    export GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME={_CHECKOUT_STALL_TIMEOUT_S}",
+            f"    rm -rf -- {dest} &&",
+            f"        git clone --filter=blob:none --no-checkout {shlex.quote(repo)} {dest} &&",
+            f"        cd {dest} && git checkout {shlex.quote(ref)}",
+            ")",
+            f"for _gym_wait in {waits} last; do",
+            "    _gym_checkout_rc=0",
+            f"    _gym_checkout 2>{log} || _gym_checkout_rc=$?",
+            "    if [ $_gym_checkout_rc -eq 0 ] || [ $_gym_wait = last ]; then break; fi",
+            f"    sed 's/^/| /' {log} >&2",
+            '    echo "| gym: could not fetch the Gym checkout (exit code $_gym_checkout_rc);'
+            ' trying again in $_gym_wait s" >&2',
+            "    sleep $_gym_wait",
+            "done",
+            f"cat {log} >&2",
+            "[ $_gym_checkout_rc -eq 0 ] || exit $_gym_checkout_rc",
+            f"cd {dest}",
+        ]
     )
 
 
