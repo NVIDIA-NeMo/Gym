@@ -268,6 +268,8 @@ Before using that mixed file as `--rollouts` for another `--judge-failed-only` r
 
 If the original producing rollouts also have no stamps, their existing agent-based grouping remains; Gym does not infer an Environment Server identity.
 
+The same fresh-output guidance applies when cached rows already have Environment Server and result-type stamps but lack `_ng_task_id` or `_ng_digest`. Resume and append recover available task stamps from the original producing rollouts in memory. Standalone `gym eval aggregate` reads the saved rows, so create a fresh output from the original rollouts before aggregating those shards.
+
 ## Sharding
 
 For large rollout sets you can shard reverification across multiple jobs by splitting the input files, passing `--disable-aggregation` on each shard, and then combining with `gym eval aggregate`:

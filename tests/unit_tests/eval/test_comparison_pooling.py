@@ -63,7 +63,7 @@ def _entry(values: list[float], *, agent: str = "agent") -> dict:
 def _write_run(tmp_path: Path, name: str, entries: list[dict]) -> str:
     path = tmp_path / name / "rollouts.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
-    # The aggregation artifacts are sufficient; compare must never read this file.
+    # The aggregation artifacts are sufficient for the metrics; compare reads this file only for task digests.
     path.write_text("not JSONL", encoding="utf-8")
     aggregate_metrics_path_for(path).write_bytes(orjson.dumps(entries))
     return str(path)
@@ -139,7 +139,7 @@ def test_sources_paths_counts_and_pooling_semantics_survive_reports(tmp_path):
             for path in config.pooled_candidate_rollouts_jsonl_fpaths
         ),
         "Agents compared: agent",
-        "Per-task changes: 1 of 1 common tasks moved",
+        "Per-task changes: 1 of 1 common tasks moved (matched by task index: neither run records task IDs)",
     )
     for run_path in [*config.baseline_rollouts_jsonl_fpaths, *config.pooled_candidate_rollouts_jsonl_fpaths]:
         assert f"`{run_path}`" in markdown

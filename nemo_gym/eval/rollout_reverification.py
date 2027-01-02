@@ -60,8 +60,12 @@ from nemo_gym.config.global_config import (
     ENVIRONMENT_SERVER_STAMP_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
     SKILLS_REF_KEY_NAME,
+    TASK_DIGEST_KEY_NAME,
+    TASK_DIGESTS_KEY_NAME,
+    TASK_ID_STAMP_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    TASKSET_STAMP_KEY_NAME,
     rollout_agent_label,
     rollout_run_key,
     rollout_run_labels,
@@ -71,6 +75,7 @@ from nemo_gym.core.failure_transport import FailureHeader, FailureReportRow
 from nemo_gym.metrics.looping import looping_metrics
 from nemo_gym.rollouts.rollout_collection import (
     NG_RESULT_TYPE_KEY,
+    PROVENANCE_KEYS,
     _coverage_report,
     _get_max_rollout_attempts,
     _rollout_request_debug_summary,
@@ -90,6 +95,7 @@ from nemo_gym.rollouts.rollout_records import (
     rejudge_predecessor_id,
     resolve_rollout_owner,
     resolve_rollout_path,
+    task_digest_entries,
 )
 from nemo_gym.rollouts.rollout_recovery import RunManifest, manifest_path_for, run_lock
 from nemo_gym.rollouts.rollout_store import RolloutStore, raw_outcomes_are_selected
@@ -807,6 +813,9 @@ def check_saved_patch_replay(
 
 # Collection identity is retained for grouping and cache resume, never sent to /verify.
 _IDENTITY_KEYS = (ENVIRONMENT_SERVER_STAMP_KEY_NAME, NG_RESULT_TYPE_KEY, RUN_ID_KEY, ATTEMPT_INDEX_KEY_NAME)
+# The task a result names and the inputs it ran (its task's digest and the other provenance stamps collection copies
+# from the row), which collection recorded on it: kept on the re-scored result, never sent to /verify.
+_TASK_STAMP_KEYS = (TASKSET_STAMP_KEY_NAME, TASK_ID_STAMP_KEY_NAME, *PROVENANCE_KEYS)
 
 
 # The saved agent evidence ``forward_agent_evidence`` sends to /verify.
@@ -903,7 +912,7 @@ def _build_verify_payload(
         payload["saved_model_patch_sha256"] = pair.rollout["model_patch_sha256"]
     # Outcome identity belongs to the collected attempt, not the materialized input.
     # Keep it for aggregation and resume without sending it to /verify (see _IDENTITY_KEYS).
-    for key in (*_IDENTITY_KEYS, _SOURCE_RUN_ID_KEY, _SOURCE_ANSWER_KEY, "is_looping"):
+    for key in (*_IDENTITY_KEYS, *_TASK_STAMP_KEYS, _SOURCE_RUN_ID_KEY, _SOURCE_ANSWER_KEY, "is_looping"):
         if key in pair.rollout:
             payload[key] = pair.rollout[key]
     return payload
@@ -1101,7 +1110,7 @@ def _run_verification_payloads(
                     NG_SANDBOX_ACCESS_KEY,
                     "is_looping",
                 )
-                and key not in _IDENTITY_KEYS
+                and key not in (*_IDENTITY_KEYS, *_TASK_STAMP_KEYS)
             }
             # Agent context belongs only to the agent, including when a flat row keeps it in task_data.
             # Filter at the shared HTTP boundary so native and ATIF inputs preserve the same separation.
@@ -1279,6 +1288,9 @@ async def _call_aggregate_metrics(
     # remapped row to be verified by one server and aggregated by another.
     agent_results: Dict[Tuple[str, str], List[Dict]] = {}
     labels = rollout_run_labels(rows)
+    # The Environment Server each label's rows ran on, recorded on its entry as collection records it: one label names
+    # one run key, so the rows a label holds share their server.
+    servers: Dict[str, str] = {}
     for row, result in zip(rows, results):
         key = rollout_run_key(row)
         if not key:
@@ -1286,6 +1298,8 @@ async def _call_aggregate_metrics(
         agent_name = labels[key]
         rs_name = _rs_for_row(row, agent_to_rs, server_client.global_config_dict)
         agent_results.setdefault((agent_name, rs_name), []).append(result)
+        if isinstance(server := row.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME), str):
+            servers[agent_name] = server
 
     async def _fetch_agent_metrics(agent_name: str, rs_name: str, agent_result_list: List[Dict]) -> Dict:
         # Preserve usage and truncation metadata: policy token-limit failures score zero, not as judge failures.
@@ -1329,11 +1343,15 @@ async def _call_aggregate_metrics(
 
         agent_entry = {
             AGENT_REF_KEY_NAME: {"name": agent_name},
+            **({ENVIRONMENT_SERVER_STAMP_KEY_NAME: servers[agent_name]} if agent_name in servers else {}),
             "agent_metrics": agg_result.agent_metrics,
             "key_metrics": agg_result.key_metrics,
             "group_level_metrics": agg_result.group_level_metrics,
             "repeat_level_metrics": agg_result.repeat_level_metrics,
         }
+        tasks = task_digest_entries(agent_result_list)
+        if tasks:
+            agent_entry[TASK_DIGESTS_KEY_NAME] = tasks
         return agent_entry
 
     all_agent_metrics: List[Dict] = []
@@ -1436,7 +1454,8 @@ def _start_over_without_cache(config: RolloutReverificationConfig, output_fpaths
 def _source_identity_stamps(
     fpaths: Tuple[Path, ...],
 ) -> Tuple[Dict[Tuple[int, int], Dict[str, Any]], set[Tuple[int, int]]]:
-    """Collection's identity stamps of each source rollout by (task, rollout), and the keys of every source rollout.
+    """Collection's identity and task stamps of each source rollout by (task, rollout), and the keys of every source
+    rollout.
 
     Rollouts without stamps have a key but no stamps entry.
     """
@@ -1454,14 +1473,14 @@ def _source_identity_stamps(
                 if task is None or rollout is None:
                     continue
                 source_keys.add((task, rollout))
-                stamps = {key: row[key] for key in _IDENTITY_KEYS if key in row}
+                stamps = {key: row[key] for key in (*_IDENTITY_KEYS, *_TASK_STAMP_KEYS) if key in row}
                 if stamps:
                     stamps_by_key.setdefault((task, rollout), stamps)
     return stamps_by_key, source_keys
 
 
 def _load_reverified_results(
-    output_fpath: Path, identity_sources: Tuple[Path, ...] = ()
+    output_fpath: Path, identity_sources: Tuple[Path, ...] = (), *, recover_task_stamps: bool = False
 ) -> Tuple[List[Dict], List[Dict]]:
     """Load the full main jsonl (cached + newly re-verified successes), sorted by (task, rollout).
 
@@ -1472,15 +1491,21 @@ def _load_reverified_results(
 
     A row cached by a reverification that did not keep collection's identity stamps gets the stamps its source
     rollout (same task and rollout index, from ``identity_sources``) carries, so a resumed output groups as a fresh
-    one does. Only missing stamps are filled, in memory; the output file is not rewritten. A row whose source
-    rollout has no stamp groups as that rollout does. If an unstamped row has no source rollout at all while other
-    rows are stamped, its identity cannot be established and aggregating would split one run, so this raises
-    ``ConfigError`` before anything is exported or aggregated; the output file keeps every row.
+    one does. With ``recover_task_stamps`` (a resumed or appended output), a cached row without its task ID or digest
+    also takes its source rollout's task stamps, so the aggregate records every scored task, cached or new. Only
+    missing stamps are filled, in memory; the output file is not rewritten. A row whose source rollout has no stamp
+    groups as that rollout does. If an unstamped row has no source rollout at all while other rows are stamped, its
+    identity cannot be established and aggregating would split one run, so this raises ``ConfigError`` before
+    anything is exported or aggregated; the output file keeps every row.
     """
     with output_fpath.open("rb") as f:
         results = [orjson.loads(line) for line in f if line.strip()]
     results.sort(key=lambda r: (r[TASK_INDEX_KEY_NAME], r[ROLLOUT_INDEX_KEY_NAME]))
-    if identity_sources and any(key not in r for r in results for key in _IDENTITY_KEYS):
+    checked_keys = _IDENTITY_KEYS
+    if recover_task_stamps:
+        # Only the task ID and digest: a flat row has no dataset digest to recover.
+        checked_keys += (TASK_ID_STAMP_KEY_NAME, TASK_DIGEST_KEY_NAME)
+    if identity_sources and any(key not in r for r in results for key in checked_keys):
         stamps_by_key, source_keys = _source_identity_stamps(identity_sources)
         for r in results:
             for key, value in stamps_by_key.get((r[TASK_INDEX_KEY_NAME], r[ROLLOUT_INDEX_KEY_NAME]), {}).items():
@@ -2190,7 +2215,7 @@ class RolloutReverificationHelper(BaseModel):
                 if "instance_config" in row:
                     # Preserve the materialized task's training mask when the verifier omits this field.
                     result.setdefault("instance_config", row["instance_config"])
-                for key in (AGENT_REF_KEY_NAME, *_IDENTITY_KEYS, "is_looping"):
+                for key in (AGENT_REF_KEY_NAME, *_IDENTITY_KEYS, *_TASK_STAMP_KEYS, "is_looping"):
                     if key in row:
                         result[key] = row[key]
                 # Keep task_source alongside agent_ref: aggregation routes with the same resolver
@@ -2277,7 +2302,11 @@ class RolloutReverificationHelper(BaseModel):
         upload = config.upload_rollouts and get_exporters()
         aggregate = config.settle_receipt_fpath is None and not config.disable_aggregation
         if self.retain_results_in_memory or not config.judge_failed_only or aggregate or upload:
-            results, agg_rows = _load_reverified_results(output_fpaths.output, identity_sources)
+            results, agg_rows = _load_reverified_results(
+                output_fpaths.output,
+                identity_sources,
+                recover_task_stamps=config.resume_from_cache or config.append,
+            )
             scored_count = len(results)
         else:
             results, agg_rows = [], []

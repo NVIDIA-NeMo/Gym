@@ -1588,7 +1588,8 @@ class TestEndToEnd:
             f"Baseline:  {aggregate_metrics_path_for(Path(config.baseline_rollouts_jsonl_fpath))}",
             f"Candidate: {aggregate_metrics_path_for(Path(config.candidate_rollouts_jsonl_fpaths[0]))}",
             f"Agents compared: {AGENT}",
-            "Sample flips: 0 fail→pass, 1 pass→fail over 2 common tasks",
+            "Sample flips: 0 fail→pass, 1 pass→fail over 2 common tasks (matched by task index: neither run records "
+            "task IDs)",
             f"Wrote: {tmp_path / 'report' / 'compare_report.md'}",
             f"Wrote: {tmp_path / 'report' / 'compare_report.json'}",
         )

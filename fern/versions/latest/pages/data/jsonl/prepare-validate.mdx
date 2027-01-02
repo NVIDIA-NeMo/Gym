@@ -237,6 +237,20 @@ files get different line numbers, since they would count as separate tasks. Give
 multiple rollouts per task, prepare one row per task with an explicit `task_id` and set `num_repeats` on its
 dataset. See [Routing prepared rows](/main/data/jsonl#routing-prepared-rows).
 
+Every flat row of a dataset that declares a `taskset`, including one collation turns into an episode request,
+also gets `_ng_digest`: the SHA-256 of the row's task fields as canonical JSON, without routing fields and `_ng_*`
+keys. Collation takes it once per source row, before a prompt template fills in the prompt, so one task keeps its
+digest under another template, and it covers the answer key, so fixing an answer changes it. It covers a file's
+URL, not the file, so a file replaced at the same path keeps its digest. It checks a task's version and does not
+name the task. A row supplied as an episode request gets no digest from collation and keeps the one it carries,
+as a Harbor task carries its folder's digest in `task_input.task_data._ng_digest`. Rollout collection copies the
+digest onto the row's result and failures-file row, beside `_ng_task_id`. The aggregate records each scored task's
+ID and its digest when available, so `gym eval compare` can check that the tasks it pairs are one task in both runs.
+Without a digest, comparison cannot check the task's content.
+To join the results of runs prepared separately yourself, match `_ng_task_id` and check that `_ng_digest` agrees.
+A task ID alone does not identify a task across runs, since a row numbered by its line names another task once its
+file is reordered. One task ID with two digests is an edited task, or another task under that line.
+
 ---
 
 ## Validation Modes

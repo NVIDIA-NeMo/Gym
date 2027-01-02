@@ -3,11 +3,14 @@
 """Tests for ``benchmarks/birdbench/config.yaml`` and its manifest."""
 
 import re
+import shlex
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import yaml
+from hydra.core.override_parser.overrides_parser import OverridesParser
 from omegaconf import OmegaConf
 from omegaconf.errors import InterpolationKeyError
 
@@ -134,6 +137,40 @@ def test_eval_sh_accepts_exactly_the_known_versions():
     accepted, rejecting = re.findall(r"^\s*([^\s()]+)\)", block, re.M)
     assert set(accepted.split("|")) == set(birdbench_prepare.VERSIONS)
     assert rejecting == "*"
+
+
+def _eval_sh_overrides(**options: str) -> list[str]:
+    """The overrides eval.sh passes to `gym eval prepare` and `gym eval run` for its ``options`` (its variables, such
+    as ``SPLIT``). Only the part of the script that builds them runs: the whole script starts servers, and its exit
+    trap reaps orphaned ones."""
+    script = (BENCHMARK_DIR / "eval.sh").read_text()
+    building = script[script.index('case "${VERSION}" in') : script.index('mkdir -p "${OUTPUT_DIR}"')]
+    variables = {"DIALECT": "sqlite", "SPLIT": "dev", "VERSION": "dev_20240627", "PROMPT_FORMAT": "default"} | options
+    assignments = "".join(f"{name}={shlex.quote(value)}\n" for name, value in variables.items())
+    printing = 'printf "%s\\n" "${DIALECT_ARGS[@]}"\n'
+    completed = subprocess.run(
+        ["bash", "-c", f"set -euo pipefail\n{assignments}{building}{printing}"],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=REPO_ROOT,
+    )
+    return completed.stdout.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("options", "taskset"), [({"VERSION": "dev_20251106"}, "birdbench"), ({"SPLIT": "train"}, "birdbench:train")]
+)
+def test_eval_sh_keeps_the_taskset_when_it_replaces_the_dataset(options, taskset):
+    # For any other dialect, split, version or prompt format, eval.sh replaces the dataset list. A list without the
+    # taskset gives its rows no task ID or digest, so `gym eval compare` could not pair or check their tasks. Train
+    # numbers its questions on its own, so it has a taskset of its own: a train question and the dev question of the
+    # same number are not one task.
+    (replacement,) = [override for override in _eval_sh_overrides(**options) if ".datasets=" in override]
+    (dataset,) = OverridesParser.create().parse_overrides([replacement])[0].value()
+    assert dataset["taskset"] == taskset
+    if "VERSION" in options:
+        assert taskset == _dataset()[1]["taskset"]
 
 
 @pytest.mark.parametrize(

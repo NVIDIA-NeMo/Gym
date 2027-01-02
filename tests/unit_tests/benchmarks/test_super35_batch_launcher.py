@@ -408,6 +408,26 @@ def test_recipes_resolve_without_local_pilot_files_or_credentials(
         counts = {server.name: {dataset.num_repeats for dataset in server.datasets} for server in members}
         assert counts["apex_shortlist_math_with_judge_simple_agent"] == {16}
         assert counts["lmarena_v2_benchmark_agent"] == {3}
+        # The batch replaces some members' datasets; each keeps the suite's taskset, so the batch's results record
+        # the task IDs and digests that `gym eval compare` pairs and checks tasks by.
+        suite = parser.parse(
+            GlobalConfigDictParserConfig(
+                initial_global_config_dict=OmegaConf.merge(
+                    GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT,
+                    {"config_paths": [str(BENCHMARK / "core_text.yaml")], "nv_inference_api_key": "fixture-key"},
+                ),
+                skip_load_from_cli=True,
+                skip_load_from_dotenv=True,
+                offline=True,
+            )
+        )
+        suite_tasksets = {
+            server.name: [dataset.taskset for dataset in server.datasets]
+            for server in parser.filter_for_server_instance_configs(suite)
+            if any(dataset.type == "benchmark" for dataset in server.datasets or [])
+        }
+        assert len(suite_tasksets) == 11 and all(all(tasksets) for tasksets in suite_tasksets.values())
+        assert {server.name: [dataset.taskset for dataset in server.datasets] for server in members} == suite_tasksets
         assert rollout.num_repeats_add_seed == {
             "apex_shortlist_math_with_judge_simple_agent": True,
             "lmarena_v2_benchmark_agent": True,
