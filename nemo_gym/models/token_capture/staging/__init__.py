@@ -65,6 +65,7 @@ if TYPE_CHECKING:
         WeightVersionSpan,
         linearize,
         verify_and_linearize,
+        verify_and_linearize_segments,
     )
     from nemo_gym.models.token_capture.staging.records import (
         INVALID_COMMIT_COORDS_REASON,
@@ -154,6 +155,7 @@ _PUBLIC_API = {
     "select_terminal_call": "terminal",
     "staging_key": "records",
     "verify_and_linearize": "rebuild",
+    "verify_and_linearize_segments": "rebuild",
 }
 __getattr__, __dir__ = lazy_exports(__name__, _PUBLIC_API)
 __all__ = sorted(_PUBLIC_API)

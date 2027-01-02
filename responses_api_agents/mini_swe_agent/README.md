@@ -55,7 +55,8 @@ Conformance cannot end a mini-SWE run until its scripted provider recognizes the
 ([#5376](https://github.com/NVIDIA-NeMo/Gym/pull/5376)); Observability will be claimed once `mini_swe` is registered
 and passes.
 
-Evaluation only: token IDs and logprobs are not wired up, and training has not been validated. MCP calls in the
+Token capture (`token_id_capture`) is off by default and training has not been validated; see
+[Context compaction](#context-compaction) for runs that compact. MCP calls in the
 response output are rebuilt from the CLI's records; the model emitted only the bash calls.
 
 ### mini-SWE adapters
@@ -168,6 +169,10 @@ observation with outcome `failed`, so a repeated request shows as a second obser
 request has no model call in its observation and is left out of the usage total. Each observation links the summary
 call to the policy calls on either side when available. Summary calls contribute to usage and model-call capture and
 stay out of the policy turns and verifier output.
+
+After a compaction the next call shares no tokens with the calls before it, so token capture holds one chain per
+segment. Pass the response IDs of the summary calls of completed compactions, in order, to
+`verify_and_linearize_segments` to get one training row per segment. `verify_and_linearize` returns only the last one.
 
 ### Model calls
 
