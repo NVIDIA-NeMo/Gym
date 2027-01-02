@@ -931,12 +931,13 @@ failed responses after closing the agent:
 | Transient sandbox provider failures classified for retry or `model_server_queue_timeout` | No | Yes |
 | `provider_oom_killed` | Yes | No |
 | `model_request_rejected` (on a task-folder run, a 400 that names invalid run settings, such as an output limit above the model's cap) | No | No |
-| Other failures, including 401/403/404 or malformed metadata | No | No |
+| Confirmed model credential refusals (401/403) | No | Only on `harbor`, after fixing the credentials |
+| Other failures, including 404 or malformed metadata | No | No |
 
 The environment server classifies and closes one attempt. Failed attempts retain their partial
-response and observations. Both servers make the same decision (`decide_agent_turn`): an excluded
-attempt reports the `failure_kind` of the failure its reply's `failure_report` selects, and the
-episode failure is raised from that failure. A credential refusal (401 or 403) still reports
+response and observations. Both servers use `decide_agent_turn` to apply their policies.
+An excluded attempt reports the `failure_kind` of the failure its reply's `failure_report` selects.
+The episode failure is raised from that failure. A credential refusal (401 or 403) still reports
 `provider_credentials_rejected` so the collector can stop the run. A reply whose selected failure disagrees with its
 outcome fails without verification or retry. A failed response without this metadata is verified
 as before and recorded as scored despite failure; completed or incomplete responses remain gradable.
@@ -955,11 +956,10 @@ can retry a namespaced failure when its owner records `failure_outcome_action: r
 is not to the model, and the other eligibility checks pass. A saved answer is handled separately
 from a fresh rollout.
 
-For Pi, Codex, OpenCode and Hermes agent sessions, this changes some provider failures
-that previously surfaced as retryable agent HTTP 500/502 errors: reported 401/403/404
-errors, other unmatched failure kinds and malformed metadata now fail without
-verification or episode retry by default. Unclassified failures reported as `unknown`
-remain retryable.
+On `harbor`, the selected failure must confirm the outcome's 401 or 403 status for the episode
+to be eligible for a retry on resume. With `require_complete=true`, the collector stops without
+publishing an aggregate. Fix the credentials before resuming. An explicit `fail` rule keeps
+the episode terminal. On `single_agent_turn`, a credential refusal is terminal by default.
 
 Configure `agent_outcome_policy` inside the `single_agent_turn` or `harbor` Environment Server's
 config to choose `verify`, `retry`, or `fail` (ungraded and nonretryable) for classified

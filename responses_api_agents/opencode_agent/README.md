@@ -455,8 +455,11 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   cause (`ng_agent_outcome`) for the Environment Server's outcome policy. If the endpoint rejected the last
   request of a failed run returned for grading, the response preserves the provider's message in `error.message`
   and carries `model_request_error` and the HTTP status alongside `graded_agent_error`. For these rejections,
-  the default policy verifies HTTP 400, 413 and 422, retries 408 and 425, and fails the remaining 4xx responses
-  that reach this path. A retry can start a full episode in a fresh sandbox.
+  the default policy verifies HTTP 400, 413 and 422, retries 408 and 425, and skips verification for other
+  4xx responses that reach this path. A retry can start a full episode in a fresh sandbox.
+  For confirmed HTTP 401 or 403 refusals, Harbor reports `provider_credentials_rejected`. With
+  `require_complete=true`, the run stops without an aggregate score. After fixing the credentials, resume
+  to retry the affected episodes and reuse completed results. An explicit `fail` policy keeps a refusal terminal.
   `agent_outcome_policy.by_status_code` overrides these actions. A task-folder run that enables
   `forward_configuration_refusals` reports a 400 for invalid run settings as `model_request_rejected` and skips
   verification. Other execution errors are retried.
