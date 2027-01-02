@@ -80,6 +80,21 @@ checks its name and version. It requires a version change for edits to tracked t
 `dataset.toml`, shared `task_data.py` or `verifier.py`, source revisions, original ID mappings or index content.
 Editing maintainers or the description in `taskset.yaml` leaves the index unchanged.
 
+**Keep the task ID across versions.** If you fix a verifier or move a task folder, keep the same
+`[task].name`. For a task without a `[task]` table, keep the folder name. Use a distinct ID for a
+different task. Pre-commit compares the staged index with the previous commit, and CI compares it
+with the pull request base. If an ID disappears, both checks flag any replacement in the same folder.
+
+Restore an accidental rename and regenerate the index. For an intentional removal, explain it in
+`taskset.yaml` so reviewers can trace the change. For example,
+
+```yaml
+removed_task_ids:
+  example/parse-log: The upstream suite withdrew this task because its input was incomplete.
+```
+
+Omit this field when there are no removals to explain. If a task returns, remove its ID from the list.
+
 For example, increasing the verifier timeout for `fix-git` in `dataset.toml` changes that task's
 `digest` and the `dataset_digest`. All 89 task folders stay the same, so their `folder_digest` values
 stay the same too. The index covers image references in task files. To reproduce the container,

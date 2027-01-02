@@ -59,6 +59,8 @@ class TasksetMetadata(CatalogMetadata):
     intended_use: Literal["training", "evaluation", "both"]
     # Maps a task folder's basename to its pre-conversion ID when that ID cannot be used as a folder name.
     original_task_ids: dict[NonEmptyString, NonEmptyString] = Field(default_factory=dict)
+    # A reason per ID intentionally dropped when publishing a taskset update.
+    removed_task_ids: dict[NonEmptyString, NonEmptyString] = Field(default_factory=dict)
     source_revision: str | None = Field(default=None, pattern=r"^([0-9a-f]{40}|sha256:[0-9a-f]{64})$")
 
     @model_validator(mode="after")
