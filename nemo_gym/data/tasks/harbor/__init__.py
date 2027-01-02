@@ -78,7 +78,14 @@ if TYPE_CHECKING:
     from nemo_gym.data.tasks.harbor.python_verifier import VERIFIER_FILE, VerifierShim, write_shim
     from nemo_gym.data.tasks.harbor.records import BUILT_IMAGES_FILE, IMAGE_CONFIGS_FILE, MAIN_SERVICE
     from nemo_gym.data.tasks.harbor.registry import ImageConfigError
-    from nemo_gym.data.tasks.harbor.task import HarborTask, HarborTurn, built_service_images, discover_tasks, load_task
+    from nemo_gym.data.tasks.harbor.task import (
+        HarborTask,
+        HarborTurn,
+        built_service_images,
+        discover_tasks,
+        load_task,
+        with_agent_timeout_override,
+    )
     from nemo_gym.data.tasks.harbor.task_data import (
         TASK_DATA_FILE,
         TASK_DATA_MODULE,
@@ -150,6 +157,7 @@ _PUBLIC_API = {
     "record_compose_images": "image_configs",
     "reusable_record": "image_configs",
     "task_declares_gpus": "image_configs",
+    "with_agent_timeout_override": "task",
     "without_restated_main_build": "image_configs",
     "wrap_first_instruction": "compose_overlay",
     "write_shim": "python_verifier",

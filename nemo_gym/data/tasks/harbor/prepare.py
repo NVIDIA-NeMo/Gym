@@ -96,7 +96,13 @@ from nemo_gym.data.tasks.harbor.registry import (
     RegistryClient,
     platform_pair,
 )
-from nemo_gym.data.tasks.harbor.task import HarborTask, discover_tasks, is_task_folder, iter_task_folders
+from nemo_gym.data.tasks.harbor.task import (
+    HarborTask,
+    discover_tasks,
+    is_task_folder,
+    iter_task_folders,
+    with_agent_timeout_override,
+)
 from nemo_gym.data.tasks.harbor.task_data import check_task_folders, check_tasks, load_task_data_schema
 from nemo_gym.sandbox.compose_fields import DEFAULT_PLATFORM
 
@@ -230,6 +236,7 @@ def prepare_target(
     registry_credentials: Mapping[str, tuple[str, str]] | None = None,
     agent: str | None = None,
     allow_unsupported_pairing: bool = False,
+    agent_timeout_sec_override: float | None = None,
 ) -> PreparedTaskset:
     """Fetch (for hub references) and load the tasks, then write the rows file.
 
@@ -287,6 +294,10 @@ def prepare_target(
     without editing the dataset's declaration. An ``example`` dataset (``[gym] type``) is refused at the same
     point whatever the harness, before anything is written: that type marks committed smoke-test samples,
     which neither ``gym eval run`` nor ``gym dataset validate`` runs.
+
+    ``agent_timeout_sec_override`` is the server's setting of that name: every task's agent time limit is resolved
+    with it (:func:`~nemo_gym.data.tasks.harbor.task.with_agent_timeout_override`) before its row is written, as the
+    server resolves the task it serves, so each row carries the limit the episode runs under.
     """
     build = build or BuildOptions()
     entry: DatasetEntry | None = None
@@ -446,6 +457,7 @@ def prepare_target(
             raise _no_runnable_task(folder, errors)
     if images is not None:
         print(f"Compose image configurations recorded in {images}")
+    tasks = [with_agent_timeout_override(task, agent_timeout_sec_override) for task in tasks]
     rows_path = output_dir / rows_name
     # A template's rows are labelled by the template (the taskset), not by the `rendered` folder they were loaded
     # from, which every parameterized dataset shares: the label is what groups and filters rows and results.

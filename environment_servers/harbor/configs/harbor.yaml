@@ -35,6 +35,10 @@ harbor_environment_server:
       # `[agent].timeout_sec`, `[verifier].timeout_sec` and `verifier_grace_s`. With one sandbox start it is capped
       # by `default_episode_timeout_seconds`; the sandbox lives for that budget. `false` ignores task timeouts.
       enforce_task_timeouts: true
+      # Harbor's `agent.override_timeout_sec`: one agent time limit for every task and step, ahead of each
+      # `[steps.agent].timeout_sec` and `[agent].timeout_sec`. null: every task keeps its own limit. Sizing for a
+      # 6 h run: benchmarks/terminal_bench_2_1/README.md.
+      agent_timeout_sec_override: null
       harness_setup_allowance_s: 300
       # Bound on a multi-step task's per-step `workdir/setup.sh`; unset, the step's own agent budget applies.
       step_setup_timeout_s: null

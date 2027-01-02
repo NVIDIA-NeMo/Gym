@@ -143,6 +143,21 @@ def test_a_digest_only_run_saved_with_the_default_still_resumes(tmp_path: Path, 
     assert validate_resume(path, current(tmp_path, other), materialized) is not None
 
 
+def test_a_digest_only_harbor_run_resumes_across_both_default_changes(tmp_path: Path, setting: Setting) -> None:
+    # The saved digest includes a collection default and predates Harbor's optional agent time limit.
+    config = collection()
+    before = {**GLOBAL, "harbor": {"environment_servers": {"harbor": {}}}}
+    digest = digest_with(config, before, **{setting.name: setting.default})
+    path, materialized = saved_run(tmp_path, config, digest=digest)
+
+    harbor: dict[str, int | None] = {"agent_timeout_sec_override": None}
+    after = {**GLOBAL, "harbor": {"environment_servers": {"harbor": harbor}}}
+    assert validate_resume(path, current(tmp_path, config, after), materialized) is not None
+    harbor["agent_timeout_sec_override"] = 21600
+    with pytest.raises(ConfigError, match="incompatible resolved configuration"):
+        validate_resume(path, current(tmp_path, config, after), materialized)
+
+
 def test_a_non_default_value_is_operational_and_never_refuses(tmp_path: Path, setting: Setting) -> None:
     # A saved identity names the difference as operational, so a run saved with a non-default value resumes with the
     # drift recorded (first, so no digest recorded in this process knows the value).

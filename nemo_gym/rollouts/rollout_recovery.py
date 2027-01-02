@@ -40,6 +40,7 @@ from omegaconf import OmegaConf
 from omegaconf.errors import InterpolationResolutionError, OmegaConfBaseException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from nemo_gym import component_search_roots
 from nemo_gym.artifacts.rollout_rows import is_no_generation_placeholder
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.secret_utils import is_credential_name, mask_url_passwords
@@ -70,6 +71,7 @@ from nemo_gym.core.failure_kinds import (
 from nemo_gym.core.outcome_policy import OutcomeAction
 from nemo_gym.data.tasks.harbor.materialize import AGENT_TIMEOUT_METADATA_KEY
 from nemo_gym.data.tasks.harbor.materialize import ENVIRONMENT_SERVER_IMPL as HARBOR_ENVIRONMENT_SERVER
+from nemo_gym.server_runtime.entrypoint_flags import entrypoint_config_default
 from nemo_gym.utils.path_utils import (
     attempt_extension_path_for,
     failures_path_for,
@@ -1161,11 +1163,13 @@ def _configuration_identity(
     )
 
 
-# Null defaults a server config once declared and later dropped. Null and absent resolve alike, so a run saved while a
-# config still declared them resumes on the config without them; any other difference keeps the identities apart.
+# Null defaults a server config once declared and later dropped, or added later. Null and absent resolve alike, so a
+# run saved with or without them resumes on the config the other way; any other difference keeps the identities apart.
 # These are the settings whose default is null, so only here a null and an absent setting are the same identity.
 _REMOVED_NULL_DEFAULTS: dict[tuple[str, str], tuple[str, ...]] = {
     ("responses_api_models", "vllm_model"): ("chat_template_kwargs", "sampling_overrides", "extra_body"),
+    # Added with the Harbor agent time limit: null keeps each task's own limit, as a config without the key did.
+    ("environment_servers", "harbor"): ("agent_timeout_sec_override",),
 }
 
 
@@ -1237,6 +1241,8 @@ def _legacy_config_digests(identity: dict, config: Mapping[str, Any] | None = No
     """
     digests: dict[str, tuple[str, ...]] = {}
     for base in _earlier_collection_forms(identity, config or {}):
+        # An older run can include a collection default but predate a server's new null default.
+        digests.setdefault(_digest(_without_null_defaults(base)), ())
         for digest, restored in _null_default_digests(base).items():
             digests.setdefault(digest, restored)
     return digests
@@ -1339,6 +1345,8 @@ _SEMANTIC_KEYS = frozenset(
         "sampling_overrides",
         "extra_body",
         "chat_template_kwargs",
+        # an agent time limit that replaces every task's own: a 3-hour and a 6-hour budget score differently
+        "agent_timeout_sec_override",
     }
 )
 # A setting named like this is operational (timeouts, retries, transport, ports, concurrency, health, paths, tracking),
@@ -1409,6 +1417,82 @@ def _dotted(path: tuple[str, ...]) -> str:
     return ".".join(path) or "<root>"
 
 
+# The settings each harness caps the task's agent budget with (the ceiling its `resolve_agent_timeout` gets, or the
+# limit it applies to the seed's `agent_timeout_sec`); most harnesses use "timeout". Several settings cap together.
+# Setup, model-call, verifier and episode timeouts are independent of the agent budget.
+_AGENT_CEILINGS = {
+    "browsecomp_agent": ("sandbox_runner_timeout_seconds", "rollout_timeout_s"),
+    "harbor_oracle_agent": ("max_solve_timeout_s",),
+    "hermes_agent": ("sandbox_runner_timeout_seconds",),
+    "langchain_deepagents_agent": ("sandbox_runner_timeout_seconds",),
+    "legal_agent_bench_native": ("agent_timeout_seconds",),
+    "mini_swe_agent": ("sandbox_runner_timeout_seconds",),
+    "miniswe_sandboxed_agent": ("agent_timeout_sec", "agent_max_timeout_sec"),
+    "react_toolbelt_agent": ("wall_clock_timeout_sec",),
+    "simple_agent": ("sandbox_runner_timeout_seconds",),
+    "stirrup_agent": ("sandbox_runner_timeout_seconds",),
+    "terminus_2_sandboxed_agent": ("sandbox_timeout",),
+}
+
+
+def _ceiling_default(harness: str, config: Mapping[str, Any], field: str) -> float | None:
+    """The value a harness gives a ceiling its config omits, read from its config class's source: None when the
+    default sets no ceiling or the source does not settle it (the omission then counts as no ceiling)."""
+    entrypoint = config.get("entrypoint") or "app.py"
+    for root in component_search_roots():
+        path = root / "responses_api_agents" / harness / str(entrypoint)
+        if path.is_file():
+            known, default = entrypoint_config_default(path, field)
+            return _seconds(default) if known else None
+    return None
+
+
+def _seconds(value: object) -> float | None:
+    """A ceiling as a number of seconds; None (no ceiling) for null or anything that is not a number."""
+    if isinstance(value, bool):
+        return None
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _harbor_agent_budgets(identity: dict) -> dict[str, float]:
+    """The effective agent budget of each harness a Harbor server with ``agent_timeout_sec_override`` serves: the
+    override capped by the harness's ceilings, an omitted ceiling counted at its default. Keyed by the harness's
+    settings path."""
+    budgets: dict[str, float] = {}
+    for _, kind, implementation, settings in _server_settings(identity):
+        if (kind, implementation) != ("environment_servers", "harbor"):
+            continue
+        override = settings.get("agent_timeout_sec_override")
+        if override is None:
+            continue
+        agent = (settings.get("agent_server") or {}).get("name")
+        harnesses = identity["servers"].get(agent, {}).get("responses_api_agents", {})
+        for harness, config in harnesses.items():
+            caps = [
+                value
+                for field in _AGENT_CEILINGS.get(harness, ("timeout",))
+                if (value := _seconds(config[field]) if field in config else _ceiling_default(harness, config, field))
+                is not None
+            ]
+            budget = min([float(override), *caps])
+            # A shared harness can serve several Harbor instances. The largest request exposes
+            # every change to a binding ceiling.
+            key = f"servers.{agent}.responses_api_agents.{harness}"
+            budgets[key] = max(budgets.get(key, 0.0), budget)
+    return budgets
+
+
+def _changes_harbor_budget(path: tuple[str, ...], old: Mapping[str, float], new: Mapping[str, float]) -> bool:
+    """Whether ``path`` is an agent-budget ceiling of a harness whose effective Harbor budget differs."""
+    if len(path) != 5 or path[0] != "servers" or path[2] != "responses_api_agents":
+        return False
+    harness = _dotted(path[:4])
+    return path[4] in _AGENT_CEILINGS.get(path[3], ("timeout",)) and old.get(harness) != new.get(harness)
+
+
 def _configuration_drift(
     path: Path, saved: "RunManifest", current: "RunManifest"
 ) -> tuple[list[str], list[str]] | None:
@@ -1425,9 +1509,12 @@ def _configuration_drift(
     # An identity an earlier Gym saved may hold credentials: compare on its credential-safe form.
     saved_identity = _credential_safe(identity)
     current_identity = _CONFIG_IDENTITIES[current.config_digest]
+    old_budgets, new_budgets = _harbor_agent_budgets(saved_identity), _harbor_agent_budgets(current_identity)
     paths = _differing_paths(saved_identity, current_identity)
 
     def semantic(path: tuple[str, ...]) -> bool:
+        if _changes_harbor_budget(path, old_budgets, new_budgets):
+            return True
         # The images digest is compared only for a moved folder; an unmoved folder resumes as before.
         if _is_taskset_field(path, "images_digest"):
             return False
