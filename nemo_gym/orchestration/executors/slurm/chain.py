@@ -655,8 +655,9 @@ class ChainRecovery:
         a job.sh rendered before that option would reset them, so it is refused. ``accounting_snapshot`` is the
         collected evidence's ``accounting_snapshot``; it is required with ``keep_budget`` and rechecked under the
         resubmit lock before anything in the job dir changes, so a decision made on stale accounting is refused.
-        ``accounting_reconciled`` (with ``keep_budget``) admits the requeue marker that the collected evidence
-        reconciled from terminal scheduler records; it is replaced by a note just before the job is queued.
+        ``accounting_reconciled`` (with ``keep_budget`` or ``fresh_restart``) admits the requeue marker that the
+        collected evidence reconciled from terminal scheduler records; it is replaced by a note just before the job is
+        queued.
         ``repin`` (with ``keep_budget`` and ``repin_reason``) continues the run on that full Gym commit, which must be
         this launcher's: under the lock, after the live-job and snapshot checks, job.sh and resolved-config.yaml are
         rendered again with the new ref (and the MLflow pin tags that named the old one), the old files are kept
@@ -752,7 +753,10 @@ class ChainRecovery:
                     f"then {write_collector_config(True)}; else {write_collector_config(False)}; fi"
                 ]
             snapshot_check = []
-            reconciled = keep_budget and accounting_reconciled and accounted_walltime_s is not None
+            # A fresh restart starts a fresh budget, so only a kept one needs the accounted walltime itself.
+            reconciled = accounting_reconciled and (
+                fresh_restart or (keep_budget and accounted_walltime_s is not None)
+            )
             if keep_budget or fresh_restart:
                 stale = "run accounting changed since the recovery evidence was collected; collect it again"
                 if accounting_snapshot is None:
@@ -800,8 +804,15 @@ class ChainRecovery:
                 budget_update = [f"python3 -c {shlex.quote(update)} || fail 'cannot preserve accounted walltime'"]
             restart_note = (
                 [
+                    # The exit trap puts the marker back unless the job was queued: a refused restart must not leave
+                    # its note in place of an unknown-accounting marker, which a later attempt has to check again.
+                    "if [ -e .gym_chain_incomplete ]; then "
+                    "_gym_marker=$(cat .gym_chain_incomplete) || fail 'cannot read the chain marker'; "
+                    '_gym_restore_marker() { [[ "$_gym_submit_confirmed" == 1 ]] || '
+                    "printf '%s\\n' \"$_gym_marker\" > .gym_chain_incomplete; }; else "
+                    '_gym_restore_marker() { [[ "$_gym_submit_confirmed" == 1 ]] || rm -f .gym_chain_incomplete; }; fi',
                     f"printf '%s\\n' {shlex.quote(self._fresh_restart_note(config, record, max_walltime))} "
-                    "> .gym_chain_incomplete || fail 'cannot record the fresh restart'"
+                    "> .gym_chain_incomplete || fail 'cannot record the fresh restart'",
                 ]
                 if fresh_restart
                 else []
@@ -828,9 +839,9 @@ class ChainRecovery:
                         "> .gym_chain_incomplete || return; fi; "
                         f"rm -f {_RESUBMIT_LOCK}; }}",
                         "_gym_restore_repin() { :; }; _gym_restore_extension() { :; }; _gym_restore_operator() { :; }; "
-                        "_gym_restore_attempts() { :; }; _gym_restore_rerun_masked() { :; }",
+                        "_gym_restore_attempts() { :; }; _gym_restore_rerun_masked() { :; }; _gym_restore_marker() { :; }",
                         "trap '_gym_restore_operator; _gym_restore_extension; _gym_restore_attempts; "
-                        "_gym_restore_rerun_masked; _gym_restore_repin; "
+                        "_gym_restore_rerun_masked; _gym_restore_repin; _gym_restore_marker; "
                         "_gym_release_resubmit_lock' EXIT",
                         f'[ ! -e {SUBMITTING_NAME} ] || fail "the submission still waits for sbatch to answer, so a '
                         f'job may yet be queued; remove $PWD/{SUBMITTING_NAME} if no submit is running"',
@@ -912,7 +923,7 @@ class ChainRecovery:
                                 f"printf '%s\\n' {shlex.quote(REQUEUE_RECONCILED_NOTE)} > .gym_chain_incomplete "
                                 "|| fail 'cannot record the reconciled accounting'"
                             ]
-                            if reconciled
+                            if reconciled and not fresh_restart
                             else []
                         ),
                         *operator_commands,
