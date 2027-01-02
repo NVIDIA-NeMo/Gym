@@ -244,6 +244,39 @@ class TestDefaultMessagesRoute:
             "the environment",
         ]
 
+    def test_document_block_is_served_as_the_note_when_configured(self) -> None:
+        body = {
+            "model": "synthetic",
+            "max_tokens": 8,
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call", "name": "Read", "input": {}}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "call", "content": "PDF file read: report.pdf"},
+                        {
+                            "type": "document",
+                            "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBE"},
+                        },
+                    ],
+                },
+            ],
+        }
+        client, server = _client(_BodyOnlyModel, anthropic_document_note="The file was not read.")
+        assert client.post("/v1/messages", json=body).status_code == 200
+        assert [item.type for item in server.last_params.input] == ["function_call", "function_call_output", "message"]
+        assert server.last_params.input[2].role == "user"
+        assert server.last_params.input[2].content == "The file was not read."
+
+        # Without the setting the conversion raises, which a server answers with HTTP 500.
+        client, _ = _client(_BodyOnlyModel)
+        with pytest.raises(NotImplementedError, match="document"):
+            client.post("/v1/messages", json=body)
+
+    def test_empty_document_note_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="anthropic_document_note"):
+            _config(anthropic_document_note="")
+
     def test_messages_route_registered_alongside_openai_routes(self) -> None:
         server = _BodyOnlyModel(config=_config(), server_client=MagicMock(spec=ServerClient, global_config_dict={}))
         paths = {route.path for route in server.setup_webserver().routes}

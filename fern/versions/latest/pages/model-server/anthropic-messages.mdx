@@ -12,6 +12,7 @@ Every NeMo Gym model server speaks the [Anthropic Messages API](https://docs.ant
 
 The conversion forwards `output_config.effort` when the model server sets [`forward_anthropic_reasoning_effort`](/model-server/vllm) or the model call carries a training row effort. With a row effort, a helper can also send `thinking.type: disabled` to turn thinking off for that call. A model server that does not send its backend the reasoning effort of a request refuses the setting at startup.
 The conversion passes a `system` message that follows a message of another role on with its role unless the model server sets [`anthropic_nonleading_system_note`](/model-server/vllm), which hands the message to the backend as a user message.
+A request with a `document` block in a message, such as a PDF that the Claude Code CLI attaches when its Read tool reads one whole, fails with HTTP 500 unless the model server sets [`anthropic_document_note`](/model-server/vllm): the backend then gets that setting's text in place of the document.
 
 Buffered SSE also supports [external token staging](/model-server/model-call-capture#buffered-sse-with-external-token-staging).
 The inference worker stores training tokens separately, and Gym replays the completed answer as SSE.

@@ -319,6 +319,7 @@ class AnthropicConverter:
         *,
         forward_reasoning_effort: bool = False,
         nonleading_system_note: str | None = None,
+        document_note: str | None = None,
     ) -> NeMoGymResponseCreateParamsNonStreaming:
         """Inverse of ``responses_to_anthropic`` (the request direction).
 
@@ -327,12 +328,17 @@ class AnthropicConverter:
         the effort of ``output_config`` becomes the Responses ``reasoning.effort``; without it, the effort
         is dropped. With ``nonleading_system_note``, a ``system`` message that follows a message of another role
         becomes a user message that begins with the note (``_nonleading_system_messages_as_user``).
+        With ``document_note``, a ``document`` block of a message becomes a text block that holds the note
+        (``_document_blocks_as_text``); without it, the conversion raises on such a block.
 
         ``anthropic_body`` is hinted with the Anthropic SDK's native ``MessageCreateParams``
         (a TypedDict union, so it accepts ``stream: true``). It's a type hint only — at runtime
         the value is the raw request dict; we read fields defensively so the proxy stays
         permissive toward unknown / future-beta fields the Claude Code CLI may send.
         """
+        if document_note is not None:
+            messages = self._document_blocks_as_text(anthropic_body.get("messages", []), document_note)
+            anthropic_body = {**anthropic_body, "messages": messages}
         if nonleading_system_note is not None:
             messages = self._nonleading_system_messages_as_user(
                 anthropic_body.get("messages", []), nonleading_system_note
@@ -372,6 +378,38 @@ class AnthropicConverter:
         if isinstance(system, str):
             return system
         return "\n".join(block["text"] for block in system if block.get("type") == "text" and block.get("text"))
+
+    def _document_blocks_as_text(self, messages: list[dict[str, Any]], note: str) -> list[dict[str, Any]]:
+        """Return ``messages`` with each ``document`` block as a text block that holds ``note``.
+
+        A document block is replaced where it is a block of a message and where a ``tool_result`` block of a
+        message holds it among its content blocks. The content blocks of a ``mid_conv_system`` block are covered
+        as well, for the nonleading system messages that ``_nonleading_system_messages_as_user`` unwraps; the
+        conversion of the messages takes no ``mid_conv_system`` block otherwise. The source of a document is
+        dropped, so the note is all that the model sees of the file. Every other block, and a content that is not
+        a list, is passed on as it is, and neither ``messages`` nor a block of them is changed in place.
+        """
+
+        def as_text(blocks: list[Any]) -> list[Any]:
+            replaced: list[Any] = []
+            for block in blocks:
+                if isinstance(block, dict) and block.get("type") == "document":
+                    block = {"type": "text", "text": note}
+                elif (
+                    isinstance(block, dict)
+                    and block.get("type") in ("tool_result", "mid_conv_system")
+                    and isinstance(block.get("content"), list)
+                ):
+                    block = {**block, "content": as_text(block["content"])}
+                replaced.append(block)
+            return replaced
+
+        return [
+            {**message, "content": as_text(message["content"])}
+            if isinstance(message.get("content"), list)
+            else message
+            for message in messages
+        ]
 
     def _nonleading_system_messages_as_user(self, messages: list[dict[str, Any]], note: str) -> list[dict[str, Any]]:
         """Return ``messages`` with each ``system`` message after the first message of another role as a user message.
