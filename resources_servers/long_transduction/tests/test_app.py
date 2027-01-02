@@ -116,6 +116,14 @@ async def test_verify_all_task_types(
         assert result.cell_accuracy is None
 
 
+@pytest.mark.parametrize("kind,payload,gold", CASES, ids=[case[0] for case in CASES])
+async def test_code_fence_keeps_full_credit_for_all_task_types(
+    server: LongTransductionServer, kind: str, payload: dict[str, object], gold: str
+) -> None:
+    result = await server.verify(make_request({"type": kind, **payload}, f"```\n{gold}\n```"))
+    assert result.reward == 1.0
+
+
 async def test_partial_arithmetic_credit_and_default_type(server: LongTransductionServer) -> None:
     result = await server.verify(
         make_request({"expressions": [{"expr": "1+2", "answer": 3}, {"expr": "2+3", "answer": 5}]}, "1+2=3\n2+3=9")

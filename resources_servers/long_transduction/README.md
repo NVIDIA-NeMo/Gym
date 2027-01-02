@@ -21,7 +21,8 @@ Extra output beyond the expected items is not penalized. Arithmetic reward check
 the answer separately from expression copying; `item_scores` records copying,
 answer correctness, and self-consistency. CSV scoring ignores the row/column label
 text and compares cells positionally. Variable expansion ignores case and normalizes
-whitespace. These tolerances are part of the scoring definition.
+whitespace. A Markdown code fence around the answer does not change the score. These
+tolerances are part of the scoring definition.
 
 By default, `strip_reasoning: true` removes text preceding the last `</think>` or
 Harmony final-channel marker. An unfinished reasoning block produces an empty
