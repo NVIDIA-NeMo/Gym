@@ -227,3 +227,82 @@ def test_same_item_id_with_different_token_values_keeps_the_entire_group(field):
 
     assert copy_item == before
     assert result["response"]["output"][0] == _item(**IDS)
+
+
+@pytest.mark.parametrize("chat", [False, True])
+def test_linked_turn_tokens_round_trip_through_its_call(chat):
+    from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record, _turn_content
+
+    item = _training_item(routed_experts=[[[1, 2]], [[3, 4]]])
+    response = (
+        {"choices": [{"message": {"content": "ok", "reasoning_content": "think", "tool_calls": [], **IDS}}]}
+        if chat
+        else {"output": [{"type": "reasoning", "id": "r", "summary": []}, item, {"type": "function_call"}]}
+    )
+    result = {
+        "response": {"output": [_item("final", **IDS)]},
+        "ng_model_call_capture": {"calls": [{"model_call_id": "c", "response": response, "tokens_in": 3}]},
+        "ng_agent_observations": {
+            "source": "test",
+            "records": [
+                {"kind": "agent_invocation", "invocation_id": "root", "model_calls": [{"model_call_id": "c"}]}
+            ],
+        },
+    }
+    _attach_trajectory_record({"_ng_task_index": 0, "_ng_rollout_index": 0}, result)
+    before = copy.deepcopy(result)
+    assert strip_duplicate_token_metadata(result) == (3 if chat else 4)
+    assert strip_duplicate_token_metadata(result) == 0
+    assert result["response"] == before["response"]
+    saved = TrajectoryRecord.model_validate_json(json.dumps(result["ng_trajectory"]))
+    [call] = saved.model_calls
+    [turn] = saved.turns
+    assert call.response == response
+    assert call.token_stats.prompt_tokens == 3
+    assert turn.model_calls[0].model_call_id == call.model_call_id == "c"
+    assert turn.reasoning_content == before["ng_trajectory"]["turns"][0]["reasoning_content"]
+    assert turn.answer == (
+        {"content": "ok", "tool_calls": []}
+        if chat
+        else [{k: v for k, v in item.items() if k not in TOKEN_METADATA_FIELDS}, {"type": "function_call"}]
+    )
+    assert _turn_content(None, call.response)[1] == before["ng_trajectory"]["turns"][0]["answer"]
+
+
+@pytest.mark.parametrize("case", ["missing", "unknown", "multiple", "duplicate", "conflict", "different", "partial"])
+def test_unproven_producer_turn_keeps_its_tokens(case):
+    result = _result()
+    result.pop("response")
+    trajectory = result["ng_trajectory"]
+    [turn] = trajectory["turns"]
+    [call] = trajectory["model_calls"]
+    turn["model_calls"] = [{"model_call_id": "call-1"}]
+    if case == "missing":
+        turn.pop("model_calls")
+    elif case == "unknown":
+        turn["model_calls"][0]["model_call_id"] = "other"
+    elif case == "multiple":
+        turn["model_calls"].append({"model_call_id": "other"})
+    elif case == "duplicate":
+        trajectory["model_calls"].append(copy.deepcopy(call))
+    elif case == "conflict":
+        turn["model_calls"][0]["response_id"] = "different"
+    elif case == "different":
+        turn["answer"][0]["generation_log_probs"] = [-0.5, -0.5]
+    elif case == "partial":
+        del call["response"]["output"][0]["generation_token_ids"]
+    before = copy.deepcopy(result)
+    assert strip_duplicate_token_metadata(result) == 0
+    assert result == before
+
+
+def test_producer_turn_can_share_an_item_with_the_call():
+    result = _result()
+    result.pop("response")
+    trajectory = result["ng_trajectory"]
+    [turn] = trajectory["turns"]
+    turn["model_calls"] = [{"model_call_id": "call-1"}]
+    turn["answer"] = trajectory["model_calls"][0]["response"]["output"]
+    assert strip_duplicate_token_metadata(result) == 3
+    assert turn["answer"] == [_item()]
+    assert trajectory["model_calls"][0]["response"]["output"] == [_item(**IDS)]
