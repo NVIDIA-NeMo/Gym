@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from nemo_gym.client import ServerClient
-from nemo_gym.core import NeMoGymResponse
+from nemo_gym.core import NeMoGymResponse, RequestFailureLog
 from resources_servers.agentic_turn_simulation_judge import app as app_module
 from resources_servers.agentic_turn_simulation_judge.app import (
     AgenticTurnSimulationJudgeConfig,
@@ -269,6 +269,44 @@ class TestVerify:
         assert (response.reward, response.parse_ok, response.parse_error) == (0.0, False, "internal")
         assert response.mask_sample is True and response.failure_kind == "verifier_error"
         assert response.failure_reason == "RuntimeError: bug"
+
+
+class TestFailedPolicyResponseIsRecorded:
+    """A policy response that failed is scored as a parse failure, as before. It is also recorded."""
+
+    @staticmethod
+    def _recorded(log: RequestFailureLog) -> list:
+        return [e for e in log.report.events.values() if e.operation == "scored_despite_failure"]
+
+    @pytest.mark.parametrize("text", [None, YES[:20]], ids=["empty", "partial"])
+    async def test_a_failed_response_is_scored_as_before_and_recorded(self, text: str | None) -> None:
+        request = make_request(text)
+        failed = request.response.model_copy(update={"status": "failed"})
+        with RequestFailureLog.capture() as log:
+            response = await make_server().verify(request.model_copy(update={"response": failed}))
+        assert (response.reward, response.parse_ok, response.mask_sample) == (0.0, False, False)  # unchanged
+        (event,) = self._recorded(log)
+        assert (event.boundary.value, event.failure_kind, event.stage) == (
+            "resources_server",
+            "model_request_error",
+            "verification",
+        )
+
+    async def test_a_policy_response_with_an_error_is_recorded_with_its_message(self) -> None:
+        request = make_request(None)
+        errored = NeMoGymResponse.model_validate(
+            request.response.model_dump() | {"error": {"code": "server_error", "message": "the model server failed"}}
+        )
+        with RequestFailureLog.capture() as log:
+            await make_server().verify(request.model_copy(update={"response": errored}))
+        (event,) = self._recorded(log)
+        assert event.failure_reason == "the model server failed"
+
+    @pytest.mark.parametrize("text", [YES, "not json"], ids=["good", "malformed"])
+    async def test_a_completed_response_records_nothing(self, text: str) -> None:
+        with RequestFailureLog.capture() as log:
+            await make_server().verify(make_request(text))
+        assert self._recorded(log) == []
 
 
 class TestServer:
