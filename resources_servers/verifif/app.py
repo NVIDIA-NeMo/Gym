@@ -727,7 +727,9 @@ class TuringVIFResourcesServer(SimpleResourcesServer):
     def _aggregate_scores(self, scores: List[float]) -> float:
         """Combine per-check scores into a single reward using the configured mode."""
         if not scores:
-            return 1.0
+            # No checks ran, so nothing was verified; fail closed instead of
+            # paying full reward for an ungraded response.
+            return 0.0
 
         mode = self.config.aggregation_mode
 
@@ -783,6 +785,27 @@ class TuringVIFResourcesServer(SimpleResourcesServer):
                     )
                 )
                 is_following_list.append(False)
+
+            return TuringVIFVerifyResponse(
+                **body.model_dump(),
+                reward=0.0,
+                follow_all_instructions=False,
+                follow_instruction_list=is_following_list,
+                validation_results=validation_results,
+            )
+
+        # A request with no instructions and no llm_judge items checks nothing;
+        # fail closed like the schema-error path above rather than paying a
+        # vacuous full reward downstream.
+        if not body.instructions and not body.llm_judge:
+            validation_results.append(
+                ValidationResult(
+                    instruction="no_instructions",
+                    status="Failed",
+                    message="Verify request has no instructions and no llm_judge items; nothing to grade.",
+                )
+            )
+            is_following_list.append(False)
 
             return TuringVIFVerifyResponse(
                 **body.model_dump(),
