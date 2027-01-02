@@ -4947,6 +4947,56 @@ def test_session_requires_every_native_prompt_image(setup, ending, retained):
             assert (invocation["status"], invocation["error_type"]) == ("failed", None)
 
 
+def test_prompt_images_are_counted_in_the_root_invocation_when_a_subagent_file_comes_first(setup):
+    """The session files can join in an order that puts a subagent's file first. Its own records hold no prompt
+    image: they start after the copy of its parent's context, at its subagent_history_start_ordinal."""
+    agent, sandbox = setup
+    prompt = {"type": "message", "role": "user", "content": [image_part(), image_part()]}
+    task = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Subagent task"}]}
+    parent_meta = {"type": "session_meta", "payload": {"id": "parent", "source": "exec"}}
+    subagent_meta = {
+        "type": "session_meta",
+        "payload": {
+            "id": "child",
+            "source": {"subagent": {"thread_spawn": {"parent_thread_id": "parent", "depth": 1}}},
+            "subagent_history_start_ordinal": 3,
+        },
+    }
+    files = [
+        [
+            subagent_meta,
+            parent_meta,
+            {"type": "response_item", "payload": prompt},
+            {"type": "response_item", "payload": task},
+        ],
+        [parent_meta, {"type": "response_item", "payload": prompt}],
+    ]
+    native = "\n".join(
+        json.dumps(record | {"timestamp": "2026-12-31T12:00:00Z", "ordinal": ordinal})
+        for records in files
+        for ordinal, record in enumerate(records)
+    )
+    publish = sandbox.publish
+
+    def publish_sessions():
+        publish()
+        sandbox.files[f"{sandbox.directory}/native_session.jsonl"] = native
+
+    sandbox.publish = publish_sessions
+    body = {"input": [{"role": "user", "content": [image_part(), image_part()]}]}
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json=body)
+        assert result.status_code == 200, result.text
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+        assert closed.status_code == 200, closed.text
+    records = closed.json()["agent_observations"]["records"]
+    invocations = [record for record in records if record["kind"] == "agent_invocation"]
+    # The subagent's invocation comes first, and the root, whose prompt holds both images, completed.
+    assert [record["parent_invocation_id"] is None for record in invocations] == [False, True]
+    assert invocations[1]["status"] == "completed"
+
+
 @pytest.mark.parametrize(
     "role,part,detail",
     [

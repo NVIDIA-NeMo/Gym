@@ -1540,7 +1540,11 @@ class CodexAgent(SimpleResponsesAPIAgent):
             )
             if media and status != "failed" and not cleanup["timed_out"]:
                 # Codex replaces images it cannot decode with text and continues without them.
-                invocation = state.observations.records[0]
+                invocation = next(
+                    record
+                    for record in state.observations.records
+                    if isinstance(record, AgentInvocation) and record.invocation_id == invocation_id
+                )
                 image_count = max(
                     (
                         sum(

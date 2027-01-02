@@ -373,7 +373,12 @@ Parent links come from session metadata, and spawning tool references come from 
 `spawn_agent` result. A child's completion status comes from its own terminal events, not
 the root process exit. Unsupported or incomplete hierarchy metadata remains an observation
 gap; it must not be treated as a fully attributed training trajectory. This mapping is tested
-with Codex 0.144.4, including child compaction.
+with Codex 0.144.4, including child compaction, and with child session files in the form that
+Codex 0.177.3 writes in its paginated history mode, the default of its local thread store. Such a
+file holds a copy of the context that the child inherited after the child's own `session_meta`
+record and before the record whose `ordinal` is `subagent_history_start_ordinal`. The reader
+leaves that copy out of the child's records. In Codex's other history mode a child's file holds
+the copy without that field, and the reader still reports `subagent_hierarchy_unavailable`.
 Known model-metadata/compaction warnings remain visible as gaps after clean completion or a gradable model/wall-time limit.
 So does the deprecation notice of the `multi_agent` key of `[features]`, with the gap code `config_key_deprecated` (see `features` under [Configuration](#configuration)).
 
