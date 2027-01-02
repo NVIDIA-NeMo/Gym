@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from fastapi.encoders import jsonable_encoder
+from omegaconf import OmegaConf
 from pydantic import ValidationError
 from pytest import approx, fixture, mark, raises
 
@@ -100,6 +101,60 @@ class TestApp:
         cfg.judge_equal_label = "[[A=B]]"
         cfg.judge_not_equal_label = "[[A!=B]]"
         return cfg
+
+    def test_nl2bash_uses_bash_prompt(self, config, monkeypatch):
+        root = Path(__file__).resolve().parents[1]
+
+        yaml_config = OmegaConf.load(root / "configs/nl2bash-equivalency.yaml")
+
+        fields = OmegaConf.to_container(
+            yaml_config.equivalence_llm_judge.resources_servers.equivalence_llm_judge,
+            resolve=True,
+        )
+
+        judge_config = LLMJudgeResourcesServerConfig.model_validate(
+            {
+                **fields,
+                "host": config.host,
+                "port": config.port,
+                "name": config.name,
+            }
+        )
+
+        monkeypatch.chdir(root)
+
+        server = LLMJudgeResourcesServer(
+            config=judge_config,
+            server_client=MagicMock(spec=ServerClient),
+        )
+
+        assert "You are a meticulous Bash command grader." in server._judge_prompt_template
+
+    @mark.parametrize(
+        "field",
+        [
+            "judge_prompt_template",
+            "judge_prompt_template_path",
+        ],
+    )
+    def test_unknown_judge_config_key_is_rejected(self, config, field):
+        fields = config.model_dump()
+        fields[field] = "invalid"
+
+        with raises(ValidationError, match=field):
+            LLMJudgeResourcesServerConfig.model_validate(fields)
+
+    def test_config_metadata_remains_compatible(self, config):
+        fields = config.model_dump()
+        fields.update(
+            verified=True,
+            description="Example benchmark",
+            value="Benchmark evaluation",
+        )
+
+        result = LLMJudgeResourcesServerConfig.model_validate(fields)
+
+        assert result.judge_prompt_template_fpath == config.judge_prompt_template_fpath
 
     async def test_reverify_mode(self, config: LLMJudgeResourcesServerConfig) -> None:
         resources_server = LLMJudgeResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
