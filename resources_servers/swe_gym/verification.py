@@ -222,12 +222,19 @@ def grade(statuses: dict[str, str], fail_to_pass: Iterable[str], pass_to_pass: I
     compared after ``normalize_test_id`` so pytest's escaped non-ASCII parameters match the dataset's.
     """
 
-    observed = {normalize_test_id(name): status for name, status in statuses.items()}
+    observed: dict[str, str] = {}
+    for name, status in statuses.items():
+        key = normalize_test_id(name)
+        # Two printed ids can become one (bytes ``a\d``, text ``a\\d``): the one that did not pass stays.
+        if observed.get(key, "PASSED") in PASSING_STATUSES:
+            observed[key] = status
 
     def split(names: Iterable[str]) -> tuple[list[str], list[str]]:
         passed, failed = [], []
         for name in names:
-            (passed if observed.get(normalize_test_id(name)) in PASSING_STATUSES else failed).append(name)
+            # A listed ``a\nb`` may be pytest's own escape or a decoded ``a\\nb``: every reading that ran has to pass.
+            seen = {observed.get(name), observed.get(normalize_test_id(name))} - {None}
+            (passed if seen and seen <= PASSING_STATUSES else failed).append(name)
         return passed, failed
 
     f2p_passed, f2p_failed = split(fail_to_pass)

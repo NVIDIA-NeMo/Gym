@@ -167,6 +167,7 @@ class TestNormalizeTestId:
             (r"t[https://example.verm\xf6gensberatung]", "t[https://example.vermögensberatung]"),
             (r"t[\u73e0\u5b9d]", "t[珠宝]"),
             (r"t[a\nb]", "t[a\nb]"),
+            (r"t[(\\d)]", r"t[(\d)]"),
             ("t[already-decoded-ñ]", "t[already-decoded-ñ]"),
             ("t[plain]", "t[plain]"),
         ],
@@ -195,6 +196,33 @@ class TestGrade:
     def test_escaped_observed_ids_match_the_datasets_decoded_ones(self) -> None:
         statuses = {r"tests/s3.py::t[/the-key-un\xeecode/test]": "PASSED"}
         assert grade(statuses, ["tests/s3.py::t[/the-key-unîcode/test]"], [])["resolved"] is True
+
+    @pytest.mark.parametrize("listed", [r"t[(\d)]", r"t[windows\relpath]", r"t[C:\new]"])
+    def test_a_listed_backslash_matches_the_doubled_one_pytest_prints(self, listed) -> None:
+        printed = listed.replace("\\", "\\\\")
+        assert grade({printed: "PASSED"}, [listed], [])["resolved"] is True
+        assert grade({printed: "FAILED"}, [listed], [])["resolved"] is False
+
+    @pytest.mark.parametrize(
+        "printed, listed",
+        [
+            ((r"t[a\d]", r"t[a\\d]"), [r"t[a\d]"]),  # bytes and text: one id once decoded
+            ((r"t[a\nb]", r"t[a\\nb]"), ["t[a\nb]", r"t[a\nb]"]),  # a line end, and a backslash before an n
+        ],
+    )
+    @pytest.mark.parametrize("first", [0, 1])
+    @pytest.mark.parametrize("red", [0, 1])
+    def test_a_failure_is_not_hidden_by_an_id_that_differs_in_a_backslash(self, printed, listed, first, red) -> None:
+        order = (printed[first], printed[1 - first])
+        assert grade({name: "PASSED" for name in order}, listed, [])["resolved"] is True
+        statuses = {name: "FAILED" if name == printed[red] else "PASSED" for name in order}
+        assert grade(statuses, listed, [])["resolved"] is False
+
+    def test_ids_without_a_backslash_are_graded_as_they_stand(self) -> None:
+        statuses = {"t::a": "PASSED", "t::b[é]": "XFAIL", "t::c": "FAILED"}
+        report = grade(statuses, ["t::a", "t::b[é]", "t::c"], ["t::missing"])
+        assert report["FAIL_TO_PASS"] == {"success": ["t::a", "t::b[é]"], "failure": ["t::c"]}
+        assert report["PASS_TO_PASS"] == {"success": [], "failure": ["t::missing"]}
 
     def test_reports_which_tests_failed(self) -> None:
         report = grade({"t::a": "FAILED", "t::b": "PASSED"}, ["t::a", "t::b"], [])

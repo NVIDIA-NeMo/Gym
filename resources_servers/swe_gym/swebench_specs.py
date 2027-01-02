@@ -395,7 +395,7 @@ def pytest_command(repo: str, version: str, test_patch: str) -> str:
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
-_ESCAPE = re.compile(r"\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[nrt])")
+_ESCAPE = re.compile(r"\\(?:\\|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[nrt])")
 
 
 def normalize_test_id(test_id: str) -> str:
@@ -403,14 +403,15 @@ def normalize_test_id(test_id: str) -> str:
 
     pytest escapes non-ASCII and control characters in parameter ids (``test_x[un\\xeecode]``), while
     SWE-Gym's FAIL_TO_PASS / PASS_TO_PASS lists carry the decoded characters (``test_x[unîcode]``). Decoding
-    the escapes here makes the two agree; an id that already holds the characters is unchanged.
+    the escapes here makes the two agree; an id that already holds the characters is unchanged. pytest also
+    doubles a backslash (``test_x[(\\\\d)]``), and the lists carry one (``test_x[(\\d)]``).
     """
 
     def decode(match: re.Match) -> str:
         body = match.group(0)[1:]
         if body[0] in "xuU":
             return chr(int(body[1:], 16))
-        return {"n": "\n", "r": "\r", "t": "\t"}[body]
+        return {"n": "\n", "r": "\r", "t": "\t", "\\": "\\"}[body]
 
     return _ESCAPE.sub(decode, test_id)
 
