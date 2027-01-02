@@ -21,9 +21,7 @@ RUN chown node:node /app
 USER node
 
 # overrides: motion-dom/motion-utils keep motion's internals at its own version (the lock guard test checks they
-# match); sharp is pinned to 0.35.6 so the
-# copies colorthief and ndarray-pixels pull in (both still declare ^0.33) match next's. Drop it once they
-# require >=0.35, and move it with any next bump that wants a newer sharp.
+# match).
 # dompurify and cross-spawn are caret floors for transitive dependencies (pulled in by jspdf and cross-env).
 COPY --chown=node:node <<'EOF' /app/package.json
 {
@@ -96,7 +94,6 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "@xyflow/react": "^12.8.6",
     "antd": "^5.26.7",
     "aos": "^2.3.4",
-    "apexcharts": "^5.3.6",
     "autoprefixer": "^10.4.27",
     "axios": "^1.22.0",
     "browser-image-compression": "^2.0.2",
@@ -108,7 +105,6 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "classnames": "^2.5.1",
     "clsx": "^2.1.1",
     "color": "^5.0.3",
-    "colorthief": "^2.6.0",
     "d3": "^7.9.0",
     "d3-delaunay": "^6.0.4",
     "d3-geo": "^3.1.1",
@@ -124,7 +120,6 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "gantt-task-react": "^0.3.9",
     "geojson": "^0.5.0",
     "gif.js": "^0.2.0",
-    "gsap": "^3.13.0",
     "howler": "^2.2.4",
     "html-to-image": "^1.11.13",
     "html2canvas": "^1.4.1",
@@ -155,7 +150,6 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "postprocessing": "^6.37.8",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
-    "react-apexcharts": "^1.7.0",
     "react-chartjs-2": "^5.3.1",
     "react-circular-progressbar": "^2.2.0",
     "react-colorful": "^5.6.2",
@@ -226,7 +220,6 @@ COPY --chown=node:node <<'EOF' /app/package.json
   "overrides": {
     "motion-dom": "$motion-dom",
     "motion-utils": "12.23.28",
-    "sharp": "0.35.6",
     "dompurify": "^3.5.1",
     "cross-spawn": "^7.1.2"
   }
