@@ -27,6 +27,7 @@ from resources_servers.agentic_if_realworld.benchmark.core import (
     indexed,
     judge,
     read,
+    runtime_components,
     runtime_identity,
     schedule,
     source_preflight,
@@ -160,7 +161,7 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
         "policy_assets": dataset.pin["policy_assets"],
         "profile": profile + "_v1",
         "response_source": resource.get("response_source", "raw_receipt"),
-        "runtime": runtime_identity(),
+        "runtime": runtime_identity(runtime_components(global_config_dict)),
         "observability": {
             "enabled": global_config_dict.get("observability_enabled", False),
             "capture_dir": global_config_dict.get("model_call_capture_dir"),
