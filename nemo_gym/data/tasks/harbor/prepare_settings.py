@@ -14,9 +14,15 @@ from dataclasses import dataclass
 from typing import Any
 
 from omegaconf import OmegaConf
+from omegaconf.errors import InterpolationResolutionError
 from pydantic import ValidationError
 
-from nemo_gym.config.global_config import ALLOW_UNSUPPORTED_PAIRING_KEY_NAME, pairing_override_enabled
+from nemo_gym.config.global_config import (
+    ALLOW_UNSUPPORTED_PAIRING_KEY_NAME,
+    DELETE_KEY_KEY_NAME,
+    pairing_override_enabled,
+    translate_interpolation_error,
+)
 from nemo_gym.data.tasks.harbor.build_options import BUILDS_KEY, BuildOptions, _merged_cli_config, select_resolved
 from nemo_gym.data.tasks.harbor.compose_overlay import HarborComposeOverlay
 from nemo_gym.data.tasks.harbor.materialize import ENVIRONMENT_SERVER_IMPL, ENVIRONMENT_SERVER_INSTANCE
@@ -63,21 +69,48 @@ class SettingsSource:
     `select` returns the resolved node at a dotted key (a scalar as it is, None when absent); only that node's own
     interpolations are evaluated, and one that does not resolve is a configuration error. `block_keys` returns the
     keys of a block without resolving its values, so a provider's credentials are not needed to find which provider
-    it names; None when the block is absent or not a mapping.
+    it names; None when the block is absent or not a mapping. `select_block` returns the unresolved node at a dotted
+    key (resolving only an interpolation on the key itself, never its children), or None when absent.
     """
 
     select: Callable[[str], Any]
     block_keys: Callable[[str], Sequence[str] | None]
+    select_block: Callable[[str], Any] | None = None
+
+
+def _effective_block_keys(block: Any) -> list[Any]:
+    """The surviving keys of a mapping block after honoring a string ``_delete_key`` directive, without resolving
+    sibling values."""
+    deleted: set[str] = set()
+    if DELETE_KEY_KEY_NAME in block:
+        raw_deleted = (
+            OmegaConf.select(block, DELETE_KEY_KEY_NAME, throw_on_resolution_failure=False)
+            if OmegaConf.is_config(block)
+            else block.get(DELETE_KEY_KEY_NAME)
+        )
+        if isinstance(raw_deleted, str):
+            deleted = {DELETE_KEY_KEY_NAME, *(part.strip() for part in raw_deleted.split(",") if part.strip())}
+    return [key for key in block.keys() if key not in deleted]
 
 
 def config_source(config: Any) -> SettingsSource:
     """A source over a merged, unresolved configuration (`build_options.merged_config`)."""
 
+    def select_block(block_key: str) -> Any:
+        try:
+            return OmegaConf.select(config, block_key, throw_on_resolution_failure=True)
+        except InterpolationResolutionError as exc:
+            raise translate_interpolation_error(exc) from exc
+
     def block_keys(block_key: str) -> list[str] | None:
         block = OmegaConf.select(config, block_key, throw_on_resolution_failure=False)
-        return list(block.keys()) if block is not None and hasattr(block, "keys") else None
+        return (
+            [str(key) for key in _effective_block_keys(block)]
+            if block is not None and hasattr(block, "keys")
+            else None
+        )
 
-    return SettingsSource(lambda key: select_resolved(config, key), block_keys)
+    return SettingsSource(lambda key: select_resolved(config, key), block_keys, select_block)
 
 
 def command_line_source(overrides: list[str], sandbox: str | None) -> SettingsSource:
@@ -129,6 +162,48 @@ def sandbox_provider(source: SettingsSource) -> str | None:
     `security_opt` against this provider's capabilities. None when no block names one provider: the check then runs
     at seed, against the live provider."""
     return block_provider_name(source, SANDBOX_BLOCK_KEY)
+
+
+def require_sandbox_provider(
+    source: SettingsSource,
+    *,
+    block_key: str = SANDBOX_BLOCK_KEY,
+    hint: str = (
+        "pass `--sandbox <provider>` (for example `--sandbox docker`) or define a `sandbox:` block in config, "
+        "env.yaml or overrides"
+    ),
+) -> str:
+    """Return the single sandbox provider configured under ``block_key``, or raise :class:`ValueError` naming ``hint``.
+
+    Task containers have no default sandbox provider: callers preparing or starting a Harbor run can share this check
+    over a :class:`SettingsSource` so CLI and in-process entry points agree on what constitutes a configured provider.
+    Only the block's keys are inspected (never its values), so provider credentials are not needed here.
+    """
+    if source.select_block is not None:
+        block = source.select_block(block_key)
+        if block is None:
+            raise ValueError(f"No sandbox provider configured in `{block_key}:`; {hint}")
+        if not hasattr(block, "keys"):
+            raise ValueError(
+                f"`{block_key}:` must be a mapping naming one sandbox provider (for example `{{docker: {{}}}}`), "
+                f"got {type(block).__name__} ({block!r}); {hint}"
+            )
+        keys: Sequence[Any] = _effective_block_keys(block)
+    else:
+        raw_keys = source.block_keys(block_key)
+        if raw_keys is None:
+            raise ValueError(f"No sandbox provider configured in `{block_key}:`; {hint}")
+        keys = raw_keys
+    providers = [key for key in keys if key not in SANDBOX_BLOCK_RESERVED_KEYS]
+    if not providers:
+        raise ValueError(f"No sandbox provider configured in `{block_key}:`; {hint}")
+    if len(providers) > 1:
+        names = ", ".join(str(key) for key in providers)
+        raise ValueError(f"`{block_key}:` defines multiple sandbox providers ({names}); configure exactly one")
+    provider = providers[0]
+    if not isinstance(provider, str) or not provider.strip():
+        raise ValueError(f"`{block_key}:` must name a sandbox provider string, got {provider!r}; {hint}")
+    return provider
 
 
 def gpu_block(source: SettingsSource) -> str | None:
