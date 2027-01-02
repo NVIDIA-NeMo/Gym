@@ -4145,6 +4145,69 @@ async def test_a_selected_model_body_failure_gets_no_resend_and_no_session_reply
     assert FailureHeader.decode(caught.value.headers).failure_id == report.failure_id
 
 
+async def test_session_connection_error_drops_model_http_prefix_and_keeps_outcome(monkeypatch: MonkeyPatch) -> None:
+    server, client = _make_agent(True)
+    attempt = _model_attempt("refused")
+    report = _policy_report([attempt], ended_on=attempt)
+    message = "Cannot connect to model endpoint 127.0.0.1:14155 (connection refused)."
+    reply = _failed_reply(report)
+    reply.content.read = AsyncMock(return_value=message.encode())
+    client.post = AsyncMock(return_value=reply)
+    monkeypatch.setattr("responses_api_agents.simple_agent.app.asyncio.sleep", AsyncMock())
+
+    response, *_ = await server._create_episode(
+        NeMoGymResponseCreateParamsNonStreaming(input="hello"),
+        model_url_path="/ng-rollout/rollout/v1/responses",
+        in_session=True,
+        collect_trajectory=True,
+    )
+
+    assert response.status == "failed"
+    assert response.error.message == message
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {
+        "failure_kind": "model_request_error",
+        "status_code": 500,
+    }
+
+
+@pytest.mark.parametrize("status", [500, 429])
+async def test_session_real_upstream_http_error_keeps_model_http_prefix(status: int, monkeypatch: MonkeyPatch) -> None:
+    server, client = _make_agent(True)
+    attempt = FailureEvent(
+        boundary=FailureBoundary.MODEL,
+        failure_kind=MODEL_REQUEST_ERROR,
+        failure_reason=f"HTTP {status} from the model server",
+        operation="model_request",
+        operation_id="op",
+        attempt_id="op-1",
+        http_status=status,
+    )
+    report = _policy_report([attempt], ended_on=attempt)
+    request_info = SimpleNamespace(url="http://server", method="POST", headers={}, real_url="http://server")
+    error = ClientResponseError(
+        request_info, (), status=status, message="Upstream Error", headers=FailureHeader.encode(report)
+    )
+    reply = MagicMock(status=status, ok=False, cookies={})
+    reply.content.read = AsyncMock(return_value=b"upstream boom")
+    reply.raise_for_status = MagicMock(side_effect=error)
+    client.post = AsyncMock(return_value=reply)
+    monkeypatch.setattr("responses_api_agents.simple_agent.app.asyncio.sleep", AsyncMock())
+
+    response, *_ = await server._create_episode(
+        NeMoGymResponseCreateParamsNonStreaming(input="hello"),
+        model_url_path="/ng-rollout/rollout/v1/responses",
+        in_session=True,
+        collect_trajectory=True,
+    )
+
+    assert response.status == "failed"
+    assert response.error.message == f"Model HTTP {status}: upstream boom"
+    assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == {
+        "failure_kind": "model_request_error",
+        "status_code": status,
+    }
+
+
 @pytest.mark.parametrize(
     "header",
     [

@@ -974,6 +974,15 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                     # Return the cause and partial work; the Environment Server owns grading and retry policy.
                     content = getattr(error, "response_content", b"")
                     detail = content.decode(errors="replace") if isinstance(content, bytes) else str(content)
+                    message = detail or error.message
+                    selected = report.events.get(report.failure_id)
+                    # Without an upstream status no HTTP reply arrived; error.status is the model server's own 500.
+                    if (
+                        selected is None
+                        or selected.boundary != FailureBoundary.MODEL
+                        or selected.http_status is not None
+                    ):
+                        message = f"Model HTTP {error.status}: {message}"
                     invocation_status = "failed"
                     invocation_error_type = reported_kind
                     model_response = NeMoGymResponse(
@@ -986,7 +995,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                         failure_report=report.model_dump(mode="json"),
                         error={
                             "code": "server_error",
-                            "message": f"Model HTTP {error.status}: {detail or error.message}",
+                            "message": message,
                         },
                         tools=body.tools,
                         tool_choice=body.tool_choice,

@@ -32,11 +32,11 @@ from typing import Any, ClassVar, Iterable, Optional, TypedDict
 from uuid import uuid4
 
 import orjson
-from aiohttp import ClientResponseError
+from aiohttp import ClientConnectorError, ClientResponseError
 from anyio import CancelScope
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from openai.types.shared import ReasoningEffort
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationError, model_validator
 
@@ -108,6 +108,7 @@ from nemo_gym.models.token_capture.sink import (
 from nemo_gym.server_runtime._checkpoint.control import install_control_routes, install_participant
 from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
 from nemo_gym.server_runtime.base_server import BaseRunServerInstanceConfig, BaseServer, SimpleServer
+from nemo_gym.server_runtime.request_handling.exception_handling import ExceptionHandlingMiddleware
 from nemo_gym.server_runtime.request_handling.model_sampling import ModelSamplingMiddleware
 from nemo_gym.server_runtime.request_handling.request_gzip import GzipRequestMiddleware
 from nemo_gym.telemetry.endpoints import traced_endpoint
@@ -472,6 +473,21 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
     def template_effort_routes(self) -> frozenset[str]:
         """Generation routes on which this server can apply a rollout's chat-template effort."""
         return frozenset()
+
+    def setup_exception_middleware(self, app: FastAPI) -> None:
+        app.add_middleware(ExceptionHandlingMiddleware, failure_reply=self._failure_reply)
+
+    def _failure_reply(self, e: BaseException) -> JSONResponse:
+        if not isinstance(e, ClientConnectorError):
+            return super()._failure_reply(e)
+        os_error = getattr(e, "os_error", e)
+        reason = "connection refused" if isinstance(os_error, ConnectionRefusedError) else str(os_error)
+        message = (
+            f"Cannot connect to model endpoint {e.host}:{e.port} ({reason}). Check that it is running and that "
+            f"the base URL of {self.config.name} is right (policy_base_url for the policy model)."
+        )
+        logger.warning(message)
+        return JSONResponse(content=message, status_code=500)
 
     def setup_webserver(self) -> FastAPI:
         if self.config.stream_keepalive_s is not None and not self._mints_response_ids():
