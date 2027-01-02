@@ -138,6 +138,16 @@ class ServerClient(BaseModel):
             self._checkpoint_enabled = checkpoint_settings(self.global_config_dict) is not None
         return self._checkpoint_enabled
 
+    def rollout_path_prefix_enabled(self) -> bool:
+        """Return whether calls to resources and model servers name their rollout with the rollout path prefix.
+
+        Observability attributes each call to its rollout, and checkpointing needs every model and resources call
+        attributed to its rollout attempt, so either one turns the prefix on. Anything that hands out a
+        resources server URL for an agent to call directly applies the same rule, so those calls carry the rollout
+        exactly when this client's own calls do.
+        """
+        return bool(self.global_config_dict.get(OBSERVABILITY_ENABLED_KEY_NAME, False)) or self.checkpoint_enabled()
+
     @staticmethod
     def _client_host(host: str) -> str:
         """Return a connectable host for a server bind address.
@@ -262,11 +272,7 @@ class ServerClient(BaseModel):
                 json_obj = json_obj.model_dump(exclude_unset=True)
                 kwargs["json"] = json_obj
 
-        # Checkpointing needs every model and resources call attributed to its rollout attempt,
-        # so it carries the rollout prefix even when observability is off.
-        attribute_rollout = (
-            self.global_config_dict.get(OBSERVABILITY_ENABLED_KEY_NAME, False) or self.checkpoint_enabled()
-        )
+        attribute_rollout = self.rollout_path_prefix_enabled()
         server_entry = self.global_config_dict.get(server_name)
         is_model_server = server_entry is not None and "responses_api_models" in server_entry
         if is_model_server:

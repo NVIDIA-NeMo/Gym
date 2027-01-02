@@ -123,9 +123,11 @@ def _environment_server(
     token_capture: bool = False,
     resources_tool_transports: list[Literal["direct_http", "mcp"]] | None = None,
     client_type: type[_Client] = _Client,
+    checkpointing: bool = False,
 ) -> tuple[SingleAgentTurnEnvironmentServer, _Client]:
     global_config = OmegaConf.create(
         {
+            **({"checkpoint": {"enabled": True, "control_auth_token": "t"}} if checkpointing else {}),
             "resources": {"resources_servers": {"test": {"host": "resources", "port": 8000, "entrypoint": "app.py"}}},
             "agent": {
                 "responses_api_agents": {
