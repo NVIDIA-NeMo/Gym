@@ -15,15 +15,79 @@
 import json
 import shutil
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from datasets import load_dataset
-from huggingface_hub import CommitOperationAdd, DatasetCard, HfApi, hf_hub_download
-from huggingface_hub.errors import RemoteEntryNotFoundError
+from datasets.exceptions import DatasetNotFoundError
+from huggingface_hub import CommitOperationAdd, DatasetCard, HfApi, constants, get_token, hf_hub_download
+from huggingface_hub.errors import RemoteEntryNotFoundError, RepositoryNotFoundError
 from huggingface_hub.utils import HfHubHTTPError
 
-from nemo_gym.config.config_types import DownloadJsonlDatasetHuggingFaceConfig, UploadJsonlDatasetHuggingFaceConfig
+from nemo_gym.config.config_types import (
+    ConfigError,
+    DownloadJsonlDatasetHuggingFaceConfig,
+    UploadJsonlDatasetHuggingFaceConfig,
+)
+from nemo_gym.config.global_config import HF_TOKEN_KEY_NAME
 from nemo_gym.config.server_metadata import visit_resources_server
+
+
+class HuggingFaceDatasetAccessError(ConfigError, PermissionError):
+    """Hugging Face refused access to a dataset repository: it is private, gated, or does not exist.
+
+    A `ConfigError`, so the CLI prints the message without a traceback: the fix is a token setting.
+    """
+
+
+TokenSource = Literal["hf_token", "implicit"]
+
+
+def hf_dataset_access_error_message(
+    repo_id: str, *, token_source: TokenSource | None, implicit_tokens_enabled: bool
+) -> str:
+    """Say why a dataset repository could not be read and how to set `hf_token` for it.
+
+    `token_source` is the token the Hub client sent: the configured `hf_token`, an implicit one (`HF_TOKEN` or the
+    Hugging Face token file), or None.
+    """
+    setting = f"  {HF_TOKEN_KEY_NAME}: <your_hf_token>"
+    if token_source == "hf_token":
+        cause = f"Could not access dataset {repo_id!r} with the `{HF_TOKEN_KEY_NAME}` that is set."
+        fix = f"Check the repository id and that this token has read access to it, or set one that does:\n{setting}"
+    elif token_source == "implicit":
+        cause = f"Could not access dataset {repo_id!r} with the Hugging Face token from HF_TOKEN or the token file."
+        fix = (
+            "Check the repository id and that this token has read access to it, or set one that does in env.yaml "
+            f"(it takes precedence):\n{setting}"
+        )
+    else:
+        cause = (
+            f"Could not access dataset {repo_id!r} without a Hugging Face token. "
+            "Public datasets download without one; a private or gated one needs one."
+        )
+        fix = (
+            "Check the repository id. If it is right, set a read token (https://huggingface.co/settings/tokens) "
+            f"in env.yaml:\n{setting}"
+        )
+        if implicit_tokens_enabled:
+            fix += "\nor export HF_TOKEN."
+    return (
+        f"{cause}\n"
+        "The repository is private, gated, or does not exist. "
+        f"If it is gated, accept its terms at https://huggingface.co/datasets/{repo_id}.\n"
+        f"{fix}"
+    )
+
+
+def _token_source(token: str | None) -> TokenSource | None:
+    """Which token the Hub client sent: the explicit one, else an implicit one unless implicit tokens are off."""
+    if token:
+        return "hf_token"
+    # With implicit tokens disabled the client sent none, so do not look one up (the lookup can itself fail).
+    if not constants.HF_HUB_DISABLE_IMPLICIT_TOKEN and get_token():
+        return "implicit"
+    return None
 
 
 def create_huggingface_client(token: str) -> HfApi:  # pragma: no cover
@@ -62,7 +126,13 @@ def download_hf_dataset_as_jsonl(
     Download a HF dataset and save as JSONL.
     If `artifact_fpath` is provided, downloads that specific file using `hf_hub_download`.
     Otherwise, uses datasets.load_dataset() to handle structured datasets.
+
+    `hf_token` is optional: public repositories download without one. When Hugging Face refuses access, this raises
+    `HuggingFaceDatasetAccessError` naming `hf_token` and how to set it.
     """
+    # An empty or blank `hf_token` (e.g. `+hf_token=$HF_TOKEN` with HF_TOKEN unset) means no token: sent as-is it
+    # becomes an invalid Authorization header that fails every request, public ones included.
+    token = (config.hf_token or "").strip() or None
     try:
         # artifact_fpath - download raw jsonl file
         if config.artifact_fpath:
@@ -70,7 +140,7 @@ def download_hf_dataset_as_jsonl(
                 repo_id=config.repo_id,
                 filename=config.artifact_fpath,
                 repo_type="dataset",
-                token=config.hf_token,
+                token=token,
             )
             output_file = (
                 Path(config.output_fpath or config.output_dirpath) / Path(config.artifact_fpath).name
@@ -90,7 +160,7 @@ def download_hf_dataset_as_jsonl(
             # Exact output path specified
             output_file = Path(config.output_fpath)
             output_file.parent.mkdir(parents=True, exist_ok=True)
-            ds = load_dataset(config.repo_id, split=config.split, token=config.hf_token)
+            ds = load_dataset(config.repo_id, split=config.split, token=token)
             ds.to_json(str(output_file))
             print(f"[Nemo-Gym] - Downloaded {config.split} split to: {output_file}")
         else:
@@ -99,18 +169,26 @@ def download_hf_dataset_as_jsonl(
             output_dir.mkdir(parents=True, exist_ok=True)
 
             if config.split:
-                ds = load_dataset(config.repo_id, split=config.split, token=config.hf_token)
+                ds = load_dataset(config.repo_id, split=config.split, token=token)
                 output_file = output_dir / f"{config.split}.jsonl"
                 ds.to_json(str(output_file))
                 print(f"[Nemo-Gym] - Downloaded {config.split} split to: {output_file}")
             else:
                 # Download all
-                ds = load_dataset(config.repo_id, token=config.hf_token)
+                ds = load_dataset(config.repo_id, token=token)
                 for split_name, split_data in ds.items():
                     output_file = output_dir / f"{split_name}.jsonl"
                     split_data.to_json(str(output_file))
                     print(f"[Nemo-Gym] - Downloaded {split_name} split to: {output_file}")
 
+    except (DatasetNotFoundError, RepositoryNotFoundError) as e:
+        raise HuggingFaceDatasetAccessError(
+            hf_dataset_access_error_message(
+                config.repo_id,
+                token_source=_token_source(token),
+                implicit_tokens_enabled=not constants.HF_HUB_DISABLE_IMPLICIT_TOKEN,
+            )
+        ) from e
     except Exception as e:
         print(f"[Nemo-Gym] - Error downloading/converting dataset: {e}")
         raise
