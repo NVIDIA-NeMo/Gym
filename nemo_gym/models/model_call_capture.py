@@ -157,12 +157,16 @@ class ModelCallCaptureConfig(BaseModel):
     # How a capture file stores each call: ``full`` lines (the default), or ``delta`` lines that store only what
     # earlier calls of the rollout did not already hold. See ``nemo_gym/models/capture_format.py``.
     model_call_capture_format: CaptureFormat = "full"
+    # Opt-in for delta files: omit each call's raw response stream from the capture line to save space.
+    model_call_capture_delta_omit_response_raw: bool = False
     # Where rollout rows keep each call's request: ``inline`` copies it (the default), ``reference`` names its
     # capture line instead, ``none`` keeps call metadata only.
     model_call_payloads: ModelCallPayloads = "inline"
 
     @model_validator(mode="after")
     def validate_capture_dir(self) -> "ModelCallCaptureConfig":
+        if self.model_call_capture_delta_omit_response_raw and self.model_call_capture_format != "delta":
+            raise ValueError("model_call_capture_delta_omit_response_raw requires model_call_capture_format=delta")
         if not self.observability_enabled:
             return self
         if self.model_call_capture_dir is None:
@@ -306,13 +310,24 @@ class CaptureStore:
     accept both formats, line by line, and always return full exchanges.
     """
 
-    def __init__(self, root: str | Path, *, create: bool = True, capture_format: CaptureFormat = "full") -> None:
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        create: bool = True,
+        capture_format: CaptureFormat = "full",
+        omit_delta_response_raw: bool = False,
+    ) -> None:
         self._root = Path(root)
         if create:
             self._root.mkdir(parents=True, exist_ok=True)
         if capture_format not in ("full", "delta"):
             raise ValueError(f"Unknown model-call capture format: {capture_format!r}")
-        self._delta_writer = DeltaCaptureWriter(self._root / BLOB_DIR_NAME) if capture_format == "delta" else None
+        self._delta_writer = (
+            DeltaCaptureWriter(self._root / BLOB_DIR_NAME, omit_response_raw=omit_delta_response_raw)
+            if capture_format == "delta"
+            else None
+        )
 
     @property
     def root(self) -> Path:
@@ -844,7 +859,11 @@ def make_capture_store(config: ModelCallCaptureConfig) -> Optional[CaptureStore]
     root = config.model_call_capture_dir
     assert root is not None  # enforced by ModelCallCaptureConfig
     try:
-        return CaptureStore(root, capture_format=config.model_call_capture_format)
+        return CaptureStore(
+            root,
+            capture_format=config.model_call_capture_format,
+            omit_delta_response_raw=config.model_call_capture_delta_omit_response_raw,
+        )
     except Exception:
         logger.warning("Could not initialize model-call capture at %s; disabling it.", root, exc_info=True)
         return None

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import orjson
 import pytest
+from pydantic import ValidationError
 
 from nemo_gym.models.capture_format import BLOB_MIN_CHARS, CAPTURE_FORMAT_KEY
 from nemo_gym.models.model_call_capture import CaptureStore, ModelCallCaptureConfig, make_capture_store
@@ -815,3 +816,134 @@ def test_the_capture_format_is_read_from_the_global_config(tmp_path: Path) -> No
     assert ModelCallCaptureConfig.model_validate({}).model_call_capture_format == "full"
     with pytest.raises(ValueError):
         ModelCallCaptureConfig.model_validate({"model_call_capture_format": "zstd"})
+
+
+def test_fifty_interleaved_conversations_each_extend_their_own_history(tmp_path: Path) -> None:
+    """A lead and 49 subagents interleave far beyond the last-call window; each call still extends its own chain."""
+    store = CaptureStore(tmp_path, capture_format="delta")
+    shared_system = {"role": "system", "content": "shared system prompt"}
+    conversations = {
+        f"conv-{index:02d}": [shared_system, {"role": "user", "content": f"conversation {index} task"}]
+        for index in range(50)
+    }
+    exchanges = []
+    for round_index in range(4):
+        for conversation_id in sorted(conversations):
+            history = conversations[conversation_id] + [
+                {"role": "assistant", "content": f"{conversation_id} step {round_index}"}
+            ]
+            conversations[conversation_id] = history
+            exchanges.append(_chat_exchange(f"{conversation_id}-{round_index}", history))
+    expected = _write(store, "0-0", exchanges)
+
+    read = store.read("0-0")
+    assert read == expected
+    assert [orjson.dumps(exchange) for exchange in read] == [orjson.dumps(exchange) for exchange in expected]
+    bases = {
+        line["model_call_id"]: line[CAPTURE_FORMAT_KEY].get("base_model_call_id")
+        for line in _stored_lines(store, "0-0")
+    }
+    assert bases["conv-00-0"] is None
+    for index in range(50):
+        conversation_id = f"conv-{index:02d}"
+        for round_index in range(1, 4):
+            assert bases[f"{conversation_id}-{round_index}"] == f"{conversation_id}-{round_index - 1}"
+
+
+def test_forgotten_conversation_starts_a_new_full_history(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("nemo_gym.models.capture_format._RECENT_CONVERSATIONS_PER_ROLLOUT", 2)
+    store = CaptureStore(tmp_path, capture_format="delta")
+    exchanges = []
+    histories = {f"conv-{index}": [{"role": "user", "content": f"task {index}"}] for index in range(9)}
+    for index in range(9):
+        history = histories[f"conv-{index}"] + [{"role": "assistant", "content": "done"}]
+        histories[f"conv-{index}"] = history
+        exchanges.append(_chat_exchange(f"c{index}", history))
+    # conv-0's previous call is now both outside the 6-call window and evicted from the 2-conversation index.
+    histories["conv-0"] = histories["conv-0"] + [{"role": "user", "content": "again"}]
+    exchanges.append(_chat_exchange("c9", histories["conv-0"]))
+    expected = _write(store, "0-0", exchanges)
+
+    assert store.read("0-0") == expected
+    assert _stored_lines(store, "0-0")[-1][CAPTURE_FORMAT_KEY].get("base_model_call_id") is None
+
+
+def test_delta_can_omit_response_raw_when_opted_in(tmp_path: Path) -> None:
+    exchanges = _session(calls=3, compact_at=None)
+    default = CaptureStore(tmp_path / "default", capture_format="delta")
+    expected_default = _write(default, "0-0", exchanges)
+    assert default.read("0-0") == expected_default
+    assert all("response_raw" in line for line in _stored_lines(default, "0-0"))
+
+    omitted = CaptureStore(tmp_path / "omitted", capture_format="delta", omit_delta_response_raw=True)
+    expected = [
+        {key: value for key, value in exchange.items() if key != "response_raw"} for exchange in expected_default
+    ]
+    error_exchange = {
+        "model_call_id": "error",
+        "dialect": "responses",
+        "status_code": 500,
+        "request": {"model": "policy", "input": [{"role": "user", "content": "raw only"}]},
+        "response": None,
+        "response_raw": "upstream raw error body",
+    }
+    all_exchanges = [*exchanges, error_exchange]
+    _write(omitted, "0-0", all_exchanges)
+    error_expected = {
+        key: value for key, value in orjson.loads(orjson.dumps(error_exchange)).items() if key != "response_raw"
+    }
+    expected.append(error_expected)
+    assert omitted.read("0-0") == expected
+    assert [exchange for _, exchange in omitted.iter_available("0-0")] == expected
+    assert all("response_raw" not in line for line in _stored_lines(omitted, "0-0"))
+    copied = tmp_path / "copied.jsonl"
+    omitted.copy_full("0-0", copied)
+    assert [orjson.loads(line) for line in copied.read_bytes().splitlines()] == expected
+
+    config = ModelCallCaptureConfig.model_validate(
+        {
+            "observability_enabled": True,
+            "model_call_capture_dir": str(tmp_path / "global"),
+            "model_call_capture_format": "delta",
+            "model_call_capture_delta_omit_response_raw": True,
+        }
+    )
+    configured = make_capture_store(config)
+    assert configured is not None
+    configured.record("0-0", exchanges[0])
+    assert "response_raw" not in _stored_lines(configured, "0-0")[0]
+    assert ModelCallCaptureConfig.model_validate({}).model_call_capture_delta_omit_response_raw is False
+    with pytest.raises(ValidationError, match="requires model_call_capture_format=delta"):
+        ModelCallCaptureConfig.model_validate(
+            {"model_call_capture_format": "full", "model_call_capture_delta_omit_response_raw": True}
+        )
+
+
+def test_fifty_interleaved_conversations_with_one_item_openings(tmp_path: Path) -> None:
+    """A one-item first request (Responses input=[user task]) still bases its second call across interleaving."""
+    store = CaptureStore(tmp_path, capture_format="delta")
+    conversations = {
+        f"conv-{index:02d}": [{"role": "user", "content": f"conversation {index} task"}] for index in range(50)
+    }
+    exchanges = []
+    for round_index in range(4):
+        for conversation_id in sorted(conversations):
+            history = conversations[conversation_id]
+            exchanges.append(_chat_exchange(f"{conversation_id}-{round_index}", list(history)))
+            conversations[conversation_id] = history + [
+                {"role": "assistant", "content": f"{conversation_id} step {round_index}"}
+            ]
+    expected = _write(store, "0-0", exchanges)
+
+    read = store.read("0-0")
+    assert read == expected
+    assert [orjson.dumps(exchange) for exchange in read] == [orjson.dumps(exchange) for exchange in expected]
+    bases = {
+        line["model_call_id"]: line[CAPTURE_FORMAT_KEY].get("base_model_call_id")
+        for line in _stored_lines(store, "0-0")
+    }
+    for index in range(50):
+        conversation_id = f"conv-{index:02d}"
+        assert bases[f"{conversation_id}-0"] is None
+        for round_index in range(1, 4):
+            assert bases[f"{conversation_id}-{round_index}"] == f"{conversation_id}-{round_index - 1}"
