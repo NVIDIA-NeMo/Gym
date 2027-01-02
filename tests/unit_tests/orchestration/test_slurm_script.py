@@ -497,6 +497,43 @@ def test_build_vllm_ray_command_head_does_not_wait_for_itself(vllm_service, tmp_
     assert calls[-1].startswith(f"symmetric-run --address 127.0.0.1:{port} --min-nodes 2")
 
 
+_SLURM_GPU_VARS = ("SLURM_GPUS_PER_TASK", "SLURM_GPUS_ON_NODE")
+
+
+@pytest.mark.parametrize(
+    "gpu_env, expected",
+    [
+        ({}, None),
+        ({"SLURM_GPUS_ON_NODE": "8"}, "--num-gpus=8"),
+        ({"SLURM_GPUS_PER_TASK": "4", "SLURM_GPUS_ON_NODE": "8"}, "--num-gpus=4"),
+    ],
+    ids=["no-gpu-gres", "gpus-on-node", "gpus-per-task-wins"],
+)
+@pytest.mark.parametrize("help_rc", [0, 1], ids=["symmetric-run", "older-ray-fallback"])
+@pytest.mark.parametrize("builder", ["ray-executor", "ray-serve-gateway"])
+def test_multi_node_ray_start_leaves_num_gpus_out_without_slurm_gpu_vars(
+    vllm_service, tmp_path, builder, help_rc, gpu_env, expected
+):
+    # Slurm sets SLURM_GPUS_PER_TASK / SLURM_GPUS_ON_NODE only for a GPU gres request. On a cluster without GPU
+    # gres neither is set; `--num-gpus=` with an empty value stops `ray start` (NVBug 7246742), so the flag is
+    # left out and Ray counts the node's GPUs itself.
+    if builder == "ray-executor":
+        cmd = _build_vllm_ray_command(vllm_service, total_nodes=2)
+    else:
+        service = vllm_service.model_copy(update={"number_of_instances": 2, "use_ray_serve": True})
+        cmd = _build_vllm_ray_serve_command(service, total_nodes=2, gpus_per_node_values=[])
+    argv, env = _ray_bootstrap(cmd, tmp_path, node_id=0, port=_free_port(), wait_s=5, help_rc=help_rc)
+    env = {key: value for key, value in env.items() if key not in _SLURM_GPU_VARS}
+    env.update({"SLURM_CPUS_ON_NODE": "16", **gpu_env})
+    subprocess.run(argv, env=env, capture_output=True, text=True, timeout=15)
+
+    calls = [call for call in (tmp_path / "ray_calls").read_text().splitlines() if "--help" not in call]
+    started = calls[0].split()
+    assert started[0] == ("symmetric-run" if help_rc == 0 else "start"), calls
+    assert "--num-cpus=16" in started
+    assert [arg for arg in started if arg.startswith("--num-gpus")] == ([expected] if expected else [])
+
+
 # ---------------------------------------------------------------------------
 # _build_vllm_ray_command - multiple instances (data parallel) span nodes
 # ---------------------------------------------------------------------------
