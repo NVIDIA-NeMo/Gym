@@ -1301,6 +1301,31 @@ async def test_a_re_bind_that_fails_releases_its_sandbox_connection(monkeypatch:
     assert state.session is None and state.restored == {"session": {}}
 
 
+async def test_a_re_bind_refuses_a_new_grant_that_collides_with_a_task_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = OpenCodeFixture(tmp_path, monkeypatch)
+    agent = _agent(fixture)
+    state = _open_session(agent)
+    state.task_context = {"mcp_servers": [{"name": "company_files", "url": "http://files:8080/sse"}]}
+    restored = _agent(fixture)
+    state = await _restore(restored, await _checkpoint(agent))
+    body = _borrowed_seed(attempt=2)
+    participant = MagicMock()
+    participant.restored_episode.return_value = body.episode_id
+    restored._checkpoint_participant = participant
+    body.tool_accesses.append(
+        MCPToolAccess(
+            name="company", required=True, connection=MCPStreamableHTTPConnection(url="http://company:8080/mcp")
+        )
+    )
+
+    # Both servers can register company_files_list. A replacement seed must refuse the same collision as the first.
+    with pytest.raises(AgentSeedRejectedError, match="'company' and 'company_files'"):
+        await restored.seed_agent_session(_activation(state), body)
+    assert state.session is None
+
+
 @pytest.mark.parametrize(
     ("env", "rejected", "connected"),
     [
@@ -1455,31 +1480,6 @@ async def _restore(agent: OpenCodeAgent, saved: dict, *, attempt: int = 2) -> Op
     episode_id = EpisodeId(rollout_id="r", attempt=attempt)
     await agent.restore_agent_sessions([RestoredAgentSession(session_key="s", episode_id=episode_id, session=saved)])
     return agent._session_records["s"].state
-
-
-async def test_a_re_bind_refuses_a_new_grant_that_collides_with_a_task_server(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fixture = OpenCodeFixture(tmp_path, monkeypatch)
-    agent = _agent(fixture)
-    state = _open_session(agent)
-    state.task_context = {"mcp_servers": [{"name": "company_files", "url": "http://files:8080/sse"}]}
-    restored = _agent(fixture)
-    state = await _restore(restored, await _checkpoint(agent))
-    body = _borrowed_seed(attempt=2)
-    participant = MagicMock()
-    participant.restored_episode.return_value = body.episode_id
-    restored._checkpoint_participant = participant
-    body.tool_accesses.append(
-        MCPToolAccess(
-            name="company", required=True, connection=MCPStreamableHTTPConnection(url="http://company:8080/mcp")
-        )
-    )
-
-    # Both servers can register company_files_list. A replacement seed must refuse the same collision as the first.
-    with pytest.raises(AgentSeedRejectedError, match="'company' and 'company_files'"):
-        await restored.seed_agent_session(_activation(state), body)
-    assert state.session is None
 
 
 async def _check_the_reply_is_given_again_to_its_request_only(
