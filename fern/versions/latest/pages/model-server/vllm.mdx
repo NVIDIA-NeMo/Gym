@@ -359,6 +359,15 @@ base_url:
 2. **Session affinity**: Once assigned, a session always uses the same endpoint (tracked via HTTP session cookies)
 3. **Why affinity?** Multi-turn conversations and agentic workflows that call the model multiple times in one trajectory need to hit the same model endpoint in order to hit the prefix cache, which significantly speeds up the prefill phase of model inference.
 
+All engine clients in a `vllm_model` worker share that worker's aiohttp connection pool. Across
+`D` distinct engine origins, uniform per-worker fan-out is bounded by
+`min(effective_total, D * effective_per_host)`. Skewed sessions or a single Dynamo frontend with
+`D = 1` bind on `effective_per_host`. Startup logs effective capacity and warns if intended
+concurrency exceeds it. Outbound engine pool metrics use the model server's name in
+`nemo.gym.http.destination.server.name`. See
+[HTTP Connection Pool](/main/reference/configuration#http-connection-pool) for sizing and host
+limits.
+
 ## Use VLLMModel through a Dynamo frontend
 
 [Dynamo](https://github.com/ai-dynamo/dynamo) puts one frontend in front of many engines and routes each request to the engine whose KV cache already holds most of its prompt. [NeMo RL](https://github.com/NVIDIA-NeMo/RL) can serve its vLLM engines this way. The Dynamo frontend (ai-dynamo 1.5.1 or later) then runs NeMo RL's own chat engine, which renders each call, splices its token prefix and builds the reply. Set `dynamo_frontend: true` for VLLMModel to call that frontend:

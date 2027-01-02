@@ -160,7 +160,7 @@ def _vllm_queue_counts(metrics_text: str) -> tuple[int, int] | None:
     return int(waiting), int(running)
 
 
-async def _server_queue(metrics_url: str) -> tuple[int, int] | None:
+async def _server_queue(metrics_url: str, *, server_name: str | None = None) -> tuple[int, int] | None:
     """The server's queue as its metrics report it now, or None when they cannot be read in time.
 
     The read goes through the shared HTTP client, so on a heavily loaded client it can itself wait for a connection
@@ -169,7 +169,11 @@ async def _server_queue(metrics_url: str) -> tuple[int, int] | None:
     response = None
     try:
         response = await request(
-            "GET", metrics_url, _max_num_tries=1, timeout=ClientTimeout(total=_QUEUE_METRICS_TIMEOUT_S)
+            "GET",
+            metrics_url,
+            _max_num_tries=1,
+            timeout=ClientTimeout(total=_QUEUE_METRICS_TIMEOUT_S),
+            _server_name=server_name,
         )
         if response.status != 200:
             _LOG.debug("Server queue not read: %s answered HTTP %s", metrics_url, response.status)
@@ -562,6 +566,13 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
             "(requests waiting and running, from /metrics beside the API) and record them on the attempt's failure."
         ),
     )
+    server_name: str | None = Field(
+        default=None,
+        description=(
+            "Bounded destination label for this client's connection-pool metrics. "
+            "None uses the 'external' fallback label."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_timeout_pair(self) -> "NeMoGymAsyncOpenAI":
@@ -569,6 +580,11 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
             raise ValueError("connect_timeout_seconds requires request_timeout_seconds")
         if self.api_key == []:
             raise ValueError("api_key needs at least one key")
+        if self.server_name is not None:
+            stripped = self.server_name.strip()
+            if not stripped:
+                raise ValueError("server_name must not be empty or whitespace")
+            self.server_name = stripped
         return self
 
     # Spent-key/auth trip: (status, body, url). Later calls raise a fresh exception.
@@ -685,6 +701,8 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
             "_max_num_tries": self.max_num_tries,
             "_max_connection_retries": connection_retries,
         }
+        if self.server_name is not None and request_kwargs.get("_server_name") is None:
+            request_kwargs["_server_name"] = self.server_name
         if self.request_timeout_seconds is not None:
             request_kwargs["timeout"] = ClientTimeout(
                 total=self.request_timeout_seconds,
@@ -737,7 +755,12 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
                 # The metrics page is assumed to sit beside ``/v1``, on the host that serves the request. Behind a
                 # router or load balancer it reaches one replica, which may not be the one that timed out.
                 metrics_url = re.sub(r"/v1/?$", "", self.base_url.rstrip("/")) + "/metrics"
-                read = asyncio.get_running_loop().create_task(_server_queue(metrics_url))
+                queue_coro = (
+                    _server_queue(metrics_url, server_name=self.server_name)
+                    if self.server_name is not None
+                    else _server_queue(metrics_url)
+                )
+                read = asyncio.get_running_loop().create_task(queue_coro)
                 queue_reads.append((error, f"{operation_id}-transport-{transport_failures}", read))
                 return
             failure = _model_attempt_failure(

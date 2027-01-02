@@ -88,6 +88,12 @@ from nemo_gym._public_api import lazy_exports
 
 if TYPE_CHECKING:
     from nemo_gym.telemetry.concurrency import MeteredSemaphore
+    from nemo_gym.telemetry.connection_pool import (
+        ConnectionPoolCapacity,
+        connection_pool_capacity,
+        destination_count,
+        report_model_server_pool_capacity,
+    )
     from nemo_gym.telemetry.profiling import Profiler
     from nemo_gym.telemetry.resources_operations import ResourcesOperation, resources_operation
 
@@ -95,9 +101,13 @@ if TYPE_CHECKING:
 # What code outside the library, such as servers, imports from this package. Each name's submodule loads
 # on first use. Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
+    "ConnectionPoolCapacity": "connection_pool",
     "MeteredSemaphore": "concurrency",
     "Profiler": "profiling",
     "ResourcesOperation": "resources_operations",
+    "connection_pool_capacity": "connection_pool",
+    "destination_count": "connection_pool",
+    "report_model_server_pool_capacity": "connection_pool",
     "resources_operation": "resources_operations",
 }
 __getattr__, __dir__ = lazy_exports(__name__, _PUBLIC_API)

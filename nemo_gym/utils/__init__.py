@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from nemo_gym.utils.server_process import (
         IS_NEMO_GYM_FASTAPI_ENTRYPOINT_KEY_NAME,
         IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME,
+        get_nemo_gym_fastapi_num_workers,
+        get_nemo_gym_server_run_state_dir,
         is_nemo_gym_fastapi_entrypoint,
         is_nemo_gym_fastapi_worker,
     )
@@ -50,6 +52,8 @@ _PUBLIC_API = {
     "bounded_text": "exception_inspection",
     "explicit_causes": "exception_inspection",
     "failures_path_for": "path_utils",
+    "get_nemo_gym_fastapi_num_workers": "server_process",
+    "get_nemo_gym_server_run_state_dir": "server_process",
     "get_within_deadline": "http_deadline",
     "installed_gym_commit": "gym_commit",
     "is_nemo_gym_fastapi_entrypoint": "server_process",
