@@ -263,6 +263,44 @@ class TestVerify:
         assert result.reward == 0.0
         assert result.extracted_answer == "NNC1=CC=C(C=C1)Cl"
 
+    @pytest.mark.parametrize(
+        "final_line",
+        [
+            "**Answer: C**",
+            "**Answer:** C",
+            "Answer: **C**",
+            "Answer: C.",
+            "Answer: (C)",
+            "Answer: [C]",
+            "answer: C",
+            "Final answer: **C**.",
+        ],
+    )
+    async def test_letter_with_markdown_marks(self, final_line: str) -> None:
+        server = _make_server()
+        req = _make_request(
+            "Let me think...\n" + final_line,
+            self._MCQ_SOLUTION,
+            "property-regression-pka/pKaH1",
+            choices=self._MCQ_CHOICES,
+        )
+        result = await server.verify(req)
+        assert result.reward == 1.0
+        assert result.extracted_answer == "C1=CC(NN)=CC=C1C"
+
+    @pytest.mark.parametrize("final_line", ["Answer: Cl", "Answer: CC", "The answer: unknown", "Answer: **Cl**"])
+    async def test_multi_letter_answer_is_not_a_letter_choice(self, final_line: str) -> None:
+        server = _make_server()
+        req = _make_request(
+            "Let me think...\n" + final_line,
+            self._MCQ_SOLUTION,
+            "property-regression-pka/pKaH1",
+            choices=self._MCQ_CHOICES,
+        )
+        result = await server.verify(req)
+        assert result.reward == 0.0
+        assert result.extracted_answer is None
+
     async def test_letter_lowercase(self) -> None:
         server = _make_server()
         req = _make_request(

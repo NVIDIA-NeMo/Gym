@@ -215,7 +215,8 @@ def _response(
 
 
 _BOXED_RE = re.compile(r"\\boxed\{((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}")
-_ANSWER_LETTER_RE = re.compile(r"Answer\s*:\s*([A-Za-z])\s*$", re.MULTILINE)
+# Markdown marks, brackets and a closing period may wrap the label and the letter: "**Answer: B**", "Answer: (B)."
+_ANSWER_LETTER_RE = re.compile(r"Answer[\s*_]*:[\s*_`(\[]*([A-Za-z])[\s*_`)\].]*$", re.MULTILINE | re.IGNORECASE)
 
 
 def _extract_answer_multi_format(text: str) -> str | None:
