@@ -9,6 +9,7 @@ lab:
   rows_path: ${oc.select:prepare_script_args.output,benchmarks/legal_agent_bench/data/legal_agent_bench_benchmark.jsonl}
   reward_mode: full_task
   judge_parallelism: 6
+  grading_retries: 1
   policy_temperature: 1.0
   policy_top_p: 0.95
   agent_timeout_seconds: 10800
@@ -38,3 +39,4 @@ legal_agent_bench_environment_server:
       judge_reasoning_effort: ${oc.select:judge_reasoning_effort,null}
       reward_mode: ${lab.reward_mode}
       judge_parallelism: ${lab.judge_parallelism}
+      grading_retries: ${lab.grading_retries}

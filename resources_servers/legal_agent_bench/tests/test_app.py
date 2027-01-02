@@ -221,3 +221,95 @@ async def test_verifier_unavailable_retains_the_shared_trust_boundary(tmp_path, 
     assert outcome["mask_sample"] is True
     assert outcome["failure_kind"] == (VERIFIER_UNAVAILABLE_KIND if separate else "lab_judge_failed")
     assert outcome["verifier_return_code"] == 75
+
+
+def judge_failed(logs_dir):
+    return {
+        "reward": 0.0,
+        "mask_sample": True,
+        "failure_kind": "lab_judge_failed",
+        "failure_reason": "LAB grading did not complete; inspect verifier reports",
+        "verifier_logs_dir": str(logs_dir),
+    }
+
+
+def separate_verification(tmp_path, monkeypatch, outcomes, **overrides):
+    """A LAB server whose Harbor verifier pass returns ``outcomes`` in order, and one collected archive."""
+    app = server(tmp_path, **overrides)
+    archive = tmp_path / "00.tar.gz"
+    archive.write_bytes(b"collected output")
+    restored_contents = []
+    logs_dirs = []
+
+    async def verify(self, session, task, settings, trajectory, logs_dir, restored, *, started, **kwargs):
+        logs_dirs.append(logs_dir)
+        for copy, *_ in restored:
+            restored_contents.append(copy.read_bytes())
+            copy.unlink()
+        return outcomes.pop(0)
+
+    monkeypatch.setattr(HarborEnvironmentServer, "_verify_separately", verify)
+    args = (
+        SimpleNamespace(deadline=None),
+        SimpleNamespace(task_id="one"),
+        SimpleNamespace(timeout_sec=30),
+        b"trajectory",
+        tmp_path / "first",
+        [(archive, "dir", "/workspace/output")],
+    )
+    return app, args, logs_dirs, archive, restored_contents
+
+
+async def test_transient_grading_failure_is_graded_again_from_the_collected_artifacts(tmp_path, monkeypatch):
+    graded = {"reward": 1.0, "mask_sample": False}
+    app, args, logs_dirs, archive, restored = separate_verification(
+        tmp_path, monkeypatch, [judge_failed(tmp_path / "first"), graded]
+    )
+    outcome = await app._verify_separately(*args, started=0.0)
+    assert outcome == graded
+    assert restored == [b"collected output", b"collected output"]
+    assert logs_dirs[0] == tmp_path / "first"
+    assert logs_dirs[1].is_dir() and logs_dirs[1].parent == app._artifacts_dir
+    assert not archive.exists()
+
+
+@pytest.mark.parametrize("retries", [0, 2])
+async def test_persistent_grading_failure_fails_the_episode_after_every_attempt(tmp_path, monkeypatch, retries):
+    app, args, logs_dirs, archive, _ = separate_verification(
+        tmp_path,
+        monkeypatch,
+        [judge_failed(tmp_path / f"attempt-{n}") for n in range(retries + 1)],
+        grading_retries=retries,
+    )
+
+    async def harbor_outcome(self, session, request, agent_response, turn=None):
+        return await self._verify_separately(*args, started=0.0)
+
+    monkeypatch.setattr(HarborEnvironmentServer, "_verified_outcome", harbor_outcome)
+    with pytest.raises(HTTPException, match="LAB grading did not complete") as error:
+        await app._verified_outcome(None, None, None)
+    assert error.value.status_code == 503
+    assert f"attempt-{retries}" in error.value.detail
+    assert len(logs_dirs) == retries + 1
+    assert not archive.exists()
+
+
+@pytest.mark.parametrize("kind", ["harbor:entrypoint_failed", "provider_unavailable", "verifier_error"])
+async def test_other_verification_failures_are_not_graded_again(tmp_path, monkeypatch, kind):
+    masked = {"reward": 0.0, "mask_sample": True, "failure_kind": kind, "failure_reason": "lost"}
+    app, args, logs_dirs, archive, _ = separate_verification(tmp_path, monkeypatch, [masked], grading_retries=2)
+    assert await app._verify_separately(*args, started=0.0) == masked
+    assert len(logs_dirs) == 1
+    assert not archive.exists()
+
+
+async def test_grading_is_not_retried_past_the_task_deadline(tmp_path, monkeypatch):
+    app, args, logs_dirs, _, _ = separate_verification(tmp_path, monkeypatch, [judge_failed(tmp_path / "first")])
+    session = SimpleNamespace(deadline=asyncio.get_running_loop().time() + 10)
+    outcome = await app._verify_separately(session, *args[1:], started=0.0)
+    assert outcome["failure_kind"] == "lab_judge_failed"
+    assert len(logs_dirs) == 1
+
+
+def test_grading_retries_default_to_one(tmp_path):
+    assert server(tmp_path).config.grading_retries == 1

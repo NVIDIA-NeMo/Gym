@@ -180,8 +180,10 @@ supported. Use local storage or enable cluster-wide locking on shared storage.
   2/2 and 1/2 give 0.75, rather than 0.5 in full-task mode.
 - Reports retain each judge's result, source revision, harness version,
   document-tool versions, completion status, and usage. Judge errors are operational
-  failures. Turn/context exhaustion remains scoreable, and measured verifier-budget
-  timeouts retain Harbor's scoring policy. Cleanup failures remain operational failures.
+  failures: grading that does not complete runs again on the collected outputs, up to
+  `lab.grading_retries` times (default 1), before the episode fails. Turn/context
+  exhaustion remains scoreable, and measured verifier-budget timeouts retain
+  Harbor's scoring policy. Cleanup failures remain operational failures.
 
 Harnesses do not yet classify every failure alike. A Claude Code failed response
 without outcome metadata can still be graded; classified transport failures from

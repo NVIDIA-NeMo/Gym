@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import shutil
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
@@ -37,6 +40,8 @@ from nemo_gym.utils import installed_gym_commit, is_nemo_gym_fastapi_entrypoint
 from resources_servers.legal_agent_bench.lab_harbor.judge_config import LabJudgeConfig, validate_judges
 
 
+LOGGER = logging.getLogger(__name__)
+JUDGE_FAILED_KIND = "lab_judge_failed"
 RewardMode = Literal["full_task", "criteria_pass_rate"]
 JUDGE_CONFIG_TO_ENV = {
     "judge_reasoning_effort": "LAB_JUDGE_REASONING_EFFORT",
@@ -86,6 +91,10 @@ class LegalAgentBenchEnvironmentConfig(HarborEnvironmentServerConfig):
     )
     judge_max_tokens: PositiveInt = Field(default=4096, description="Maximum output tokens for LAB judge requests.")
     judge_parallelism: PositiveInt = Field(default=6, description="Maximum concurrent LAB judge requests per task.")
+    grading_retries: NonNegativeInt = Field(
+        default=1,
+        description="Extra verifier runs, on the collected artifacts, after LAB grading did not complete.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -154,6 +163,49 @@ class LegalAgentBenchEnvironmentServer(HarborEnvironmentServer):
             raise HTTPException(503, f"{outcome.get('failure_reason')}; reports: {outcome.get('verifier_logs_dir')}")
         return outcome
 
+    async def _verify_separately(
+        self,
+        session: HarborSession,
+        task: HarborTask,
+        settings: Any,
+        trajectory: bytes,
+        logs_dir: Path,
+        restored: list[tuple[Path, str, str]],
+        *,
+        started: float,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Grade again, in a fresh verifier sandbox, what was collected when a judge failure masked the attempt.
+
+        The agent's sandbox is already stopped, so each attempt restores its own copy of the collected archives
+        (Harbor removes them once restored) and writes to its own logs folder; the failed attempt's stays behind.
+        """
+        attempts = self.config.grading_retries + 1
+        try:
+            for attempt in range(1, attempts + 1):
+                copies = [(_copy_archive(archive, attempt), kind, source) for archive, kind, source in restored]
+                outcome = await super()._verify_separately(
+                    session, task, settings, trajectory, logs_dir, copies, started=started, **kwargs
+                )
+                now = asyncio.get_running_loop().time()
+                # A retry that cannot finish before the task deadline would turn this masked row into a deadline failure.
+                in_time = session.deadline is None or (
+                    now + settings.timeout_sec + self.config.verifier_grace_s <= session.deadline
+                )
+                if outcome.get("failure_kind") != JUDGE_FAILED_KIND or attempt == attempts or not in_time:
+                    return outcome
+                LOGGER.warning(
+                    "%s: LAB grading did not complete (attempt %d of %d), grading again; reports: %s",
+                    task.task_id,
+                    attempt,
+                    attempts,
+                    outcome.get("verifier_logs_dir"),
+                )
+                logs_dir, started = self._reserve_logs_dir(), now
+        finally:
+            for archive, *_ in restored:
+                archive.unlink(missing_ok=True)
+
     async def _run_verifier(
         self,
         session: HarborSession,
@@ -209,8 +261,14 @@ class LegalAgentBenchEnvironmentServer(HarborEnvironmentServer):
         failed_grading = bool(rewards and (rewards.get("verifier_error") or rewards.get("judge_error_count")))
         if missing_aggregate or failed_grading:
             # Missing judge results are operational failures; measured verifier timeouts retain Harbor's policy.
-            result.update(self._masked("lab_judge_failed", "LAB grading did not complete; inspect verifier reports"))
+            result.update(self._masked(JUDGE_FAILED_KIND, "LAB grading did not complete; inspect verifier reports"))
         return result
+
+
+def _copy_archive(archive: Path, attempt: int) -> Path:
+    copy = archive.with_name(f"attempt-{attempt}-{archive.name}")
+    shutil.copyfile(archive, copy)
+    return copy
 
 
 def _build_verifier_env(config: LegalAgentBenchEnvironmentConfig) -> dict[str, str]:
