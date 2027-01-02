@@ -1,0 +1,53 @@
+name: prefix_pass_k/swebench_multimodal
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-agent-loop
+domain: coding
+description: Prefix pass@K on SWE-bench Multimodal. A captured trajectory is replayed in the task
+  sandbox to the midpoint of the way to its decisive turn, a post-trained checkpoint continues it
+  with the issue's images in the task statement, and the stock patch-resolution check scores the
+  final tree; a rollout passes at reward 1.
+modality:
+- text
+- image
+licensing: unknown
+authors:
+- jonathanlli
+maintainers:
+- jonathanlli
+capabilities:
+- coding
+- coding/repository_coding
+- coding/debugging_and_testing
+- coding/code_editing
+- multimodal_input_understanding
+- multimodal_input_understanding/cross_modal_understanding
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+domains:
+- computer_science
+primary_metric: pass@1[avg-of-32]/reward
+requirements:
+  gpu: false
+  network: public
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: stochastic
+config_path: ../swebench_multimodal.yaml
+dataset_owner: prefix_pass_k_agent_swebench_multimodal
+resources_server: swebench
+agent_server: prefix_pass_k_agent
+datasets:
+- name: prefix_pass_k_swebench_multimodal
+  type: benchmark
+  jsonl_fpath: benchmarks/prefix_pass_k/data/prefix_pass_k_swebench_multimodal_benchmark.jsonl
+  prepare_script: benchmarks/prefix_pass_k/prepare_swebench_multimodal.py
+  num_repeats: 32
+model_server: policy_model_post_trained
+canonical_split: dev
+prompt_source: prepared
+lifecycle: active

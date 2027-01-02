@@ -1,0 +1,107 @@
+# Prefix pass@K on SWE-bench Multimodal (function-calling wire, post-trained candidates).
+#
+# The task statement carries the issue's images, so the candidate is a chat
+# model reached through `relay`: the base-model bridge renders a text transcript
+# and has no image input.
+#
+# Two agents share the resources server. `..._capture` runs a source model from
+# the first turn with an empty prefix, which is how the pool's trajectories are
+# made (capture_swebench_multimodal.py); the other is the arm.
+config_paths:
+- responses_api_agents/prefix_pass_k_agent/configs/prefix_pass_k_agent.yaml
+- resources_servers/swebench/configs/swebench.yaml
+- environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
+- benchmarks/prefix_pass_k/post_trained_model.yaml
+
+prefix_pass_k_swebench_multimodal_resources_server:
+  _inherit_from: swebench_resources_server
+  resources_servers:
+    swebench:
+      allowed_agents: [prefix_pass_k_agent]
+      apply_anti_cheating: false
+      # Several test suites download files while they run; offline, even the
+      # gold patches fail a varying share of the tasks.
+      verification_network_mode: public
+
+prefix_pass_k_agent_swebench_multimodal:
+  _inherit_from: prefix_pass_k_agent
+  responses_api_agents:
+    prefix_pass_k_agent: &swebench_multimodal_agent
+      agent_context_root: benchmarks/prefix_pass_k/data
+      wire: function_calling
+      resources_server:
+        type: resources_servers
+        name: prefix_pass_k_swebench_multimodal_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model_post_trained
+      relay: true
+      # The capture kept each turn's text next to its calls, so the replay does too.
+      replay_assistant_text: true
+      # Halfway to the decisive turn (median T 8, max 20), then the 90th percentile over the
+      # rows of the turns from there to T, plus 3: the post-trained arms' rule.
+      handover: midpoint
+      forward_budget: 10
+      tool_definitions_json: '[{"type": "function", "function": {"name": "bash", "description": "Execute a bash command", "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "The bash command to execute"}}, "required": ["command"]}}}]'
+      # JavaScript test suites start slowly; the capture ran with this limit.
+      step_timeout: 120
+      interpreter: [bash, -c]
+      exec_env:
+        LANG: C.UTF-8
+        LC_ALL: C.UTF-8
+        PAGER: cat
+        MANPAGER: cat
+        LESS: -R
+        CI: "true"
+      # The task images ship a working tree git calls modified: every file's mode,
+      # and in 44 of the 100 dev tasks a regenerated lock file (package.json too in
+      # two). Hide exactly that from git, leaving the files as the image has them,
+      # so a rollout's patch holds only what the rollout changed.
+      setup_command: >-
+        git config core.fileMode false &&
+        git diff --name-only -z | xargs -0 -r git update-index --assume-unchanged --
+      record_git_state: true
+      # The SWE-bench server grades tracked files only; see `uncommit_worktree`.
+      uncommit_worktree: true
+      datasets:
+        - name: prefix_pass_k_swebench_multimodal
+          type: benchmark
+          taskset: prefix_pass_k/swebench_multimodal
+          jsonl_fpath: benchmarks/prefix_pass_k/data/prefix_pass_k_swebench_multimodal_benchmark.jsonl
+          prepare_script: benchmarks/prefix_pass_k/prepare_swebench_multimodal.py
+          num_repeats: 32
+
+prefix_pass_k_agent_swebench_multimodal_capture:
+  _inherit_from: prefix_pass_k_agent
+  responses_api_agents:
+    prefix_pass_k_agent:
+      <<: *swebench_multimodal_agent
+      # No prefix to replay: every turn is the source model's, up to this many.
+      handover: target
+      forward_budget: 75
+      datasets: []
+
+prefix_pass_k_agent_swebench_multimodal_environment_server:
+  _inherit_from: single_agent_turn_legacy
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: prefix_pass_k_swebench_multimodal_resources_server
+      agent_server:
+        type: responses_api_agents
+        name: prefix_pass_k_agent_swebench_multimodal
+      # The resources server lends the task sandbox at seed; the agent needs no other tool.
+      resources_tool_transports: []
+
+prefix_pass_k_agent_swebench_multimodal_capture_environment_server:
+  _inherit_from: single_agent_turn_legacy
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: prefix_pass_k_swebench_multimodal_resources_server
+      agent_server:
+        type: responses_api_agents
+        name: prefix_pass_k_agent_swebench_multimodal_capture
+      resources_tool_transports: []

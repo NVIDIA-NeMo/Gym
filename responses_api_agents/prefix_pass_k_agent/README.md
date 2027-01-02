@@ -63,6 +63,8 @@ refused with it.
 | `record_git_state` | false | record whether HEAD moved and how many files are staged or untracked before grading |
 | `uncommit_worktree` | false | before grading, fold commits, staged edits and new files back into unstaged edits, for verifiers that grade `git diff` (SWE-bench Verified) |
 | `offline` | false | before the replay, make hostnames unresolvable in the sandbox, for traces captured with no network (SWE-bench Pro); grading runs in the resources server's own sandbox and stays online |
+| `setup_command` | none | a shell command run once in the lent sandbox before the starting commit is read and anything is replayed, for task images whose working tree is not what git has committed (SWE-bench Multimodal); a non-zero exit fails the seed |
+| `remove_images` | false | image-removed screen, below: send the candidate the transcript without the task statement's images |
 | `relay` | false | post-trained candidates: relay the harness's own request to a chat model server, as the reference did, instead of the base-model bridge; a function-calling reply with no tool call is answered with mini's tool-call error rather than resampled |
 | `tool_definitions_json` | none | the tool schema `relay` sends on the function-calling wire (base_model renders its own) |
 | `handover` | target | `target`: hand over at the decisive turn T after replaying 1..T-1. `midpoint`: hand over halfway to T after replaying 1..floor((T-1)/2), adding the skipped turns to the budget so it still ends `max_forwards` turns past T |
@@ -117,14 +119,22 @@ Both checks take no model turns, so run them at `num_repeats` 1:
 
 A pass@K of 0 is more often a broken replay than a weak model.
 
+A row's task statement may carry images (Responses `input_image` parts). They reach the candidate on both wires; on
+the function-calling wire as chat `image_url` parts after the statement's text. A pool built on such rows has a third
+check, which does take model turns:
+
+- **image-removed screen** (`remove_images: true`): the same rollouts with the images removed. A row whose pass rate
+  does not fall measures nothing about vision at its handover.
+
 ## Per-rollout diagnostics
 
 The agent's account of each rollout rides in its verified response as one JSON string, `response.metadata.prefix_pass_k`.
 It carries `forwards`, `unparsed_forwards`, `truncated_forwards` (unparsed forwards cut off at
 `max_tokens`), `context_overflow`, `exec_errors` (command execution failures; replay and generation failures fail the turn,
 while required-commit failures follow `outcome_policy`),
-`submitted`, and `prefix_observations_compared` / `prefix_observations_identical` (replay fidelity against the captured
-observations).
+`submitted`, `prefix_observations_compared` / `prefix_observations_identical` (replay fidelity against the captured
+observations), and on the function-calling wire `prompt_tokens`, `cached_prompt_tokens` and `completion_tokens`: what the
+endpoint reported for the candidate's turns, summed.
 
 Two fields make a rollout re-gradable without the model:
 
