@@ -72,7 +72,10 @@ A reply that cannot be used is retried: an empty or cut-off reply with double th
 `tool_simulator_max_tokens_cap`), a reply in the wrong format at the same budget. After the last attempt, the tool
 result is a marked failure (a JSON error object whose message starts `[tool simulator failed:`), never an invented
 result, and the rollout is masked: the failure is the environment's, not the policy's. Only that whole object
-masks; the phrase alone, which a file or a command's output may contain, does not.
+masks; the phrase alone, which a file or a command's output may contain, does not. The time spent on unusable replies
+is reported as `retry_seconds` and left out of the agent's time cap: a few replies cut off at tens of thousands of
+tokens can otherwise use up the cap of a turn that would have finished. The agent's `max_elapsed_seconds` still bounds
+the whole turn.
 
 ### The workspace model
 

@@ -415,6 +415,32 @@ class TestSimulateWithLLM:
         assert len(sent) == 3 and [c.args[0] for c in sleep.await_args_list] == [1, 2]
         assert state.answered_by == {"llm": 1}
 
+    async def test_the_time_of_failed_attempts_is_reported(self, sleep: AsyncMock) -> None:
+        now = [0.0]
+
+        def takes(seconds: float, reply: MagicMock) -> MagicMock:
+            async def read() -> bytes:
+                now[0] += seconds
+                return body
+
+            body = reply.read.return_value
+            reply.read = AsyncMock(side_effect=read)
+            return reply
+
+        def back_off(seconds: float) -> None:
+            now[0] += seconds
+
+        sleep.side_effect = back_off
+        server = make_server()
+        await _seed(server)
+        cut = '{"status": "comp'
+        with patch("resources_servers.agentic_turn_simulation.app.time.monotonic", side_effect=lambda: now[0]):
+            script(server, [takes(300, chat(cut, finish="length")), takes(600, chat(cut)), takes(50, chat(BASH_OK))])
+            out = await server.simulate_tool_call(req(), _sim("bash", command="ls"))
+            assert (out.source, out.retry_seconds) == ("llm", 300 + 1 + 600 + 2)  # not the 50 s of the reply it used
+            script(server, [takes(50, chat(BASH_OK))])
+            assert (await server.simulate_tool_call(req(), _sim("bash", command="id"))).retry_seconds == 0
+
     async def test_all_attempts_fail(self, sleep: AsyncMock) -> None:
         server = make_server(tool_simulator_max_attempts=3, retry_backoff_max_seconds=1.5)
         state = await _seed(server)

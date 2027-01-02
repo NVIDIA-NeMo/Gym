@@ -230,6 +230,9 @@ class SimulateToolCallRequest(BaseModel):
 class SimulateToolCallResponse(BaseModel):
     output: str
     source: AnswerSource
+    # Time lost to simulator replies that could not be used, before the attempt whose reply is the output. The agent
+    # leaves it out of the turn's time cap.
+    retry_seconds: float = 0.0
 
 
 class AgenticTurnSimulationVerifyResponse(BaseVerifyResponse):
@@ -486,33 +489,39 @@ class AgenticTurnSimulationResourcesServer(SimpleResourcesServer):
                     output=harness.frame(call, injected, more_follow=more_follow), source="injected"
                 )
         before = simulation_history(turn, call_id)
+        retry_seconds = 0.0
         try:
-            output, source = await self._answer(state, _prepared_call(harness, call, state.metadata), before)
+            output, source, retry_seconds = await self._answer(
+                state, _prepared_call(harness, call, state.metadata), before
+            )
         except Exception as exc:  # noqa: BLE001 - a crash while answering is a failed simulation (masked), not a 500
             LOG.exception("answering a %s call failed", body.name)
             state.answered_by["failed"] += 1
             output, source = simulator_failure(f"{type(exc).__name__}: {exc}"), "failed"
-        return SimulateToolCallResponse(output=harness.frame(call, output, more_follow=more_follow), source=source)
+        return SimulateToolCallResponse(
+            output=harness.frame(call, output, more_follow=more_follow), source=source, retry_seconds=retry_seconds
+        )
 
     async def _answer(
         self, state: _Session, call: dict[str, Any], before: list[dict[str, Any]]
-    ) -> tuple[str, AnswerSource]:
+    ) -> tuple[str, AnswerSource, float]:
+        """(the output, how it was answered, the seconds lost to unusable simulator replies)."""
         harness = state.harness
         exact = harness.exact_answer(
             call, history=state.prefix + before, workspace=state.workspace, tool_names=state.tool_names
         )
         if exact is not None:
             state.answered_by["exact"] += 1
-            return exact, "exact"
+            return exact, "exact", 0.0
         conversation = simulator_user_message(call, state.prefix + before, state.workspace)
-        output, error = await self._simulate_with_llm(state.simulator_preamble + conversation, harness)
+        output, error, retry_seconds = await self._simulate_with_llm(state.simulator_preamble + conversation, harness)
         if output is None:
             state.answered_by["failed"] += 1
-            return simulator_failure(error), "failed"
+            return simulator_failure(error), "failed", retry_seconds
         if state.workspace is not None:
             state.workspace.observe(call, output)
         state.answered_by["llm"] += 1
-        return output, "llm"
+        return output, "llm", retry_seconds
 
     async def _post_chat(
         self, model_server: str, params: dict[str, Any], semaphore: ConcurrencyLimit
@@ -529,15 +538,18 @@ class AgenticTurnSimulationResourcesServer(SimpleResourcesServer):
     async def _backoff(self, attempt: int) -> None:
         await asyncio.sleep(min(2**attempt, self.config.retry_backoff_max_seconds))
 
-    async def _simulate_with_llm(self, user_message: str, harness: Harness) -> tuple[str | None, str]:
-        """(the simulated output, "") or (None, the last error) once every attempt failed."""
+    async def _simulate_with_llm(self, user_message: str, harness: Harness) -> tuple[str | None, str, float]:
+        """(the simulated output, "", seconds) or (None, the last error, seconds) once every attempt failed; `seconds`
+        is the time spent on failed attempts and their backoffs."""
         params = self.config.tool_simulator_chat_completions_create_params.model_dump(mode="json", exclude_none=True)
         params["messages"] = [
             {"role": "system", "content": self._simulator_prompts[harness.name]},
             {"role": "user", "content": user_message},
         ]
         error = "no attempt"
+        started = time.monotonic()
         for attempt in range(self.config.tool_simulator_max_attempts):
+            retry_seconds = time.monotonic() - started
             try:
                 status, reply = await self._post_chat(
                     self.config.tool_simulator_model_server.name, params, self._simulator_semaphore
@@ -554,7 +566,7 @@ class AgenticTurnSimulationResourcesServer(SimpleResourcesServer):
                     message, finish = choice.get("message") or {}, choice.get("finish_reason")
                     output = harness.parse_reply(message, finish)
                     if output is not None:
-                        return output, ""
+                        return output, "", retry_seconds
                     content = message.get("content") or ""
                     error = f"unparseable (finish={finish}): {content[:200]!r}"
                     if finish == "length" or not content.strip():
@@ -565,7 +577,7 @@ class AgenticTurnSimulationResourcesServer(SimpleResourcesServer):
                 error = f"{type(exc).__name__}: {exc}"
             LOG.warning("tool simulator attempt %d failed: %s", attempt + 1, error)
             await self._backoff(attempt)
-        return None, error
+        return None, error, time.monotonic() - started
 
     # --- judge ----------------------------------------------------------------------------------------------
 

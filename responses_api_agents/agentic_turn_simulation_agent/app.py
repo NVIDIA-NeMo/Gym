@@ -14,7 +14,8 @@ README). Only its episode differs:
 ``response.metadata.stop_reason`` says what ended the turn (the resources server's ``masked_stop_reasons`` match
 these strings; README "What ends the turn" describes each): ``final_message`` (a reply without a tool call;
 ``empty_output`` when it has no message either), the stop tool's name (the call is kept, not run; the reply's
-other calls run first), ``max_steps``, ``time_cap`` (``max_time_seconds``), ``context_overflow``,
+other calls run first), ``max_steps``, ``time_cap`` (``max_time_seconds`` or ``max_elapsed_seconds``),
+``simulator_failed`` (a call got no usable answer after every attempt), ``context_overflow``,
 ``max_output_tokens`` (cut off once the budget cannot grow, with a tool call or nothing visible; a cut-off reply
 that shows only text is kept) or, for Cline rows, ``mistake_limit`` (too many replies in a row without a tool call).
 ``response.usage`` sums the kept replies' tokens (the ones the trajectory references);
@@ -24,7 +25,7 @@ that shows only text is kept) or, for Cline rows, ``mistake_limit`` (too many re
 import json
 import logging
 import re
-from asyncio import sleep
+from asyncio import sleep, timeout
 from dataclasses import dataclass, field
 from time import monotonic, perf_counter, time
 from typing import Any, NamedTuple, TypedDict
@@ -52,7 +53,7 @@ from nemo_gym.trajectory import (
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.agentic_turn_simulation import cline_xml
-from resources_servers.agentic_turn_simulation.simulator import simulator_failure
+from resources_servers.agentic_turn_simulation.simulator import holds_simulator_failure, simulator_failure
 from responses_api_agents.simple_agent.app import SimpleAgent, SimpleAgentConfig, _cookies
 
 
@@ -77,8 +78,15 @@ class AgenticTurnSimulationAgentConfig(SimpleAgentConfig):
     resources_server: ResourcesServerRef
     # Kept model steps per turn (truncation and overflow retries are not steps). 0: no limit.
     max_steps: int = 50
-    # Checked before every model call. 0 or null: no limit.
+    # Checked before every model call. 0 or null: no limit. The time lost to failed simulator attempts does not count:
+    # it says nothing about the policy, and it can be most of a turn.
     max_time_seconds: float | None = 7200.0
+    # The whole turn, failed simulator attempts included: checked before every model and simulator call, and a simulator
+    # call still running then is abandoned. Either cap ends the turn as time_cap. 0 or null: no limit. Keep it well
+    # below the job's walltime and the resources server's session_ttl_seconds: a turn killed by the job leaves no row.
+    # Raising max_time_seconds past it has no effect, and one model call can still overrun it.
+    # Not in the shipped configs: a new key there would make Gym refuse to resume runs saved without it.
+    max_elapsed_seconds: float | None = 10_800.0
     # A call to one of these ends the turn unrun (the question goes to the user). Used when the resources server has
     # no session for the request; /harness names the row's own.
     stop_tools: list[str] = Field(default_factory=lambda: ["ask_user"])
@@ -284,6 +292,10 @@ class _Episode:
     # Every model response, in order (discarded ones too).
     model_calls: list[ModelCallRecord] = field(default_factory=list)
     model_cookies: Any = None
+    # Time lost to failed attempts at simulating this turn's calls, left out of max_time_seconds.
+    simulator_retry_seconds: float = 0.0
+    # On monotonic()'s clock, when max_elapsed_seconds is up. None: no limit.
+    deadline: float | None = None
 
 
 class AgenticTurnSimulationAgent(SimpleAgent):
@@ -332,12 +344,18 @@ class AgenticTurnSimulationAgent(SimpleAgent):
         step = 0
         mistakes = 0  # cline_xml: consecutive replies without a tool call
         started = monotonic()
+        if cfg.max_elapsed_seconds:
+            ep.deadline = started + cfg.max_elapsed_seconds
 
         while True:
             if cfg.max_steps and step >= cfg.max_steps:
                 stop_reason = "max_steps"
                 break
-            if cfg.max_time_seconds and monotonic() - started > cfg.max_time_seconds:
+            now = monotonic()
+            own_seconds = now - started - ep.simulator_retry_seconds
+            if (cfg.max_time_seconds and own_seconds > cfg.max_time_seconds) or (
+                ep.deadline is not None and now >= ep.deadline
+            ):
                 stop_reason = "time_cap"
                 break
             reply = await self._model_step(ep, model_url_path)
@@ -378,8 +396,14 @@ class AgenticTurnSimulationAgent(SimpleAgent):
                     calls = calls[: calls.index(stop_call)]
                 else:
                     calls = [call for call in calls if call.name not in stop_tools]
-            results = await self._simulate_calls(ep, calls, protocol)
+            results, out_of_time = await self._simulate_calls(ep, calls, protocol)
             ep.outputs.extend(_result_items(protocol, calls, results))
+            if out_of_time:
+                stop_reason = "time_cap"
+                break
+            if results and holds_simulator_failure(results[-1]):
+                stop_reason = "simulator_failed"
+                break
             if stop_call is not None:
                 stop_reason = stop_call.name
                 break
@@ -404,6 +428,7 @@ class AgenticTurnSimulationAgent(SimpleAgent):
             "stop_reason": stop_reason,
             "steps": str(step),
             "elapsed_seconds": str(round(monotonic() - started)),
+            "simulator_retry_seconds": str(round(ep.simulator_retry_seconds)),
             "model_calls": json.dumps(ep.model_calls),
         }
         record = ep.trajectory.record(
@@ -503,15 +528,28 @@ class AgenticTurnSimulationAgent(SimpleAgent):
         )
         return reply if shows_text else "max_output_tokens"
 
-    async def _simulate_calls(self, ep: _Episode, calls: list[_Call], protocol: str) -> list[str]:
-        """Each call's output from /simulate_tool_call, in order. The simulator sees the turn so far without reasoning,
-        then the reply's earlier results as the agent will send them back."""
+    async def _simulate_calls(self, ep: _Episode, calls: list[_Call], protocol: str) -> tuple[list[str], bool]:
+        """(each call's output from /simulate_tool_call, in order; whether the turn's deadline cut the calls short).
+        The simulator sees the turn so far without reasoning, then the reply's earlier results as the agent will send
+        them back. Stops after a call the simulator failed on, and at the deadline, a call in flight included: /verify
+        masks the turn whatever follows."""
         results: list[str] = []
         for call in calls:
+            remaining = None if ep.deadline is None else ep.deadline - monotonic()
+            if remaining is not None and remaining <= 0:
+                return results, True
             turn = [*ep.outputs, *_result_items(protocol, calls, results)]
             dumped = [o.model_dump(mode="json", exclude_none=True) for o in turn if o.type != "reasoning"]
-            results.append(await self._simulate(ep, call, dumped))
-        return results
+            try:
+                async with timeout(remaining) as limit:
+                    results.append(await self._simulate(ep, call, dumped))
+            except TimeoutError:
+                if not limit.expired():
+                    raise  # the request's own timeout, not the turn's deadline
+                return results, True
+            if holds_simulator_failure(results[-1]):
+                break
+        return results, False
 
     async def _simulate(self, ep: _Episode, call: _Call, turn: list[dict[str, Any]]) -> str:
         """One call's output. A successful reply's output is the tool's, an error the simulated tool reports included.
@@ -520,6 +558,7 @@ class AgenticTurnSimulationAgent(SimpleAgent):
         started = (time(), perf_counter())
         attempts = self.config.simulate_max_attempts
         for attempt in range(1, attempts + 1):
+            attempt_started = perf_counter()
             http = await self.server_client.post(
                 server_name=self.config.resources_server.name,
                 url_path="/simulate_tool_call",
@@ -529,7 +568,9 @@ class AgenticTurnSimulationAgent(SimpleAgent):
             # Merged, as simple_agent does: an error reply sets no cookie, and the session must survive it.
             ep.resources_cookies = {**dict(ep.resources_cookies or {}), **_cookies(http)}
             if 200 <= http.status < 400:
-                output = (await get_response_json(http)).get("output", "")
+                reply = await get_response_json(http)
+                output = reply.get("output", "")
+                ep.simulator_retry_seconds += attempt_started - started[1] + reply.get("retry_seconds", 0.0)
                 break
             detail = (await http.content.read()).decode(errors="replace")
             LOG.warning(

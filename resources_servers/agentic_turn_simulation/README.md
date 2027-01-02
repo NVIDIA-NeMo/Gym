@@ -97,13 +97,20 @@ Reference evaluations use these settings:
 - 4 repeats per row (`--num-repeats 4`) and a policy reply budget of 65,536 tokens (`--max-output-tokens 65536`).
 - Agent caps `max_time_seconds` 1,200 (set with
   `++agentic_turn_simulation_agent.responses_api_agents.agentic_turn_simulation_agent.max_time_seconds=1200` on
-  `gym env start`) and `max_steps` 50 (the default).
+  `gym env start`) and `max_steps` 50 (the default). Set `max_elapsed_seconds` the same way, for example
+  `++agentic_turn_simulation_agent.responses_api_agents.agentic_turn_simulation_agent.max_elapsed_seconds=1800`: its
+  default (10,800) lets a turn that loses time to failed simulator attempts run for three hours.
 - A GLM 5.3-class reasoning model as simulator and judge, at reasoning effort `high` and temperature 1 (the shipped
   defaults).
 
-The turn's time cap counts wall time, the waits for simulated tool calls included, and the simulator and judge share
-one model server by default. Serve enough simulator and judge capacity, about 20 rollouts in flight per replica:
-otherwise more turns hit the cap and are masked, and the score leaves out the slowest turns.
+The turn's time cap counts wall time, the waits for simulated tool calls included (but not the simulator attempts whose
+reply could not be used, up to `max_elapsed_seconds` in all), and the simulator and judge share one model server by
+default. Serve enough simulator and judge capacity, about 20 rollouts in flight per replica: otherwise more turns hit
+the cap and are masked, and the score leaves out the slowest turns.
+
+Before `max_elapsed_seconds` existed, failed simulator attempts counted toward `max_time_seconds`, so more turns ended
+masked on `time_cap`. Rows from that time have no `simulator_retry_seconds` in `response.metadata` and cannot be
+rescored under the current rule. Compare policies only on rollouts collected under the same rule.
 
 ## Scoring
 

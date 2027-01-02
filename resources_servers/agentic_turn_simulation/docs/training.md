@@ -33,9 +33,9 @@ that:
   file together define the reward. A change is a new reward version: start a new run, re-profile, and re-judge old
   rollouts with `gym eval reverify` ([command](../README.md#reporting-an-eval)) to compare.
 - **Expire abandoned sessions.** A rollout that fails before `/verify` leaves its session (the whole history) in the
-  resources server's memory until `session_ttl_seconds`. For long runs, set it well above the turn time cap, for
-  example twice the cap: a turn can overrun the cap by a model step and its tool calls, and a session dropped
-  meanwhile masks the rollout.
+  resources server's memory until `session_ttl_seconds`. For long runs, set it well above the agent's
+  `max_elapsed_seconds`, for example twice that: a turn can overrun it by a model step, and a session dropped meanwhile
+  masks the rollout.
 
 By default the simulator and the judge share one model server. To serve them from separate models, define a second
 model server in a config file that also points `tool_simulator_model_server` (or the `judges` list) at it:
@@ -78,7 +78,8 @@ gym env start \
 ## Wall-clock caps and masking
 
 - **Training needs tighter caps than evaluation.** The agent's default time cap (two hours) suits evaluation; training
-  steps wait on their slowest rollouts, so set `max_time_seconds` to tens of minutes. With a wall-clock cap, how many
+  steps wait on their slowest rollouts, so set `max_time_seconds` and `max_elapsed_seconds` to tens of minutes. The
+  second one counts failed simulator attempts too, and its default is three hours. With a wall-clock cap, how many
   rollouts are masked depends on serving speed.
 - **Expect masked rollouts from the start**, mostly time caps, which track simulator and judge load more than the
   policy. Rows too long for the policy are masked only when the policy server reports the overflow
@@ -132,6 +133,7 @@ agentic_turn_simulation_agent:
     agentic_turn_simulation_agent:
       token_id_capture: true      # required when the trainer captures token ids
       max_time_seconds: 1800      # tens of minutes, well below the evaluation default
+      max_elapsed_seconds: 2700   # the whole turn: leaves 900 s for failed simulator attempts
 ```
 
 ## What to monitor
