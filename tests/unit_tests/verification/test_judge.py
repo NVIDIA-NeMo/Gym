@@ -12,12 +12,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import orjson
 import pytest
+from aiohttp import ClientSession
+from omegaconf import OmegaConf
 from pydantic import BaseModel, ConfigDict
 
+import nemo_gym.client.http_client
+import nemo_gym.client.server_client
+from nemo_gym.client.server_client import ServerClient
+from nemo_gym.config.config_types import BaseServerConfig
 from nemo_gym.core.episode_context import VERIFIER_INVOCATION_HEADER
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.verification.judge import (
@@ -75,6 +82,72 @@ class TestCallJudge:
     @pytest.mark.asyncio
     async def test_success_parses_response_model(self) -> None:
         assert (await _call(_client(status=200, body=b'{"verdict": "CORRECT"}'))).verdict == "CORRECT"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("single_attempt", [False, True])
+    async def test_transport_single_attempt_is_explicit_and_default_is_unchanged(self, single_attempt: bool) -> None:
+        client = _client(status=200, body=b'{"verdict": "CORRECT"}')
+        result = await call_judge(
+            client,
+            server_name="judge",
+            url_path="/v1/responses",
+            json={},
+            response_model=_Verdict,
+            max_attempts=1,
+            transport_single_attempt=single_attempt,
+        )
+        assert result.verdict == "CORRECT"
+        kwargs = client.post.call_args.kwargs
+        transport = {"_max_num_tries": 1, "_resend_after_disconnect": False, "allow_redirects": False}
+        assert {key: kwargs[key] for key in transport if key in kwargs} == (transport if single_attempt else {})
+
+    @pytest.mark.asyncio
+    async def test_single_attempt_judge_transport_does_not_replay_lost_reply(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        accepted_requests = 0
+
+        async def lose_reply(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal accepted_requests
+            headers = await reader.readuntil(b"\r\n\r\n")
+            length = next(
+                int(line.split(b":", 1)[1].strip())
+                for line in headers.split(b"\r\n")
+                if line.lower().startswith(b"content-length:")
+            )
+            await reader.readexactly(length)
+            accepted_requests += 1
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(lose_reply, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        client = ServerClient(
+            head_server_config=BaseServerConfig(host="127.0.0.1", port=1),
+            global_config_dict=OmegaConf.create(
+                {"judge": {"responses_api_models": {"judge": {"host": "127.0.0.1", "port": port}}}}
+            ),
+        )
+        try:
+            async with ClientSession() as session:
+                monkeypatch.setattr(nemo_gym.client.http_client, "get_global_aiohttp_client", lambda: session)
+                monkeypatch.setattr(nemo_gym.client.http_client, "is_span_group_enabled", lambda *_: False)
+                monkeypatch.setattr(nemo_gym.client.http_client, "request_counts", lambda: None)
+                monkeypatch.setattr(nemo_gym.client.server_client, "getenv", lambda *_: None)
+                with pytest.raises(NgFailureEvent):
+                    await call_judge(
+                        client,
+                        server_name="judge",
+                        url_path="/v1/responses",
+                        json={},
+                        response_model=_Verdict,
+                        max_attempts=1,
+                        transport_single_attempt=True,
+                    )
+        finally:
+            server.close()
+            await server.wait_closed()
+        assert accepted_requests == 1
 
     @pytest.mark.asyncio
     async def test_http_error_reported_as_http_not_validation_error(self) -> None:
