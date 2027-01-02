@@ -2158,6 +2158,13 @@ class E2ERolloutCollectionConfig(SharedRolloutCollectionConfig):
 
     split: Union[Literal["train"], Literal["validation"], Literal["benchmark"]]
     reuse_existing_data_preparation: bool = False
+    private_prepared_data: bool = Field(
+        default=False,
+        description=(
+            "Let only the owner open the prepared inputs (``<output stem>/preprocessed_datasets``). For a benchmark "
+            "whose prompts must stay private in a run directory other accounts can read."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod

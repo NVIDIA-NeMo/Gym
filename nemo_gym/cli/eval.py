@@ -404,6 +404,11 @@ def e2e_rollout_collection():  # pragma: no cover
     server_instance_configs = GlobalConfigDictParser().filter_for_server_instance_configs(global_config_dict)
     _validate_split_datasets_declared(e2e_rollout_collection_config.split, server_instance_configs)
 
+    if e2e_rollout_collection_config.private_prepared_data:
+        # Before any row is written, and also when an earlier run left the directory open.
+        data_process_output_dir.mkdir(parents=True, exist_ok=True)
+        data_process_output_dir.chmod(0o700)
+
     input_jsonl_fpath = data_process_output_dir / f"{e2e_rollout_collection_config.split}.jsonl"
     should_skip_data_processing = (
         e2e_rollout_collection_config.reuse_existing_data_preparation and input_jsonl_fpath.exists()

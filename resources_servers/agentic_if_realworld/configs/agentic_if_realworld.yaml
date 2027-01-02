@@ -2,6 +2,8 @@ mlflow_tracking_uri: ${oc.env:MLFLOW_TRACKING_URI,""}
 mlflow_tracking_token: ${oc.env:MLFLOW_TRACKING_TOKEN,""}
 # Raw rollouts contain private traces; apply this default to every profile.
 upload_rollouts: false
+# So does the prepared copy of the inputs in the run directory.
+private_prepared_data: true
 
 agentic_if_realworld_resources:
   resources_servers:
