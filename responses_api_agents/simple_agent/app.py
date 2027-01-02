@@ -1051,6 +1051,10 @@ class SimpleAgent(SimpleResponsesAPIAgent):
 
                 if model_response.incomplete_details:
                     invocation_status = "incomplete"
+                    # The model server refused the request for the context window and answered with an empty
+                    # length cutoff: name the context limit, not the output-token limit, as what ended the turn.
+                    if (model_response.metadata or {}).get("nemo_gym_context_window_exceeded") == "true":
+                        model_response = self.report_context_limit(model_response)
                     break
 
                 all_fn_calls: list[NeMoGymResponseFunctionToolCall] = [o for o in output if o.type == "function_call"]
