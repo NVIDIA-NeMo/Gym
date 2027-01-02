@@ -201,7 +201,7 @@ material mismatch with `allow_unsafe_resume`; start a new run instead.
 
 Before qualification, resolve and dry-run the submission, then run three distinct
 tasks and the fault/cut-and-resume fixtures described in Gym's
-[benchmark skill](../../.agents/skills/add-benchmark/SKILL.md#step-7b-failure-handling-conformance).
+[benchmark skill](../../.agents/skills/add-benchmark/references/failure-handling.md#show-it-with-three-fixtures).
 Unit fixtures establish code contracts; they do not replace a real-model run or
 the submitted run's health and recovery gates.
 

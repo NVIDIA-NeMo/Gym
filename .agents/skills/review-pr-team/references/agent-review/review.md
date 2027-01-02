@@ -12,7 +12,7 @@ capture can affect training even when evaluation produces the same answer.
 - Follow each affected benchmark preset to the resources server, its `allowed_agents`, the
   environment server, and the agent config actually selected. Check where the model endpoint and
   tools are reachable. A successful run through a different preset can miss the changed path.
-- For a relay or mini-SWE migration, check the [pairing policy](../../../../../.agents/skills/add-benchmark/SKILL.md#determine-integration-type)
+- For a relay or mini-SWE migration, check the [pairing policy](../../../../../.agents/skills/add-benchmark/SKILL.md#pairing-policy)
   and [existing-agent migration guide](../../../../../fern/versions/latest/pages/agent-server/integrate-existing-agents.mdx).
   A single-harness exception for the relay does not extend to deprecated agent implementations.
   Existing Harbor tasks that set `[agent].user` still need their compatible implementation.
