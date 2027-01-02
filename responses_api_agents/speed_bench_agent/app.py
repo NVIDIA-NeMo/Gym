@@ -64,6 +64,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
     accumulate_response_usage,
 )
+from nemo_gym.data import flat_row_task_id
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
 from nemo_gym.trajectory import (
     AgentInvocation,
@@ -299,15 +300,11 @@ class SpeedBenchAgent(SimpleResponsesAPIAgent):
     async def run(self, request: Request, body: SpeedBenchAgentRunRequest) -> SpeedBenchAgentVerifyResponse:
         def bind_trajectory(raw: object) -> TrajectoryRecord:
             trajectory = TrajectoryRecord.model_validate(raw)
-            task = body.model_extra or {}
-            task_id = next(
-                (
-                    str(task[key])
-                    for key in ("task_id", "problem_id", "instance_id", "_ng_task_index")
-                    if task.get(key) is not None
-                ),
-                "unknown",
-            )
+            # The task ID collation recorded on the row, the one rollout collection records.
+            try:
+                task_id = flat_row_task_id(body.model_extra or {})
+            except ValueError:
+                task_id = "unknown"
             rollout_id = self.rollout_id_from_run(body)
             if rollout_id is None or trajectory.rollout_id != rollout_id:
                 raise ValueError("SPEED-Bench trajectory does not match this run's rollout")

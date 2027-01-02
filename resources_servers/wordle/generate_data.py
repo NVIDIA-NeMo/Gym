@@ -119,6 +119,9 @@ def split_targets(targets: list[str]) -> tuple[list[str], list[str]]:
 
 def make_row(target: str) -> dict:
     return {
+        # Every game has the same prompt, so the secret word names the task. A train set longer than the target list
+        # repeats a word, and those rows are copies of one task.
+        "task_id": target,
         "responses_create_params": {
             "input": [
                 {"role": "system", "content": SYSTEM_PROMPT},

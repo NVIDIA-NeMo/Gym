@@ -1082,8 +1082,14 @@ class TestApp:
             await server.seed_agent_session(request, body)
         assert error.value.status_code == 409
 
+    # A row of a taskset names its task in the `_ng_task_id` collation recorded, which can differ from both its
+    # `instance_id` and the collector's `_ng_task_index`; the trajectory names the task as the collector does.
+    @pytest.mark.parametrize("recorded", [None, "7"])
     @pytest.mark.parametrize("resolved", [False, None])
-    async def test_run_emits_standard_turns_and_tool_observation(self, resolved: bool | None) -> None:
+    async def test_run_emits_standard_turns_and_tool_observation(
+        self, resolved: bool | None, recorded: str | None
+    ) -> None:
+        identity = {"_ng_task_id": {"taskset": "lookups", "task_id": recorded}} if recorded else {}
         server, server_client = _make_agent(True)
         response_base = {
             "created_at": 1.0,
@@ -1156,6 +1162,7 @@ class TestApp:
                 "instance_id": 0,
                 "_ng_task_index": 4,
                 "_ng_rollout_index": 1,
+                **identity,
             }
         )
         request = MagicMock()
@@ -1185,7 +1192,7 @@ class TestApp:
                 for index, response_id in enumerate(("resp-tool", "resp-final"), start=1)
             ]
         }
-        row = {TASK_INDEX_KEY_NAME: 4, ROLLOUT_INDEX_KEY_NAME: 1, "instance_id": 0}
+        row = {TASK_INDEX_KEY_NAME: 4, ROLLOUT_INDEX_KEY_NAME: 1, "instance_id": 0, **identity}
         _attach_trajectory_record(row, result_data)
         serialized = orjson.loads(orjson.dumps(result_data))
         trajectory = TrajectoryRecord.model_validate(serialized["ng_trajectory"])
@@ -1197,9 +1204,12 @@ class TestApp:
         assert trajectory.model_calls[0].response == {"status": "completed", "output": "model-visible-output-1"}
         assert trajectory.invocations[0].conversation[-1].type == "message"
         turns = trajectory.turns
+        task_id = recorded or "0"
+        assert trajectory.task_id == task_id
+        assert "producer_trajectory_identity_mismatch" not in {gap.code for gap in trajectory.gaps}
         assert [(turn.task_id, turn.rollout_id, turn.turn_no, turn.step_count) for turn in turns] == [
-            ("0", "4-1", 1, 1),
-            ("0", "4-1", 2, 1),
+            (task_id, "4-1", 1, 1),
+            (task_id, "4-1", 2, 1),
         ]
         assert all(turn.timestamp > 0 for turn in turns)
         assert [turn.model_calls[0].response_id for turn in turns] == ["resp-tool", "resp-final"]

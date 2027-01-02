@@ -44,7 +44,6 @@ from nemo_gym.agents import (
 )
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import (
-    TASK_INDEX_KEY_NAME,
     AggregateMetrics,
     AggregateMetricsRequest,
     ModelServerRef,
@@ -67,7 +66,7 @@ from nemo_gym.core import (
     accumulate_response_usage,
     observe_scored_despite_failure,
 )
-from nemo_gym.data.task_materialization import TASK_ID_FIELDS
+from nemo_gym.data import flat_row_task_id
 from nemo_gym.sandbox import (
     AsyncSandbox,
     SandboxSpec,
@@ -707,11 +706,11 @@ class CVDPAgent(SimpleResponsesAPIAgent):
         turns: list[TrajectoryTurn],
         gaps: list[ObservationGap],
     ) -> TrajectoryRecord:
-        fields = body.model_dump()
-        task_id = next(
-            (str(fields[key]) for key in TASK_ID_FIELDS if fields.get(key) is not None),
-            str(fields.get(TASK_INDEX_KEY_NAME, "unknown")),
-        )
+        # The task ID collation recorded on the row, the one rollout collection records.
+        try:
+            task_id = flat_row_task_id(body.model_dump())
+        except ValueError:
+            task_id = "unknown"
         invocation = (invocation or AgentInvocation(invocation_id="root")).model_copy(
             update={"model_calls": [ref for turn in turns for ref in turn.model_calls]}
         )

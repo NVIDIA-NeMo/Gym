@@ -52,9 +52,13 @@ def prepare() -> Path:
             if not (REPO_DIR / it["path"] / "episode.yaml").exists():
                 continue  # held out or encrypted (GPQA)
             gate = it.get("gate_path") or it["path"]
+            scenario = it["path"].removeprefix("benchmark/scenarios/")
             for seed in it.get("seeds", final["seeds"]):
                 rows.append(
                     {
+                        # The prompt names only the scenario, so the seed of its scored run completes the task ID.
+                        # gate_seed follows from the scenario, so it stays out of the ID.
+                        "task_id": f"{scenario}/seed{seed}",
                         "responses_create_params": {
                             "input": [{"role": "user", "content": it["path"].rsplit("/", 1)[1]}]
                         },

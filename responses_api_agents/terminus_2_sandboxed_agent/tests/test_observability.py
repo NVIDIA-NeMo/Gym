@@ -271,6 +271,20 @@ def save_and_check(execution, result, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_a_trajectory_names_the_task_id_collation_recorded(execution, tmp_path):
+    """A taskset's legacy row names its task in the `_ng_task_id` collation recorded, here not its `_ng_task_index`
+    (0). The trajectory names the task as the collector's record does, so the collector keeps it as produced."""
+    execution.mode.value = "success"
+    result = await execution.run(_ng_task_id={"taskset": "tb", "task_id": "2"})
+
+    trajectory, _ = save_and_check(execution, result, tmp_path)
+
+    assert trajectory["task_id"] == "2"
+    assert {turn["task_id"] for turn in trajectory["turns"]} == {"2"}
+    assert "producer_trajectory_identity_mismatch" not in {gap["code"] for gap in trajectory["gaps"]}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("mode", "outcome"), [("success", "completed"), ("never_complete", "step_limit")])
 async def test_last_turn_completion_is_told_apart_from_step_exhaustion(execution, mode, outcome):
     """With max_turns=2, Harbor's confirmed completion and step exhaustion both end on the second turn."""

@@ -47,7 +47,6 @@ from nemo_gym.agents import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
 from nemo_gym.client import get_response_json, get_server_url, raise_for_status, rollout_path_prefix
 from nemo_gym.config import (
     ROLLOUT_PATH_PREFIX,
-    TASK_INDEX_KEY_NAME,
     ModelServerRef,
     ResourcesServerRef,
     get_global_config_dict,
@@ -59,6 +58,7 @@ from nemo_gym.core import (
     MODEL_CONTEXT_LIMIT,
     current_rollout_id,
 )
+from nemo_gym.data import flat_row_task_id
 from nemo_gym.sandbox import SandboxResources, SandboxSpec, resolve_provider_config, resolve_provider_metadata
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
 from nemo_gym.trajectory import (
@@ -388,15 +388,11 @@ class CollabIntelAgent(SimpleResponsesAPIAgent):
         rollout_id = self.rollout_id_from_run(body)
         if rollout_id is None:
             return None
-        extra = body.model_extra or {}
-        task_id = next(
-            (
-                str(extra[k])
-                for k in ("task_id", "problem_id", "instance_id", TASK_INDEX_KEY_NAME)
-                if extra.get(k) is not None
-            ),
-            "unknown",
-        )
+        # The task ID collation recorded on the row, the one rollout collection records.
+        try:
+            task_id = flat_row_task_id(body.model_dump())
+        except ValueError:
+            task_id = "unknown"
         trajectory = TrajectoryRecord(task_id=task_id, rollout_id=rollout_id)
         for phase in phases:
             version, result = phase["version"], phase["result"]

@@ -49,7 +49,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from pydantic import BaseModel, TypeAdapter
 
-from nemo_gym.config.global_config import TASKSET_STAMP_KEY_NAME
+from nemo_gym.config.global_config import TASK_ID_STAMP_KEY_NAME, TASKSET_STAMP_KEY_NAME
 from nemo_gym.core.episode_types import is_materialized_task_row
 from nemo_gym.server_runtime.agent_context import AGENT_CONTEXT_KEY_NAME
 
@@ -75,8 +75,10 @@ RESERVED_ROW_KEYS = frozenset(
         "_ng_task_index",
         "_ng_rollout_index",
         "_ng_skip_token_capture",
-        # Collation names a flat row's taskset here; a row collated again must not report it as a task field.
+        # Collation names a flat row's taskset and task here; a row collated again must not report them as task
+        # fields.
         TASKSET_STAMP_KEY_NAME,
+        TASK_ID_STAMP_KEY_NAME,
         "_rowidx",  # NeMo RL uses this to correlate streamed rows, not as task input.
     }
 )
