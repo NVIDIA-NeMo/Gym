@@ -63,6 +63,7 @@ from nemo_gym.models.capture_format import (
     CaptureReader,
     DeltaCaptureWriter,
 )
+from nemo_gym.models.context_telemetry import TELEMETRY_FILENAME, ContextTelemetryTracker
 from nemo_gym.models.streaming import is_keepalive_chunk
 from nemo_gym.models.token_capture.config import token_capture_config
 from nemo_gym.models.token_capture.control_routes import install_rollout_control_routes
@@ -313,10 +314,20 @@ class CaptureStore:
         if capture_format not in ("full", "delta"):
             raise ValueError(f"Unknown model-call capture format: {capture_format!r}")
         self._delta_writer = DeltaCaptureWriter(self._root / BLOB_DIR_NAME) if capture_format == "delta" else None
+        self._telemetry: ContextTelemetryTracker | None = None
 
     @property
     def root(self) -> Path:
         return self._root
+
+    @property
+    def telemetry(self) -> ContextTelemetryTracker:
+        if self._telemetry is None:
+            self._telemetry = ContextTelemetryTracker(
+                summary_path=self._root / TELEMETRY_FILENAME,
+                async_flush=True,
+            )
+        return self._telemetry
 
     def path_for(self, rollout_id: str) -> Path:
         return self._root / f"{_validate_rollout_id(rollout_id)}.capture.jsonl"
@@ -1220,7 +1231,9 @@ def _record(
             exchange["failure_report"] = observations.reply_report(failure).model_dump(mode="json")
             exchange["model_operations"] = [o.model_dump(mode="json") for o in observations.model_operations.values()]
         store.record(rollout_id, exchange)
+        recorded_exchange: dict[str, Any] | None = exchange
     except Exception:
+        recorded_exchange = None
         logger.warning("Model-call capture failed for one %s call.", dialect, exc_info=True)
         try:
             store.mark_incomplete(rollout_id)
@@ -1232,6 +1245,8 @@ def _record(
             store.clear_pending(rollout_id, model_call_id)
         except Exception:
             logger.warning("Could not release the capture claim for rollout %s.", rollout_id, exc_info=True)
+    if recorded_exchange is not None:
+        store.telemetry.record_exchange(rollout_id, recorded_exchange)
 
 
 async def _write_after_claim(claim: asyncio.Future, write: Awaitable[None]) -> None:
