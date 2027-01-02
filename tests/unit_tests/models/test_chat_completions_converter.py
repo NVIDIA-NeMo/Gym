@@ -364,6 +364,129 @@ def test_responses_to_chat_completion_instructions_fold_leading_system_and_devel
     assert [m["role"] for m in params.messages] == ["system", "user"]
 
 
+def test_explicit_prompt_cache_breakpoints_survive_the_chat_conversion(converter: ChatCompletionsConverter):
+    mark = {"mode": "explicit"}
+    params = converter.responses_to_chat_completion_create_params(
+        NeMoGymResponseCreateParamsNonStreaming(
+            input=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "task", "prompt_cache_breakpoint": mark},
+                        {"type": "input_text", "text": "context"},
+                    ],
+                },
+                {"type": "function_call", "call_id": "call_1", "name": "run", "arguments": "{}"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [{"type": "input_text", "text": "ok", "prompt_cache_breakpoint": mark}],
+                },
+            ],
+            prompt_cache_options={"mode": "explicit"},
+        )
+    )
+
+    assert params.prompt_cache_options == {"mode": "explicit"}
+    assert params.messages[0]["content"] == [
+        {"type": "text", "text": "task", "prompt_cache_breakpoint": mark},
+        {"type": "text", "text": "context"},
+    ]
+    assert params.messages[-1]["content"] == [{"type": "text", "text": "ok", "prompt_cache_breakpoint": mark}]
+
+
+@pytest.mark.parametrize("inline_tool_output_images", [True, False], ids=["inlined", "placeholder"])
+def test_a_breakpoint_on_an_image_part_survives_the_chat_conversion(inline_tool_output_images: bool):
+    mark = {"mode": "explicit"}
+    url = "data:image/png;base64,AAAA"
+    converter = ChatCompletionsConverter(
+        return_token_id_information=False, inline_tool_output_images=inline_tool_output_images
+    )
+    params = converter.responses_to_chat_completion_create_params(
+        NeMoGymResponseCreateParamsNonStreaming(
+            input=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "look"},
+                        {"type": "input_image", "image_url": url, "detail": "auto", "prompt_cache_breakpoint": mark},
+                    ],
+                },
+                {"type": "function_call", "call_id": "call_1", "name": "view", "arguments": "{}"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [
+                        {"type": "input_image", "image_url": url, "detail": "auto", "prompt_cache_breakpoint": mark}
+                    ],
+                },
+            ],
+            prompt_cache_options={"mode": "explicit"},
+        ),
+        # Without inlining, a tool output image becomes a text placeholder only when dropping is allowed.
+        drop_unrepresentable_request_fields=not inline_tool_output_images,
+    )
+
+    image = {"type": "image_url", "image_url": {"url": url, "detail": "auto"}, "prompt_cache_breakpoint": mark}
+    assert params.messages[0]["content"][-1] == image
+    placeholder = {"type": "text", "text": "[image omitted from tool output]", "prompt_cache_breakpoint": mark}
+    assert params.messages[-1]["content"] == [image if inline_tool_output_images else placeholder]
+
+
+def test_a_breakpoint_on_assistant_history_text_marks_the_assistant_message(converter: ChatCompletionsConverter):
+    mark = {"mode": "explicit"}
+    params = converter.responses_to_chat_completion_create_params(
+        NeMoGymResponseCreateParamsNonStreaming(
+            input=[
+                {"role": "user", "content": "task"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "input_text", "text": "first "},
+                        {"type": "input_text", "text": "history", "prompt_cache_breakpoint": mark},
+                    ],
+                },
+                {"role": "user", "content": "next"},
+                {"role": "assistant", "content": [{"type": "input_text", "text": "plain"}]},
+                {"role": "user", "content": "last"},
+            ],
+            prompt_cache_options={"mode": "explicit"},
+        )
+    )
+
+    assert params.prompt_cache_options == {"mode": "explicit"}
+    marked, plain = (message for message in params.messages if message["role"] == "assistant")
+    assert marked["content"] == [{"type": "text", "text": "first history", "prompt_cache_breakpoint": mark}]
+    # An assistant message without a breakpoint keeps its string content.
+    assert plain["content"] == "plain"
+
+
+def test_a_breakpoint_in_the_folded_leading_messages_marks_the_whole_system_message(
+    converter: ChatCompletionsConverter,
+):
+    mark = {"mode": "explicit"}
+    params = converter.responses_to_chat_completion_create_params(
+        NeMoGymResponseCreateParamsNonStreaming(
+            instructions="you are a coding agent",
+            input=[
+                {"role": "system", "content": "sys"},
+                {
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": "dev", "prompt_cache_breakpoint": mark}],
+                },
+                {"role": "user", "content": "usr"},
+            ],
+        )
+    )
+
+    # One text part with the same joined text, so a template that joins parts renders it unchanged.
+    assert params.messages[0] == {
+        "role": "system",
+        "content": [{"type": "text", "text": "you are a coding agent\n\nsys\n\ndev", "prompt_cache_breakpoint": mark}],
+    }
+    assert [m["role"] for m in params.messages] == ["system", "user"]
+
+
 def test_responses_to_chat_completion_instructions_fold_joins_message_parts_with_a_newline(
     converter: ChatCompletionsConverter,
 ):
