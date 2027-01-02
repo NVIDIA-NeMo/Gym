@@ -62,7 +62,11 @@ def _inputs(**overrides) -> VerificationInputs:
         repo="getmoto/moto",
         version="5.0",
         base_commit="7f6c9cb1deafb280fe7fcc7551c38e397f11a706",  # pragma: allowlist secret
-        patch="diff --git a/moto/dynamodb/models/dynamo_type.py b/moto/dynamodb/models/dynamo_type.py\n",
+        patch=(
+            "diff --git a/moto/dynamodb/models/dynamo_type.py b/moto/dynamodb/models/dynamo_type.py\n"
+            "--- a/moto/dynamodb/models/dynamo_type.py\n+++ b/moto/dynamodb/models/dynamo_type.py\n"
+            "@@ -1 +1 @@\n-old\n+new\n"
+        ),
         test_patch="diff --git a/tests/test_dynamodb/test_update.py b/tests/test_dynamodb/test_update.py\n",
         fail_to_pass=["tests/test_dynamodb/test_update.py::test_update_item_add_float"],
         pass_to_pass=["tests/test_dynamodb/test_update.py::test_update_different_map_elements"],
@@ -218,10 +222,10 @@ class TestBuildEvalScript:
         assert f"conda activate testbed >/dev/null 2>&1 || exit {EXIT_NO_CONDA}" in script
         assert f"cd /testbed || exit {EXIT_NO_REPO}" in script
 
-    def test_applies_the_patch_strictly_with_the_harness_fallback(self) -> None:
+    def test_applies_the_patch_strictly_without_fuzzy_fallback(self) -> None:
         script = build_eval_script(_inputs())
-        assert "git apply -v /tmp/nemo_gym_patch.diff" in script
-        assert "patch --batch --fuzz=5 -p1 -i /tmp/nemo_gym_patch.diff" in script
+        assert "git apply --check /tmp/nemo_gym_patch.diff" in script
+        assert "--fuzz" not in script
         assert f"echo {PATCH_FAILED}" in script
 
     def test_follows_the_swebench_recipe_in_order(self) -> None:
@@ -253,14 +257,18 @@ class TestBuildEvalScript:
         script = build_eval_script(_inputs())
         assert script.rstrip().endswith("exit $__test_exit")
 
-    @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
+    @pytest.mark.skipif(
+        shutil.which("bash") is None or shutil.which("timeout") is None, reason="bash and GNU timeout are required"
+    )
     @pytest.mark.parametrize(("ending", "exit_code"), [("false", 1), ("exit 3", 3)])
-    def test_a_runner_s_stderr_and_own_exit_stay_inside_the_markers(self, tmp_path, ending, exit_code) -> None:
+    def test_a_runner_s_stderr_and_own_exit_stay_inside_the_markers(
+        self, tmp_path, ending, exit_code, monkeypatch
+    ) -> None:
         """A runner that reports on stderr is graded, and a runner's own `exit` still closes the markers."""
         inputs = _inputs()
         runner = f"echo 'PASSED tests/a.py::test_out'; echo 'PASSED tests/a.py::test_err' >&2; {ending}"
+        monkeypatch.setattr("resources_servers.swe_gym.verification.pytest_command", lambda *args: runner)
         script = build_eval_script(inputs).replace("/tmp/", f"{tmp_path}/")
-        script = script.replace(pytest_command(inputs.repo, inputs.version, inputs.test_patch), runner)
         start = script.index(f'echo "{TEST_OUTPUT_BEGIN}"')
         end = script.index(f'echo "{TEST_OUTPUT_END}"') + len(f'echo "{TEST_OUTPUT_END}"')
         result = subprocess.run(
@@ -282,7 +290,12 @@ class TestBuildEvalScript:
 class TestVerificationFiles:
     def test_ships_the_script_and_only_the_patches_that_exist(self) -> None:
         files = verification_files(_inputs(test_patch=""))
-        assert set(files) == {"/tmp/nemo_gym_eval.sh", "/tmp/nemo_gym_patch.diff"}
+        assert set(files) == {
+            "/tmp/nemo_gym_eval.sh",
+            "/tmp/nemo_gym_patch.diff",
+            "/tmp/nemo_gym_preflight.py",
+            "/tmp/nemo_gym_preflight.json",
+        }
         files = verification_files(_inputs())
         assert "/tmp/nemo_gym_test_patch.diff" in files
 
@@ -319,16 +332,15 @@ class TestRunVerification:
         assert result.completed is False
         assert result.resolved is False
         assert result.error.startswith("test run did not finish (sandbox)")
-        assert result.timed_out is False, "a provider failure is no verdict, so it is masked"
 
     @pytest.mark.asyncio
-    async def test_a_timed_out_test_run_is_incomplete_but_marked_as_a_timeout(self) -> None:
-        """Retried like any run without a verdict, then scored 0 rather than masked: the patch can make tests hang."""
+    async def test_a_provider_timeout_is_incomplete(self) -> None:
+        """A provider timeout does not establish that the test command reached its own deadline."""
         result = await run_verification(
             sandbox=_FakeSandbox("", return_code=124, error_type="timeout"), inputs=_inputs()
         )
         assert result.completed is False and result.resolved is False
-        assert result.timed_out is True
+        assert result.error.startswith("test run did not finish (timeout)")
 
     @pytest.mark.asyncio
     async def test_grades_a_passing_run(self) -> None:

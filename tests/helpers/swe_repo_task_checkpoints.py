@@ -9,6 +9,7 @@ held ``notes.txt`` untracked before the agent started. Grading runs on a provide
 
 import importlib
 import json
+import shlex
 import time
 from pathlib import Path
 from typing import Any
@@ -89,6 +90,14 @@ async def checkpoint(client: httpx.AsyncClient, operations: list[tuple[str, dict
     for operation, body in operations:
         reply = await client.post(f"/ng-control/v1/checkpoint/{operation}", json=body, headers=AUTH)
         assert reply.status_code == 200, f"{operation}: {reply.text}"
+
+
+def _capture_diff_args(command: str) -> list[str]:
+    args = shlex.split(command)
+    # The capped path wraps Git in an isolated Python subprocess.
+    if args[:3] == ["python3", "-I", "-c"]:
+        command = args[-2]
+    return shlex.split(command.rsplit(" && ", 1)[-1])
 
 
 async def check_repo_task_checkpoints(
@@ -289,7 +298,8 @@ async def check_repo_task_checkpoints(
         # The files untracked before the agent started are restored with the session, so the capture drops them.
         assert verified.json()["model_patch"] == AGENT_SECTION
         [diff] = [command for command in provider.boxes[fork]["commands"] if "add -N ." in command]
-        assert f"diff {capture_base}" in diff and workdir in diff, "the patch is taken against the same base"
+        args = _capture_diff_args(diff)
+        assert args[-1] == capture_base and workdir in args, "the patch is taken against the same base"
 
     elif scenario == "agent_run_seed":
         # Without checkpoints an agent's own run seeds with the flat row and gets the sandbox handle, as before.
@@ -302,7 +312,7 @@ async def check_repo_task_checkpoints(
         assert verified.status_code == 200, verified.text
         assert verified.json()["model_patch"] == AGENT_SECTION
         [diff] = captures(provider)
-        assert f"diff {capture_base}" in diff
+        assert _capture_diff_args(diff)[-1] == capture_base
         assert provider.live() == [] and graders.live() == []
 
     elif scenario == "restore_applies_the_restoring_job_s_egress_rule":
