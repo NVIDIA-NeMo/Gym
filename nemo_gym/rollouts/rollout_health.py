@@ -102,7 +102,8 @@ logger = logging.getLogger(__name__)
 # 1.1: Count scored Harbor verifier timeouts.
 # 1.2: Not used.
 # 1.3: Count DeepSWE verifier test deadlines.
-HEALTH_CHECK_VERSION = "1.3"
+# 1.5: Do not flag the call a time limit cut when only the agent's invocation record names that limit.
+HEALTH_CHECK_VERSION = "1.5"
 
 _PROCESS_POOL_CHUNKS_PER_WORKER = 4
 _PROCESS_POOL_MAX_CHUNKSIZE = 128

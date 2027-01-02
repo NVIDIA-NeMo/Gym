@@ -446,11 +446,35 @@ def _agent_outcome_kind(record: dict[str, Any]) -> str | None:
 
 
 def _ended_at_agent_limit(record: dict[str, Any]) -> bool:
-    """Whether the agent outcome says that a limit of the agent's own ended the run.
+    """Whether the agent says that a limit of its own ended the run.
 
-    Only that outcome counts: neither the response's status nor how long the rollout took does.
+    Only what the agent states counts: neither the response's status nor how long the rollout took does. A response
+    without an agent outcome can come from an agent that did not report its time limit there yet; its invocation
+    record then says whether that limit ended the run.
     """
-    return _agent_outcome_kind(record) in _AGENT_LIMIT_OUTCOMES
+    response = record.get("response")
+    metadata = response.get("metadata") if isinstance(response, dict) else None
+    if isinstance(metadata, dict) and AGENT_OUTCOME_METADATA_KEY in metadata:
+        return _agent_outcome_kind(record) in _AGENT_LIMIT_OUTCOMES
+    return _invocation_timed_out(record)
+
+
+def _invocation_timed_out(record: dict[str, Any]) -> bool:
+    """Whether the agent's last top-level invocation is recorded as cut by its time limit.
+
+    A subagent's timeout does not end the run, and an invocation that failed is not one the limit cut.
+    """
+    trajectory = record.get(NG_TRAJECTORY_KEY)
+    invocations = trajectory.get("invocations") if isinstance(trajectory, dict) else None
+    top_level = [
+        invocation
+        for invocation in invocations or []
+        if isinstance(invocation, dict) and invocation.get("parent_invocation_id") is None
+    ]
+    return bool(top_level) and (top_level[-1].get("status"), top_level[-1].get("error_type")) == (
+        "incomplete",
+        "timeout",
+    )
 
 
 def _is_cancelled(call: dict[str, Any]) -> bool:

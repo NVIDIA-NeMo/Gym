@@ -2314,6 +2314,93 @@ def test_a_cancelled_last_call_still_flags_when_no_agent_limit_ended_the_run(tmp
     assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 1
 
 
+# The top-level invocation OpenCode saved at its time limit before it reported that limit as an agent outcome.
+_TIMED_OUT_INVOCATION = {
+    "kind": "agent_invocation",
+    "invocation_id": "opencode:root",
+    "status": "incomplete",
+    "error_type": "timeout",
+}
+
+
+def _cut_without_an_outcome(last: dict, *invocations: dict, metadata: dict | None = None) -> tuple[dict, list[dict]]:
+    """A rollout whose agent names no outcome: its response is incomplete and only states the time budget."""
+    succeeded = _call(model_call_id="first", started_at=1.0)
+    cut = _call(model_call_id="last", started_at=2.0, **last)
+    ending = {"status": "incomplete", "metadata": {"agent_timeout_sec": "7200.0", **(metadata or {})}}
+    record = _ended(_owned_attempts(succeeded, cut), ending)
+    record["ng_trajectory"]["invocations"] = list(invocations)
+    return record, [succeeded, cut]
+
+
+@pytest.mark.parametrize(
+    "invocations",
+    [
+        [_TIMED_OUT_INVOCATION],
+        [{**_TIMED_OUT_INVOCATION, "invocation_id": "earlier", "status": "completed", "error_type": None}]
+        + [_TIMED_OUT_INVOCATION],
+    ],
+    ids=["one_invocation", "after_a_completed_invocation"],
+)
+def test_an_invocation_cut_by_its_time_limit_explains_the_cancelled_last_call(tmp_path, invocations):
+    """Rollouts saved before the agent reported its limit as an outcome still say so in the invocation record."""
+    row = _cut_without_an_outcome(_CANCELLED, *invocations)
+
+    result = run_health_checks(_write_fixture(tmp_path, [row]), output_dir=tmp_path / "report", workers=1)
+    [digest] = result.rollouts
+
+    assert digest.verdict == "healthy"
+    assert digest.ended_on_error is False
+    # The statistic of agent outcomes counts only what the response's metadata names.
+    assert result.summary["run"]["stats"]["agent_outcomes"]["reported"] == 0
+
+
+@pytest.mark.parametrize(
+    ("invocations", "metadata"),
+    [
+        ([], None),
+        ([{**_TIMED_OUT_INVOCATION, "error_type": None}], None),
+        ([{**_TIMED_OUT_INVOCATION, "error_type": "cancelled"}], None),
+        ([{**_TIMED_OUT_INVOCATION, "status": "failed"}], None),
+        (
+            [
+                {**_TIMED_OUT_INVOCATION, "error_type": None},
+                {**_TIMED_OUT_INVOCATION, "invocation_id": "child", "parent_invocation_id": "opencode:root"},
+            ],
+            None,
+        ),
+        ([_TIMED_OUT_INVOCATION, {**_TIMED_OUT_INVOCATION, "invocation_id": "later", "error_type": None}], None),
+        ([_TIMED_OUT_INVOCATION], _agent_outcome("model_request_error", status_code=500)),
+        ([_TIMED_OUT_INVOCATION], {"ng_agent_outcome": "{not json"}),
+    ],
+    ids=[
+        "no_invocation",
+        "incomplete_for_no_stated_reason",
+        "cancelled",
+        "failed",
+        "only_a_subagent_timed_out",
+        "an_earlier_invocation_timed_out",
+        "the_outcome_names_another_cause",
+        "the_outcome_is_unreadable",
+    ],
+)
+def test_a_cancelled_last_call_still_flags_unless_the_invocation_names_the_time_limit(tmp_path, invocations, metadata):
+    row = _cut_without_an_outcome(_CANCELLED, *invocations, metadata=metadata)
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [row]), workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+
+
+def test_a_timed_out_invocation_does_not_excuse_a_last_call_that_failed_another_way(tmp_path):
+    failed = {"tokens_in": None, "tokens_out": None, **FAILED_ATTEMPTS["http_500"]}
+    row = _cut_without_an_outcome(failed, _TIMED_OUT_INVOCATION)
+
+    [digest] = run_health_checks(_write_fixture(tmp_path, [row]), workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+
+
 @pytest.mark.parametrize(
     "failure",
     [
