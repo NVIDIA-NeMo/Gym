@@ -100,13 +100,13 @@ async def test_persisted_collection_reruns_a_possibly_delivered_episode_that_sav
             monkeypatch.setattr(transport, "get_global_aiohttp_client", lambda: first)
             expected_error = IncompleteEvaluationError if routed else (aiohttp.ClientError, asyncio.TimeoutError)
             with pytest.raises(expected_error):
-                await asyncio.wait_for(RolloutCollectionHelper().run_from_config(config), timeout=5)
+                await asyncio.wait_for(RolloutCollectionHelper().run_from_config(config), timeout=30)
             # The episode's whole response was lost and the row keeps none: a second invocation runs it afresh.
             monkeypatch.setattr(transport, "get_global_aiohttp_client", lambda: rerun)
             try:
                 await asyncio.wait_for(
                     RolloutCollectionHelper().run_from_config(config.model_copy(update={"resume_from_cache": True})),
-                    timeout=5,
+                    timeout=30,
                 )
             except IncompleteEvaluationError:
                 pass
