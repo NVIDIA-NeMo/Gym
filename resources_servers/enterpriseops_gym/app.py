@@ -395,19 +395,27 @@ class EnterpriseOpsGymResourcesServer(SimpleResourcesServer):
         return result.text
 
     async def verify(self, request: Request, body: EnterpriseOpsGymVerifyRequest) -> EnterpriseOpsGymVerifyResponse:
-        session = self._session(request)
-        if session is None:
-            # Closed, never seeded here, or gone with a restart: the task databases went with it, so there is nothing
-            # to score, and a reward of 0 would read as a model that solved nothing.
-            lost = lost_session_verification("No seeded EnterpriseOps-Gym session for this verify")
-            return EnterpriseOpsGymVerifyResponse(
-                **(body.model_dump() | lost),
-                evaluation_completed=False,
-                verifier_pass_rate=0.0,
-                num_verifiers=0,
-                num_verifiers_passed=0,
-                verifier_results=[],
-            )
+        session_id = request.session.get(SESSION_ID_KEY)
+        if session_id is not None:
+            # A retry can arrive while the first verify still uses the gyms. Close takes the same lock.
+            async with self._locks.locked(session_id):
+                session = self._session(request)
+                if session is not None:
+                    return await self._verify_session(session, body)
+
+        lost = lost_session_verification("No seeded EnterpriseOps-Gym session for this verify")
+        return EnterpriseOpsGymVerifyResponse(
+            **(body.model_dump() | lost),
+            evaluation_completed=False,
+            verifier_pass_rate=0.0,
+            num_verifiers=0,
+            num_verifiers_passed=0,
+            verifier_results=[],
+        )
+
+    async def _verify_session(
+        self, session: _TaskSession, body: EnterpriseOpsGymVerifyRequest
+    ) -> EnterpriseOpsGymVerifyResponse:
         if body.task_id != session.task.task_id:
             raise ResourcesSessionConflictError("The verify request names another task than the session")
         if session.verifier_results is None:
