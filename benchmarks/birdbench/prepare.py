@@ -125,25 +125,34 @@ def output_fpath_for(
 
 # A table heading of a spark/postgres ``sql_context``: ``- `db_id`.`table`:`` (see build_db_values.render_sql_context).
 _QUOTED_TABLE_HEADING = re.compile(r"^- `[^`]+`\.`([^`]+)`:$", re.MULTILINE)
+# A foreign-key line whose referenced column is None, in any dialect's quoting (see build_db_values._all_foreign_keys).
+_NONE_FOREIGN_KEY = re.compile(r"^- .+ = .+\.(?:None|\"None\"|`None`)$", re.MULTILINE)
 
 
 def is_prepared_data_current(fpath: Path) -> bool:
     """Whether a cached prepared file can be reused (``gym eval prepare +use_cached_prepared_benchmarks=true``).
 
-    A Spark file is stale when a table heading in its ``sql_context`` is not a name Spark can hold: the server
+    A file is stale when a foreign-key line in its ``sql_context`` names a ``None`` column: it was prepared before a
+    key declared without columns (``REFERENCES parent``) was resolved to the parent's primary key.
+
+    A Spark file is also stale when a table heading in its ``sql_context`` is not a name Spark can hold: the server
     registers tables under ``setup_bird_spark.spark_table_name`` (``\\w`` characters only), so a file prepared before
     that mapping existed shows the model names such as ``air carriers`` that its SQL then cannot resolve.
     """
     fpath = Path(fpath)
     if not fpath.is_file():
         return False
-    if "_spark_" not in fpath.name:
-        return True
+    spark = "_spark_" in fpath.name
     with fpath.open() as f_in:
         for line in f_in:
             if not line.strip():
                 continue
-            for table in _QUOTED_TABLE_HEADING.findall(json.loads(line).get("sql_context", "")):
+            sql_context = json.loads(line).get("sql_context") or ""
+            if _NONE_FOREIGN_KEY.search(sql_context):
+                return False
+            if not spark:
+                continue
+            for table in _QUOTED_TABLE_HEADING.findall(sql_context):
                 if not re.fullmatch(
                     r"\w+", table
                 ):  # == spark_table_name(table) != table, without importing pyspark deps
