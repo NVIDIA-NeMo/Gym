@@ -38,6 +38,20 @@ Every `env` value needs a prefix. A bare value is not treated as a literal. See 
 
 Export the variable in the shell where you run `gym eval submit`. This applies to `--resolve-only` and `--dry-run` as well, since `host:` values are resolved at validation time.
 
+### Secret read from the submitting machine's environment
+
+**Error:** `Submit config '<path>' reads secrets from this machine's environment: <field> (${oc.env:VAR})`
+
+An unescaped `${oc.env:VAR}` resolves on the machine running `gym eval submit`, so the secret would be written into the run's shareable record. The same error says `submit cannot tell what it writes` for a value that uses `VAR` in a reference path or through a resolver like `oc.decode`. Pass it by reference:
+
+- In an `env` mapping, write `host:VAR`.
+- In a benchmark's `run`, `prepare` or reverify `overrides`, add `VAR: host:VAR` to `driver.env` and write `\${oc.env:VAR}` in the field.
+- Anywhere else, such as a service's arguments or an export setting, add `VAR: host:VAR` to that service's `env` or to `driver.env`, and leave the value out of the field. The process reads `VAR` from its environment.
+- For a value submit cannot follow, write the value itself, such as the number or the reference it would choose.
+- A run's record or `--resolve-only` output keeps the job's references with their escape removed. Escape them again, or queue the saved submission with `gym job resubmit <id> <benchmark>`.
+
+See [env values](/orchestration/configuration#env-values).
+
 ### More than one compute resource
 
 **Error:** `Multiple compute resources are not supported yet`
