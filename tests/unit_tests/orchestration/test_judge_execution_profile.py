@@ -457,3 +457,29 @@ def test_the_cpu_profile_never_drops_the_services_a_run_serves_beside_its_policy
     # Only the served-judge profile starts those services; the CPU one refuses rather than grading without them.
     with pytest.raises(JudgeProfileUnsupported, match="only the served-judge profile starts"):
         judge_execution_profile(served_judge(tmp_path), "cluster", "cpu", "--judge-partition", {"max_time_s": None})
+
+
+def test_hosted_judge_only_driver_does_not_require_policy_credentials(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("HOSTED_API_KEY", raising=False)
+    data = cpu_only(tmp_path).model_dump()
+    data["driver"]["remote_endpoint"] = {
+        "base_url": "https://example.com/v1",
+        "model": "hosted",
+        "api_key_env": "HOSTED_API_KEY",
+    }
+    config = SubmitConfig.model_validate(data)
+    profile = judge_execution_profile(
+        config,
+        "cluster",
+        "cpu",
+        "--judge-partition",
+        {"max_time": "8:00:00", "max_time_s": 28800, "error": None},
+    )
+    job = judge_job_config(config, "cluster", "bench", profile, "gym eval reverify")
+    assert job.driver.remote_endpoint is None
+    assert config.driver.remote_endpoint is not None
+    script = build_sbatch_script(
+        job, "bench", job.driver.benchmarks["bench"], job.compute["cluster"], tmp_path / "bench"
+    )
+    assert "HOSTED_API_KEY" not in script
+    assert "gym eval reverify" in script

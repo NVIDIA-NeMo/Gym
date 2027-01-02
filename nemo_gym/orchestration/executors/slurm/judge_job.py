@@ -241,6 +241,9 @@ class JudgeJobs:
             # The receipt makes the job recompute the run's aggregate metrics and quality summary from the settled
             # rows (``_reverify_with_receipt``), as the judge-only job of a GPU run does.
             receipt = output.parent / "receipt.json"
+            # Reverification composes the policy config but never calls it. Do not require collection credentials.
+            if config.driver.remote_endpoint is not None:
+                run["policy_api_key"] = "unused"  # pragma: allowlist secret
             # Observability is on by default, and it needs a capture directory: the job's own folder, as a submitted
             # evaluation captures into its benchmark directory.
             run = _with_default_capture_dir(run, output.parent)
@@ -271,7 +274,7 @@ class JudgeJobs:
             bounded_compute = compute.model_copy(
                 update={"walltime": f"{remaining // 3600:02}:{remaining % 3600 // 60:02}:{remaining % 60:02}"}
             )
-            driver = config.driver.model_copy(update={"benchmarks": {benchmark: bench}})
+            driver = config.driver.model_copy(update={"benchmarks": {benchmark: bench}, "remote_endpoint": None})
             bound = config.model_copy(update={"driver": driver, "compute": {record.cluster: bounded_compute}})
             script = build_sbatch_script(bound, benchmark, bench, bounded_compute, job_dir)
             script = script.replace("#!/bin/bash", "#!/bin/bash\n#SBATCH --no-requeue", 1)
@@ -436,6 +439,9 @@ class JudgeJobs:
         nonce = new_gym_job_id(utc_now())
         folder = job_dir / "reverification" / nonce
         output, receipt = folder / "rollouts.jsonl", folder / "receipt.json"
+        # Reverification composes the policy config but never calls it. Do not require collection credentials.
+        if config.driver.remote_endpoint is not None:
+            run["policy_api_key"] = "unused"  # pragma: allowlist secret
         # Observability is on by default, and it needs a capture directory: the job's own folder, as a submitted
         # evaluation captures into its benchmark directory.
         run = _with_default_capture_dir(run, folder)

@@ -212,7 +212,19 @@ When `policy_model` names a `vllm` or `vllm_pd` service, each benchmark's `run` 
 - `policy_model_name`: the service's `served_model_name`, or its `model`
 - `policy_api_key`: a dummy value (vLLM does not require authentication)
 
-If a benchmark's `run` already sets one of these keys to a different value, validation fails: remove one or the other. A key set to the value `policy_model` gives is accepted, so these keys no longer conflict once submit has filled them in. `policy_model` must name an existing service.
+When `remote_endpoint` is set instead, each benchmark receives `policy_base_url` from `base_url`,
+`policy_model_name` from `model` and a deferred `policy_api_key: ${oc.env:<api_key_env>}` reference.
+The driver reads that key inside its container, including when a resolved submit config is loaded again.
+
+If a benchmark's `run` already sets one of these keys to a different value, validation fails: remove
+one or the other. Matching derived values are accepted. `policy_model` must name an existing service;
+it cannot be combined with `remote_endpoint`.
+
+Both policy sources pass `--model-type <policy_model_type>` to `gym eval run`, defaulting to
+`openai_model`. A typed `reasoning_parser` on a `vllm` service or either `vllm_pd` tier defaults it to
+`vllm_model`; an explicit `policy_model_type` is preserved. If the benchmark config already declares
+its complete policy model, choose the matching type or set `policy_model_type: ""` to compose none.
+A benchmark's `vllm_model` overrides do not configure an `openai_model` policy.
 
 To serve a policy in the job, point the driver at its service. Keep your compute, job, driver container
 and Gym installation settings. This example prepares GSM8K and runs its verifier in OpenSandbox.
@@ -246,6 +258,9 @@ To use a hosted policy, keep `driver.benchmarks` and replace `driver.policy_mode
 `remote_endpoint` block below. Remove the policy service and set `services: {}` if no other services
 remain. Make `HOSTED_API_KEY` available **inside the driver container**. The submit config stores the
 variable name. A custom `command` receives the value through `NEMO_GYM_POLICY_API_KEY` when it runs.
+`base_url` must use HTTP or HTTPS and contain no whitespace, credentials or userinfo (`user@host`),
+query string or fragment. `api_key_env` must be a shell environment-variable name, such as
+`HOSTED_API_KEY`, not the key itself.
 
 ```yaml
 driver:
@@ -388,7 +403,7 @@ Schema validation runs when the config is composed, before anything is rendered 
   - multi-node data parallel: the per-node share of replicas against one node's GPUs; and
   - Ray Serve gateway: the total footprint against all GPUs.
 - **Multi-node data parallelism** requires `number_of_instances` to be evenly divisible by the number of nodes, unless the Ray Serve gateway is in use.
-- **Policy wiring** conflicts, as described above.
+- **Policy wiring** rejects `policy_model` together with `remote_endpoint`, conflicting derived keys in `run` and a falsy `uses_reasoning_parser` override when the policy service or either prefill/decode tier sets `reasoning_parser`, as described above.
 - **Benchmark `command`** combined with `run` or `resumable` is rejected.
 - **Benchmark `target`** without an `agent`, `agent` or `sandbox` without a `target`, an empty `target` or `agent`, `target` combined with `command`, or `target` with `only_tasks`, `exclude_tasks` or `skip_unloadable` under `run` (`gym eval run` takes those only as command-line flags) is rejected.
 - **Pool agreement** (checked at render time, not by `--resolve-only`). Pools used together by one job must agree on `partition`, tasks, GPUs, and extra directives. A mismatch fails `--dry-run` and the real submit.

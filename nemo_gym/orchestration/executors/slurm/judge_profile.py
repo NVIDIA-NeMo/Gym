@@ -431,7 +431,12 @@ def judge_job_config(
     if gym_ref is not None and install is not None:
         install = install.model_copy(update={"ref": gym_ref})
     driver = config.driver.model_copy(
-        update={"benchmarks": {benchmark: bench}, "policy_model": None, "gym_install": install}
+        update={
+            "benchmarks": {benchmark: bench},
+            "policy_model": None,
+            "remote_endpoint": None,
+            "gym_install": install,
+        }
     )
     services = {name: config.services[name] for name in profile.services}
     job = config.model_copy(update={"services": services, "driver": driver, "compute": {cluster: profile.compute}})

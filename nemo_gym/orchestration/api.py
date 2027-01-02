@@ -997,7 +997,12 @@ class SubmitConfig(_StrictModel):
         endpoint = self.driver.remote_endpoint
         if endpoint is not None and self.driver.policy_model is not None:
             raise ValueError("Choose either driver.remote_endpoint or driver.policy_model")
-        if isinstance(policy_service, VllmServiceConfig) and policy_service.reasoning_parser:
+        policy_tiers = (
+            (policy_service.prefill, policy_service.decode)
+            if isinstance(policy_service, VllmPDServiceConfig)
+            else (policy_service,)
+        )
+        if any(isinstance(tier, VllmServiceConfig) and tier.reasoning_parser for tier in policy_tiers):
             if "policy_model_type" not in self.driver.model_fields_set:
                 self.driver.policy_model_type = "vllm_model"
             parser_key = "policy_model.responses_api_models.vllm_model.uses_reasoning_parser"

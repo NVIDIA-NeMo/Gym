@@ -819,3 +819,40 @@ class TestEvalSubmitThroughTheRealCli:
         main()
 
         assert yaml.safe_load(capsys.readouterr().out)["job"]["output_path"] == "/tmp/gym-jobs"
+
+
+@pytest.mark.parametrize("host_key", [None, "submitter-only-value"])
+def test_hosted_resolve_only_config_round_trips_without_resolving_key(tmp_path, monkeypatch, capsys, host_key):
+    if host_key is None:
+        monkeypatch.delenv("HOSTED_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("HOSTED_API_KEY", host_key)
+    captured = _capture_submit(monkeypatch)
+    config_path = tmp_path / "submit.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "services": {},
+                "compute": COMPUTE,
+                "job": JOB,
+                "driver": dict(
+                    DRIVER,
+                    remote_endpoint={
+                        "base_url": "https://example.com/v1",
+                        "model": "hosted",
+                        "api_key_env": "HOSTED_API_KEY",
+                    },
+                ),
+            }
+        )
+    )
+    _eval_submit(_args(config_path, resolve_only=True), overrides=[])
+    resolved_yaml = capsys.readouterr().out
+    assert "${oc.env:HOSTED_API_KEY}" in resolved_yaml
+    assert "submitter-only-value" not in resolved_yaml
+    config_path.write_text(resolved_yaml)
+    _eval_submit(_args(config_path), overrides=[])
+    run = captured["config"].driver.benchmarks["gsm8k"].run
+    assert run["policy_api_key"] == "${oc.env:HOSTED_API_KEY}"
+    assert run["policy_base_url"] == "https://example.com/v1"
+    assert run["policy_model_name"] == "hosted"

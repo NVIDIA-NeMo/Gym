@@ -1519,3 +1519,19 @@ def test_collector_leaves_engine_spans_alone_when_vllm_traces_are_off():
     assert "transform/engine_rollout_id" not in doc["processors"]
     for pipeline in ("traces", "traces/local"):
         assert "transform/engine_rollout_id" not in doc["service"]["pipelines"][pipeline]["processors"]
+
+
+def test_collector_model_label_uses_hosted_policy_model():
+    config = _config(
+        services={},
+        driver={
+            "container": "gym:latest",
+            "benchmarks": {"scicode": {}},
+            "remote_endpoint": {
+                "base_url": "https://example.com/v1",
+                "model": "hosted",
+                "api_key_env": "HOSTED_API_KEY",
+            },
+        },
+    )
+    assert _attrs(_rendered(config))["model"] == ("hosted", "upsert")
