@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -38,6 +38,8 @@ from nemo_gym.config.global_config import (
 )
 from nemo_gym.core.episode_types import MaterializedTask, is_materialized_task_row
 from nemo_gym.data.prompt import apply_prompt_to_row, load_prompt_config, validate_prompt_compatibility
+from nemo_gym.data.task_materialization import TASK_ID_FIELDS
+from nemo_gym.data.task_selection import row_task_id
 from nemo_gym.data.taskset_renames import RENAMED_TASKSETS
 from nemo_gym.environment.manifest import (
     LEGACY_MODALITY_REMOVED_IN,
@@ -78,6 +80,8 @@ class DatasetValidation:
     path: str
     rows: int
     prompt_config: str | None = None
+    # Flat rows of a benchmark dataset that carry none of TASK_ID_FIELDS; always 0 for other dataset types.
+    rows_without_task_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -803,6 +807,7 @@ def _validate_dataset(
                 ) from error
 
     row_count = 0
+    rows_without_task_id = 0
     for line_number, row in _iter_dataset_rows(data_path):
         row_count += 1
         if is_materialized_task_row(row):
@@ -815,6 +820,8 @@ def _validate_dataset(
                 taskset_environment_servers=taskset_environment_servers or {},
             )
             continue
+        if dataset.type == DatasetKind.BENCHMARK and row_task_id(row) is None:
+            rows_without_task_id += 1
         if prompt_source == "prepared" and dataset.type == DatasetKind.BENCHMARK:
             params = row.get("responses_create_params")
             if not isinstance(params, dict) or not params.get("input"):
@@ -852,6 +859,22 @@ def _validate_dataset(
         path=str(data_path),
         rows=row_count,
         prompt_config=str(prompt_path) if prompt_path else None,
+        rows_without_task_id=rows_without_task_id,
+    )
+
+
+def _task_id_warnings(datasets: Sequence[DatasetValidation]) -> tuple[str, ...]:
+    """Ask for a task id in every benchmark row: a run falls back to row position, but a plan refuses the row.
+
+    A warning, not an error, because a benchmark without ids still runs; the plan error names the same fix.
+    """
+    return tuple(
+        f"Benchmark dataset '{dataset.name}': {dataset.rows_without_task_id} of {dataset.rows} rows have no task id "
+        f"(none of {list(TASK_ID_FIELDS)}), so `gym eval plan` and `plan_benchmark` refuse them. Write a `task_id` in "
+        "prepare.py that does not depend on row order: the source's own id, or else the row's position in the "
+        "pinned source."
+        for dataset in datasets
+        if dataset.rows_without_task_id
     )
 
 
@@ -1114,5 +1137,6 @@ def validate_environment(
         warnings=(
             *_profile_warnings(manifest.integration_profile.value, inferred_profile, profile_evidence),
             *_legacy_modality_warnings(resolved_manifest_path),
+            *_task_id_warnings(dataset_reports),
         ),
     )

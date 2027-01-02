@@ -271,6 +271,7 @@ Each line is a JSON object with this structure:
 
 ```json
 {
+  "task_id": "unique_id",
   "responses_create_params": {
     "input": [
       {"role": "system", "content": "System prompt here"},
@@ -279,7 +280,6 @@ Each line is a JSON object with this structure:
   },
   "verifier_metadata": {
     "test_cases": [...],
-    "task_id": "unique_id",
     "category": "optional_category"
   }
 }
@@ -288,6 +288,7 @@ Each line is a JSON object with this structure:
 ### Required fields
 
 - `responses_create_params.input`: list of message dicts with `role` and `content`. Follows OpenAI message format.
+- `task_id` (or `problem_id` or `instance_id`) in a benchmark row: a top-level ID that does not depend on row order, the source's own ID or else the row's position in the pinned source. `gym eval plan` refuses rows without one. Declare it as an optional string (`task_id: str | None = None`) in the server's `task_data.py`, if it has one.
 
 ### Optional fields
 
@@ -497,6 +498,7 @@ from pathlib import Path
 
 def convert_problem(problem: dict, system_prompt: str) -> dict:
     return {
+        "task_id": problem["id"],
         "responses_create_params": {
             "input": [
                 {"role": "system", "content": system_prompt},
@@ -505,7 +507,6 @@ def convert_problem(problem: dict, system_prompt: str) -> dict:
         },
         "verifier_metadata": {
             "test_cases": problem["tests"],
-            "task_id": problem["id"],
         },
     }
 

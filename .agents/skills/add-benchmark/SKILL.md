@@ -75,6 +75,7 @@ Convert your source dataset to Gym JSONL format. For template-based benchmarks, 
 
 ```json
 {
+  "task_id": "unique_id",
   "responses_create_params": {
     "input": [
       {"role": "system", "content": "System prompt"},
@@ -82,11 +83,12 @@ Convert your source dataset to Gym JSONL format. For template-based benchmarks, 
     ]
   },
   "verifier_metadata": {
-    "test_cases": [{"input": "...", "expected_output": "..."}],
-    "task_id": "unique_id"
+    "test_cases": [{"input": "...", "expected_output": "..."}]
   }
 }
 ```
+
+**Task ID**: every row carries a top-level `task_id` (or `problem_id` or `instance_id`) that does not depend on row order: the source's own ID when it has one, otherwise the row's position in the pinned source. An ID inside `verifier_metadata` does not count. `gym eval plan` and `plan_benchmark` refuse rows without one, and `gym env validate` warns. If the resources server has a `task_data.py`, declare `task_id` there as an optional string (`task_id: str | None = None`, as `resources_servers/ifbench/task_data.py` does); otherwise task-data validation reports it as an undeclared key, and its `error` mode fails collation.
 
 **Data conversion**: Write conversion scripts in the **source repo** (e.g. your dataset repository), not in NeMo-Gym. Prompt files also belong in the source repo. Exception: when there is no external source repo. See `references/patterns.md` § "Data Conversion Script Pattern".
 

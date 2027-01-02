@@ -400,11 +400,12 @@ def _render_manifest_composition(root: Path, composition: _Composition) -> dict[
         asset / "README.md": _asset_readme(composition),
     }
     if composition.kind == EnvironmentKind.BENCHMARK:
-        source = json.dumps({"question": "What is 6 x 7?", "expected_answer": "42"}) + "\n"
+        source_row = {"question": "What is 6 x 7?", "expected_answer": "42"}
         files.update(
             {
-                asset / "data" / "source.jsonl": source,
-                asset / "data" / "example.jsonl": source,
+                asset / "data" / "source.jsonl": json.dumps(source_row) + "\n",
+                # What prepare.py writes from the source row, so the scaffold validates before the first prepare.
+                asset / "data" / "example.jsonl": json.dumps({"task_id": "0", **source_row}) + "\n",
                 asset / "prompt.yaml": _benchmark_prompt(),
                 asset / "prepare.py": _benchmark_prepare(composition.name),
             }
@@ -497,17 +498,22 @@ def _benchmark_prepare(name: str) -> str:
                 source.open(encoding="utf-8") as source_stream,
                 output.open("w", encoding="utf-8") as output_stream,
             ):
-                for line_number, line in enumerate(source_stream, start=1):
+                for index, line in enumerate(source_stream):
                     row = json.loads(line)
                     if (
                         not isinstance(row, dict)
                         or not isinstance(row.get("question"), str)
                         or not isinstance(row.get("expected_answer"), str)
                     ):
-                        raise ValueError(f"invalid source row {{line_number}}")
-                    output_stream.write(
-                        json.dumps({{"question": row["question"], "expected_answer": row["expected_answer"]}}) + "\\n"
-                    )
+                        raise ValueError(f"invalid source row {{index + 1}}")
+                    prepared = {{
+                        # An id that does not depend on row order: copy the source's own id when it has one;
+                        # this sample source has none, so the id is the row's position in the source file.
+                        "task_id": str(index),
+                        "question": row["question"],
+                        "expected_answer": row["expected_answer"],
+                    }}
+                    output_stream.write(json.dumps(prepared) + "\\n")
             return output
 
 
