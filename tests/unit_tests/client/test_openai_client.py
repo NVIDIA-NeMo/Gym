@@ -102,10 +102,61 @@ class TestOpenAIUtils:
 
         assert await client._request(method="POST", url="https://example.test") is response
         assert captured["_max_num_tries"] == 1
+        assert captured["allow_redirects"] is False
         assert captured["_max_connection_retries"] == 2
         assert isinstance(captured["timeout"], ClientTimeout)
         assert captured["timeout"].total == 300
         assert captured["timeout"].connect == 60
+
+    @pytest.mark.parametrize("max_num_tries,expected_hits", [(1, 1), (None, 2)])
+    async def test_explicit_single_attempt_refuses_post_redirect_without_changing_default(
+        self, monkeypatch, max_num_tries: int | None, expected_hits: int
+    ) -> None:
+        import aiohttp
+        from aiohttp import web
+
+        import nemo_gym.client.http_client
+
+        hits: list[str] = []
+
+        async def redirect(request: web.Request) -> web.Response:
+            hits.append("initial")
+            await request.read()
+            raise web.HTTPTemporaryRedirect(location="/v1/redirected")
+
+        async def redirected(request: web.Request) -> web.Response:
+            hits.append("redirected")
+            await request.read()
+            return web.json_response({"id": "ok", "choices": []})
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", redirect)
+        app.router.add_post("/v1/redirected", redirected)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        assert site._server is not None
+        port = site._server.sockets[0].getsockname()[1]
+        session = aiohttp.ClientSession()
+        monkeypatch.setattr(nemo_gym.client.http_client, "get_global_aiohttp_client", lambda: session)
+        try:
+            client = NeMoGymAsyncOpenAI(
+                api_key="test", base_url=f"http://127.0.0.1:{port}/v1", max_num_tries=max_num_tries
+            )
+            call = client.create_chat_completion(model="m", messages=[{"role": "user", "content": "synthetic"}])
+            if max_num_tries == 1:
+                with pytest.raises(ClientResponseError) as error:
+                    await call
+                assert error.value.status == 307
+                assert "307" in str(error.value)
+                assert f"http://127.0.0.1:{port}/v1/chat/completions" in str(error.value)
+            else:
+                assert (await call)["id"] == "ok"
+            assert len(hits) == expected_hits
+        finally:
+            await session.close()
+            await runner.cleanup()
 
     async def test_session_key_headers_carry_the_current_rollout(self, monkeypatch) -> None:
         sent = []
