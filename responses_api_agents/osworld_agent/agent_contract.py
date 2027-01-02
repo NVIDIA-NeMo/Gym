@@ -10,8 +10,10 @@ agent behavior only.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, Mapping
+
+from pydantic import BaseModel, Field
 
 from responses_api_agents.osworld_agent.adapter_agents import (
     DEFAULT_NEMOTRON_PROTOCOL_ID,
@@ -19,7 +21,12 @@ from responses_api_agents.osworld_agent.adapter_agents import (
     resolve_model_protocol,
 )
 from responses_api_agents.osworld_agent.history_policy import HistoryPolicySpec
-from responses_api_agents.osworld_agent.runner_registry import MODEL_PROTOCOL_RUNNER_KINDS, RunnerSpec
+from responses_api_agents.osworld_agent.runner_registry import (
+    DEFAULT_RUNNER_NAME,
+    MODEL_PROTOCOL_RUNNER_KINDS,
+    RunnerSpec,
+    resolve_runner_spec,
+)
 from responses_api_agents.osworld_agent.trajectory import stable_id
 
 
@@ -34,14 +41,92 @@ _EXPLICIT_CONTRACT_KEYS = frozenset({"history_policy", "model_protocol_id"})
 class ResolvedAgentContract:
     """One resolved, serializable Gym-owned behavior profile."""
 
+    runner_spec: RunnerSpec
     contract: dict[str, Any]
-    agent_kwargs: dict[str, Any]
     history_policy: HistoryPolicySpec | None
     model_protocol_id: str | None
 
     @property
+    def agent_kwargs(self) -> dict[str, Any]:
+        return self.runner_spec.agent_kwargs
+
+    @property
     def contract_id(self) -> str:
         return str(self.contract["agent_contract_id"])
+
+
+class OSWorldPolicyConfig(BaseModel):
+    """Policy fields shared by the Gym server and a delegate on a prepared guest."""
+
+    max_steps: int = 15
+    max_trajectory_length: int = 3
+    sleep_after_execution: float = 0.5
+    max_tokens: int = 1500
+    temperature: float = 1.0
+    top_p: float | None = 0.9  # set to null in yaml when running a reasoning model that rejects top_p
+    runner_name: str = DEFAULT_RUNNER_NAME
+    action_space: str | None = None
+    observation_type: str | None = None
+    env_class_path: str | None = None
+    agent_class_path: str | None = None
+    agent_kwargs: dict[str, Any] = Field(default_factory=dict)
+    # A NeMo-RL scheduler may stamp the request purpose. Keep the default
+    # agent kwargs as the standalone benchmark behavior and apply only the
+    # explicitly configured purpose-specific delta here. Gym never infers a
+    # purpose from trajectory/token evidence. Strict parity is the default;
+    # declared mode permits an explicit, recorded difference.
+    agent_kwargs_by_rollout_purpose: dict[RolloutPurpose, dict[str, Any]] = Field(default_factory=dict)
+    # Model wire format and history selection are independent axes. Legacy
+    # max_trajectory_length / agent_kwargs.max_live_images remain accepted and
+    # are normalized into the same contract at runtime.
+    model_protocol_id: str | None = None
+    model_protocol_id_by_rollout_purpose: dict[RolloutPurpose, str] = Field(default_factory=dict)
+    history_policy: dict[str, Any] | None = None
+    history_policy_by_rollout_purpose: dict[RolloutPurpose, dict[str, Any]] = Field(default_factory=dict)
+    # strict: train/eval must resolve to one semantic agent contract.
+    # declared: an intentional difference is allowed and both identities are
+    # emitted in runtime evidence.
+    agent_contract_parity_mode: ParityMode = "strict"
+
+    def resolve_runner(self, rollout_purpose: RolloutPurpose | None = None) -> RunnerSpec:
+        options = dict(self.agent_kwargs)
+        if rollout_purpose is not None:
+            options.update(self.agent_kwargs_by_rollout_purpose.get(rollout_purpose, {}))
+        return resolve_runner_spec(
+            self.runner_name,
+            action_space=self.action_space,
+            observation_type=self.observation_type,
+            env_class_path=self.env_class_path,
+            agent_class_path=self.agent_class_path,
+            agent_kwargs=options,
+        )
+
+    def validate_parity(self, *, screen_size: tuple[int, int] = (1920, 1080)) -> None:
+        assert_train_eval_parity(
+            self.resolve("training", screen_size=screen_size),
+            self.resolve("evaluation", screen_size=screen_size),
+            parity_mode=self.agent_contract_parity_mode,
+        )
+
+    def resolve(
+        self, rollout_purpose: RolloutPurpose | None, *, screen_size: tuple[int, int]
+    ) -> ResolvedAgentContract:
+        """Apply the purpose-specific overrides without mutating the configured policy."""
+        history = self.history_policy
+        protocol = self.model_protocol_id
+        if rollout_purpose is not None:
+            history = self.history_policy_by_rollout_purpose.get(rollout_purpose, history)
+            protocol = self.model_protocol_id_by_rollout_purpose.get(rollout_purpose, protocol)
+        return resolve_agent_contract(
+            runner_spec=self.resolve_runner(rollout_purpose),
+            max_steps=self.max_steps,
+            max_trajectory_length=self.max_trajectory_length,
+            screen_size=screen_size,
+            explicit_history_policy=history,
+            model_protocol_id=protocol,
+            rollout_purpose=rollout_purpose,
+            parity_mode=self.agent_contract_parity_mode,
+        )
 
 
 def _nemotron_options(agent_kwargs: Mapping[str, Any]) -> dict[str, Any]:
@@ -136,8 +221,8 @@ def resolve_agent_contract(
         "parity_mode": parity_mode,
     }
     return ResolvedAgentContract(
+        runner_spec=replace(runner_spec, agent_kwargs=agent_kwargs),
         contract=contract,
-        agent_kwargs=agent_kwargs,
         history_policy=history_policy,
         model_protocol_id=resolved_protocol_id,
     )

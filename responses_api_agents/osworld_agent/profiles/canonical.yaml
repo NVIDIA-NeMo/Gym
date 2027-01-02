@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Policy-only overlay for configs/osworld_agent.yaml and the in-guest MCP adapter.
+osworld_simple_agent:
+  responses_api_agents:
+    osworld_agent:
+      runner_name: nemotron_v3_nano_omni_agent
+      agent_class_path: responses_api_agents.osworld_agent.canonical_agent.CanonicalNemotronAgent
+      max_steps: 20
+      max_tokens: 16384
+      temperature: 1.0
+      top_p: 0.95
+      sleep_after_execution: 0.5
+      agent_kwargs:
+        assistant_history_replay: raw_full
+        context_overflow_policy: stop
+        legacy_response_parser: true
+        canonical_harness:
+          execution_feedback: true
+          image_block_k: 10
+          image_boundary_s: 1

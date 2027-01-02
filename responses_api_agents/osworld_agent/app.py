@@ -68,9 +68,8 @@ from nemo_gym.server_runtime import (
 from nemo_gym.trajectory import ModelCallRef, TrajectoryRecord, TrajectoryTurn
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.osworld_agent.agent_contract import (
+    OSWorldPolicyConfig,
     ResolvedAgentContract,
-    assert_train_eval_parity,
-    resolve_agent_contract,
 )
 from responses_api_agents.osworld_agent.exact_trace import build_exact_trace_envelope
 from responses_api_agents.osworld_agent.fork_groups import ForkClaim, ForkGroupRegistry, fork_claim_from_request
@@ -84,7 +83,7 @@ from responses_api_agents.osworld_agent.rollout_outcome import (
     RolloutOutcomeFacts,
     classify_rollout_outcome,
 )
-from responses_api_agents.osworld_agent.runner_registry import DEFAULT_RUNNER_NAME, load_attr, resolve_runner_spec
+from responses_api_agents.osworld_agent.runner_registry import load_attr
 from responses_api_agents.osworld_agent.runtime_errors import OSWorldModelTimeoutError
 from responses_api_agents.osworld_agent.sandbox_provider import with_sandbox_provider
 from responses_api_agents.osworld_agent.trajectory import (
@@ -295,14 +294,7 @@ def _resolve_policy_model_name(global_config: Dict[str, Any], runner_name: str) 
 def _validate_runner_runtime(config: "OSWorldAgentConfig") -> Optional[str]:
     """Import the effective runner class inside the Gym-created agent venv."""
 
-    runner_spec = resolve_runner_spec(
-        config.runner_name,
-        action_space=config.action_space,
-        observation_type=config.observation_type,
-        env_class_path=config.env_class_path,
-        agent_class_path=config.agent_class_path,
-        agent_kwargs=config.agent_kwargs,
-    )
+    runner_spec = config.resolve_runner()
     is_pointer = runner_spec.kind == "pointer_agent"
     if is_pointer and not os.environ.get("PARALLEL_API_KEY"):
         # Pointer constructs its optional Parallel client while importing the
@@ -327,7 +319,7 @@ def _validate_runner_runtime(config: "OSWorldAgentConfig") -> Optional[str]:
     return runner_spec.agent_class_path
 
 
-class OSWorldAgentConfig(BaseResponsesAPIAgentConfig):
+class OSWorldAgentConfig(BaseResponsesAPIAgentConfig, OSWorldPolicyConfig):
     """OSWorld agent config.
 
     Fields named after upstream OSWorld so behaviour stays comparable to the
@@ -390,15 +382,9 @@ class OSWorldAgentConfig(BaseResponsesAPIAgentConfig):
     resources_request_timeout: float = Field(default=900.0, gt=0)
     resources_connect_timeout: float = Field(default=10.0, gt=0)
     resources_request_retries: int = Field(default=3, ge=1)
-    max_steps: int = 15
-    max_trajectory_length: int = 3
-    sleep_after_execution: float = 0.5
     cache_dir: str = "cache"
     setup_cache_dir: Optional[str] = None
     asset_input_jsonl: Optional[str] = None
-    max_tokens: int = 1500
-    temperature: float = 1.0
-    top_p: Optional[float] = 0.9  # set to null in yaml when running a reasoning model that rejects top_p
     model_timeout: float = Field(default=900.0, gt=0)
     mem_limit_mb: int = 0  # the upstream Docker provider owns QEMU/container limits
     step_timeout: float = Field(default=60.0, gt=0)  # per-action backend timeout where supported
@@ -418,33 +404,6 @@ class OSWorldAgentConfig(BaseResponsesAPIAgentConfig):
     docker_port_lock_timeout: float = Field(default=300.0, gt=0)  # concurrent Docker VM port allocation
     evaluator_disable_gpu: bool = True
     reward_mode: Literal["binary", "raw", "signed_v1"] = "binary"  # see reward_modes.py
-    runner_name: str = DEFAULT_RUNNER_NAME
-    action_space: Optional[str] = None
-    observation_type: Optional[str] = None
-    env_class_path: Optional[str] = None
-    agent_class_path: Optional[str] = None
-    agent_kwargs: Dict[str, Any] = Field(default_factory=dict)
-    # A NeMo-RL scheduler may stamp the request purpose. Keep the default
-    # agent kwargs as the standalone benchmark behavior and apply only the
-    # explicitly configured purpose-specific delta here. Gym never infers a
-    # purpose from trajectory/token evidence. Strict parity is the default;
-    # declared mode permits an explicit, recorded difference.
-    agent_kwargs_by_rollout_purpose: Dict[Literal["training", "evaluation"], Dict[str, Any]] = Field(
-        default_factory=dict
-    )
-    # Model wire format and history selection are independent axes. Legacy
-    # max_trajectory_length / agent_kwargs.max_live_images remain accepted and
-    # are normalized into the same contract at runtime.
-    model_protocol_id: Optional[str] = None
-    model_protocol_id_by_rollout_purpose: Dict[Literal["training", "evaluation"], str] = Field(default_factory=dict)
-    history_policy: Optional[Dict[str, Any]] = None
-    history_policy_by_rollout_purpose: Dict[Literal["training", "evaluation"], Dict[str, Any]] = Field(
-        default_factory=dict
-    )
-    # strict: train/eval must resolve to one semantic agent contract.
-    # declared: an intentional difference is allowed and both identities are
-    # emitted in runtime evidence.
-    agent_contract_parity_mode: Literal["strict", "declared"] = "strict"
     # Schema 2 is the complete validation envelope. Schema 3 is the bounded
     # post-evaluation Gym-to-trainer projection and is the server default.
     exact_trace_transport_version: Literal[2, 3] = 3
@@ -487,39 +446,7 @@ def _resolve_configured_agent_contract(
 ) -> ResolvedAgentContract:
     """Resolve one purpose without mutating the shared server config."""
 
-    effective_agent_kwargs = dict(config.agent_kwargs)
-    if rollout_purpose is not None:
-        effective_agent_kwargs.update(config.agent_kwargs_by_rollout_purpose.get(rollout_purpose, {}))
-    runner_spec = resolve_runner_spec(
-        config.runner_name,
-        action_space=config.action_space,
-        observation_type=config.observation_type,
-        env_class_path=config.env_class_path,
-        agent_class_path=config.agent_class_path,
-        agent_kwargs=effective_agent_kwargs,
-    )
-    explicit_history_policy = config.history_policy
-    model_protocol_id = config.model_protocol_id
-    if rollout_purpose is not None:
-        explicit_history_policy = config.history_policy_by_rollout_purpose.get(
-            rollout_purpose,
-            explicit_history_policy,
-        )
-        model_protocol_id = config.model_protocol_id_by_rollout_purpose.get(
-            rollout_purpose,
-            model_protocol_id,
-        )
-    return resolve_agent_contract(
-        runner_spec=runner_spec,
-        max_steps=config.max_steps,
-        max_trajectory_length=config.max_trajectory_length,
-        screen_size=(config.screen_width, config.screen_height),
-        platform="ubuntu",
-        explicit_history_policy=explicit_history_policy,
-        model_protocol_id=model_protocol_id,
-        rollout_purpose=rollout_purpose,
-        parity_mode=config.agent_contract_parity_mode,
-    )
+    return config.resolve(rollout_purpose, screen_size=(config.screen_width, config.screen_height))
 
 
 class OSWorldRunRequest(BaseRunRequest):
@@ -1361,13 +1288,7 @@ class OSWorldAgent(SimpleResponsesAPIAgent):
             raise ValueError("OSWorld resources_server and sandbox_provider cannot be enabled together")
         if self.config.fork_rollout_groups and self.config.sandbox_provider is None:
             raise ValueError("OSWorld fork_rollout_groups requires sandbox_provider")
-        training_contract = _resolve_configured_agent_contract(self.config, "training")
-        evaluation_contract = _resolve_configured_agent_contract(self.config, "evaluation")
-        assert_train_eval_parity(
-            training_contract,
-            evaluation_contract,
-            parity_mode=self.config.agent_contract_parity_mode,
-        )
+        self.config.validate_parity(screen_size=(self.config.screen_width, self.config.screen_height))
         _validate_runner_runtime(self.config)
         self.sem = Semaphore(self.config.concurrency)
         if self.config.fork_rollout_groups:

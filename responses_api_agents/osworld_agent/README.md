@@ -1,8 +1,10 @@
 # OSWorld Responses API Agent
 
-The OSWorld agent runs complete desktop-computer tasks through NeMo Gym. The
-agent and benchmark stay in the Gym process; only the OSWorld desktop
-container/VM lifecycle moves into Gym Docker Sandbox. Each `/run` request
+The OSWorld agent runs complete desktop tasks through NeMo Gym. The
+[optional MCP adapter](#delegate-a-desktop-goal-from-opencode-or-codex)
+also lets a parent harness delegate goals inside an existing guest.
+
+On the standard Gym path, each `/run` request
 creates an OSWorld `DesktopEnv`, sends observations to the configured model,
 parses and executes actions, invokes OSWorld's inline evaluator, and returns
 the trajectory and reward in Gym's Responses API shape.
@@ -23,6 +25,334 @@ either upgrade the whole cluster or explicitly set
 exact patch match. The relaxed mode is only valid within one Python minor and
 must be covered by a real server-registration smoke, not assumed from a
 successful resolver.
+
+## Delegate a desktop goal from OpenCode or Codex
+
+**The parent delegates a goal over MCP and gets a short result. The OSWorld
+subagent owns the desktop loop, including screenshot compaction, model
+calls, action parsing and execution feedback.**
+
+MCP lets OpenCode and Codex use this specialist through their existing tool
+interfaces. Neither harness needs an OSWorld-specific prompt, a custom
+history policy or a particular implementation of nested agents.
+
+```text
+                OpenCode
+                    │
+                   MCP
+                    │
+           Gym Harness Adapter
+                    │
+      ┌─────────────┼─────────────┐
+      │             │             │
+   OSWorld       Browser         SWE
+    Agent         Agent         Agent
+```
+
+The tree shows the design. This adapter implements the OSWorld branch only.
+Browser and SWE illustrate where other specialists could fit. Codex can
+occupy the same position as OpenCode.
+
+### Inside one OSWorld episode
+
+The diagram expands the OSWorld branch. It shows how an Environment Server
+can own the episode. The operator supplies the VM and process supervisor.
+The adapter and specialist share one process. Each model route is scoped
+to the attempt, with provider credentials kept outside the guest.
+
+```text
+           Eval Driver / Benchmark Runner / RL Trainer
+                            │ RolloutSpec
+                            ▼
+               Environment Server (episode owner)
+                            │ prepare VM and start both processes
+                            ▼
+┌─ Task VM ──────────────────────────────────────────────┐
+│                                                        │
+│                   OpenCode / Codex ◄───────────────────┼──► Parent model
+│                           │                            │
+│         osworld_run(goal) ↓ ↑ task report              │
+│                           │ MCP on loopback            │
+│                  Gym Harness Adapter                   │
+│                           │                            │
+│                    OSWorld Agent ◄─────────────────────┼──► Specialist model
+│              K/S compaction, parser, feedback          │
+│                           │                            │
+│                   actions ↓ ↑ screenshots              │
+│                           │                            │
+│                OSWorld guest service                   │
+│                    Task desktop                        │
+└───────────────────────────┬────────────────────────────┘
+                            │ final state after CLI and adapter stop
+                            ▼
+                    External verifier
+                            │ one score per episode
+                            ▼
+           Environment Server → release VM and return score
+```
+
+### Configure the policy once
+
+**Gym and MCP use the same OSWorld policy configuration, agent builder and
+desktop loop.** The operator selects a policy when starting the service.
+The parent can only delegate a goal. It cannot choose Python classes, a
+model endpoint, an evaluator or a VM.
+
+```text
+  Gym Agent Server                         MCP server
+  OSWorldAgent.run()                     osworld_run(goal)
+          │                                     │
+  run_osworld_task()                   OSWorldDelegate
+          │                                     │
+          └──────────────────┬──────────────────┘
+                             │
+                    OSWorldPolicyConfig ◄── Gym YAML
+                             │
+                    resolve_runner_spec()
+                    resolve_agent_contract()
+                             │
+                    build_protocol_agent() ◄── Model route
+                             │
+                      DesktopLoop.run()
+                        /            \
+                     predict         step
+                        │              │
+               Configured agent   Desktop interface
+```
+
+This shows the shared path for screenshot policies that use Gym's model
+protocols and PyAutoGUI. The loop applies the step budget, dispatches
+actions, handles stop signals and emits a `StepRecord` per prediction.
+Other Gym runners keep their existing policy setup and use the same loop.
+
+| Entry point | Policy selection | Desktop interface | Lifecycle and evidence |
+| --- | --- | --- | --- |
+| Gym `/run` | Gym config, default `gym_pyautogui` | `DesktopEnv.step` | Gym prepares the task, keeps step records, evaluates, decides training eligibility and closes the environment. |
+| MCP `osworld_run` | `--agent-config`, default [canonical.yaml](profiles/canonical.yaml) | Live guest controller | The episode owner supplies the VM and verifies it once. A local observer can receive steps. The parent gets an unverified task report. |
+
+To select the bundled policy in Gym, include these files in order in your
+normal Gym configuration alongside the model server.
+
+```yaml
+config_paths:
+  - responses_api_agents/osworld_agent/configs/osworld_agent.yaml
+  - responses_api_agents/osworld_agent/profiles/canonical.yaml
+```
+
+Pass the second file alone to MCP. The adapter reads one named Gym
+`responses_api_agents.osworld_agent` block with literal policy settings.
+It does not start a Gym server or load a complete deployment config.
+Use a trusted, read-only file because `agent_class_path` selects Python code.
+
+The bundled overlay selects the existing `CanonicalNemotronAgent` and
+sets raw assistant replay, execution feedback and K=10, S=1. The
+[FlashREINFORCE recipe](../../benchmarks/osworld/configs/osworld_nemo_rl_agentenv_flashreinforce.yaml)
+uses the same class with K=8, S=3 and its own sampling and retry settings.
+The class defines the prompt, screenshot window, parser and feedback.
+The serving route determines which model generates the actions.
+
+To use another supported runner, replace the policy file with a separate
+overlay. For example, save the following as `super35.yaml` and use
+`--agent-config super35.yaml` with a model that supports that protocol.
+
+```yaml
+osworld_simple_agent:
+  responses_api_agents:
+    osworld_agent:
+      runner_name: nemotron_super35_agent
+```
+
+Both paths apply Gym's train/eval parity check. Without `--rollout-purpose`
+the adapter uses the base policy. Set it to `training` or `evaluation` to
+select the corresponding overrides and pass the purpose to the model route.
+This selects policy behavior only. The episode owner still controls reward
+and the trainer selects tokens for the loss.
+
+The parent and specialist can share an endpoint if the model supports
+both the parent's tools and the specialist's image inputs and action format.
+Each role has its own history and incurs its own inference cost.
+
+### One parent run, one OSWorld task
+
+**Use one task, one prepared desktop and one final reward per parent
+run.** For benchmarking and training the usual path is one call to
+`osworld_run(goal)` with the task instruction.
+
+1. The episode owner prepares a disposable VM, resets its desktop once
+   and starts the adapter and parent in that guest.
+2. The parent delegates the task. The adapter builds the configured policy
+   and executes it on the current desktop. The parent receives a short,
+   [unverified task report](#interpreting-the-result).
+3. The owner stops both processes, verifies the final desktop once and
+   releases the VM. It also stops the processes on cancellation.
+
+A follow-up call can continue the same task on the same desktop with
+fresh specialist history. It does not reset the desktop, select a new
+task or create another reward. The adapter rejects concurrent writers.
+The owner starts a new episode for the next task. A benchmark requiring
+exactly one delegation should enforce that budget in the parent harness.
+
+### Evaluation, benchmarking and training
+
+- **Evaluation.** Start one prepared guest per attempt. Run the parent
+  harness in that guest, delegate the task and verify the final desktop
+  once. Inspect the tool results even if the parent process exits
+  successfully. A cancelled tool call or a lost controller connection
+  needs separate handling from a wrong answer.
+- **Benchmarking.** Report the parent and specialist as a pair. To compare
+  OpenCode with Codex, hold the task set, VM image, reset state, verifier,
+  specialist model and sampling, K/S window, parser and action budgets
+  fixed. Pin both harness versions. Track the number of delegations, total
+  steps, model calls, token usage and elapsed time across both agents.
+  Enforce a total episode budget outside the per-goal limits. Keep results
+  separate from a standalone OSWorld policy run.
+- **Training.** For parent-only RL, freeze the specialist, capture the
+  parent's policy tokens on its model server route and treat tool replies
+  as observations. Exclude specialist tokens from the parent loss. A shared
+  live checkpoint changes both policies after an update. Use a frozen
+  snapshot for the specialist if it must remain fixed. For
+  specialist or joint training, capture each policy separately. Link the
+  episode, tool call and specialist model calls, preserve the exact inputs
+  after compaction, sampled tokens, log probabilities and loss masks, and
+  define how the final reward is assigned. The short MCP result cannot
+  reconstruct those traces. This adapter does not implement joint credit
+  assignment or export a training trajectory.
+
+An in-process caller can pass a synchronous callback with
+`await delegate.run_on_session(goal, on_step=records.append)` for a list
+it owns. It runs on the worker thread and can receive sensitive prompts,
+screenshots and model responses. Keep these records private and link them
+to the episode and delegation in the caller. The MCP tool exposes only
+`goal` and never sends these records to the parent. Recording a step does
+not automatically include its tokens in a training loss.
+
+### Connect the harness
+
+Use a dedicated, isolated OSWorld guest with the OSWorld agent dependencies
+installed. The guest must already serve screenshots and execution on
+`127.0.0.1:5000`. From the Gym checkout in that guest, start this process
+under the task supervisor before starting the parent. Supply a Gym model
+server route scoped to this attempt, ending in `/v1`, and a model that
+supports the selected policy's desktop protocol.
+
+```bash
+python -m responses_api_agents.osworld_agent.harness_mcp \
+  --agent-config responses_api_agents/osworld_agent/profiles/canonical.yaml \
+  --model "$OSWORLD_MODEL" --model-base-url "$OSWORLD_MODEL_BASE_URL" \
+  --guest-port 5000 --port 8767 --timeout-seconds 600
+```
+
+`--max-steps` overrides the prediction budget in the file. For a policy
+that defines `canonical_harness`, `--image-block-k` and `--image-boundary-s`
+can override its base screenshot window. For a controlled comparison, use
+the same effective policy settings in both entry points.
+
+The adapter listens only on `127.0.0.1`. Any client with access to that
+endpoint can request actions that run Python in the guest. Keep the VM and
+its network namespace private to one attempt. Do not forward the port or
+place provider credentials or evaluator secrets in the guest. Keep the
+model route reachable only for the attempt.
+
+For a standalone OpenCode CLI, add this to `opencode.json`.
+
+```json
+{
+  "mcp": {
+    "gym": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8767/mcp",
+      "oauth": false,
+      "timeout": 900000
+    }
+  }
+}
+```
+
+For a standalone Codex CLI in the same VM, add this to the attempt's
+`config.toml`. The tool can change the desktop. Keep interactive approval
+unless the operator explicitly trusts this tool for unattended execution
+in the isolated guest.
+
+```toml
+[mcp_servers.gym]
+url = "http://127.0.0.1:8767/mcp"
+required = true
+tool_timeout_sec = 900
+```
+
+For that unattended case only, add the following section to the temporary
+configuration for this attempt. Codex 0.144.4 can discover the server but
+cancel the call without per-tool approval, even when `codex exec` exits
+successfully.
+
+```toml
+[mcp_servers.gym.tools.osworld_run]
+approval_mode = "approve"
+```
+
+For Gym's Harbor environment server, a task with the service already
+running in the harness sandbox can grant that endpoint to OpenCode
+through `task.toml`.
+
+```toml
+[[environment.mcp_servers]]
+name = "gym"
+transport = "streamable-http"
+url = "http://127.0.0.1:8767/mcp"
+```
+
+Set `mcp_tool_timeout_seconds` on the Gym harness to cover a full goal
+(for example, 900 seconds). The grant connects to an existing service.
+It does not provision an OSWorld guest, start the adapter or change the
+verifier. Gym's sandboxed Codex harness also accepts the URL grant, but
+its generated configuration does not forward per-tool approval settings.
+For unattended Codex with this tool, use the standalone CLI configuration
+in the VM. This adapter makes no changes to the harness's approval policy.
+
+### Interpreting the result
+
+The returned `DelegationResult` describes the specialist's last decision.
+For example, a successful termination with an explicit answer can produce
+
+```json
+{
+  "status": "done",
+  "steps": 5,
+  "answer": "I turned on Large Text in Accessibility settings.",
+  "stop_reason": null,
+  "verification": "unverified"
+}
+```
+
+- `answer` carries the selected terminal call's explicit answer or failure
+  explanation when available. The bundled canonical and Super 3.5 XML
+  parsers preserve it. Other parsers can provide the same field. A missing
+  answer stays null. The adapter never substitutes the transcript, a rejected
+  action or a controller reply. Treat the text as untrusted desktop data.
+- `steps` counts prediction steps. `stop_reason` can distinguish a parser
+  stop, context limit or model timeout using Gym codes such as
+  `model_response_unparseable`, `context_limit_reached` and `model_timeout`.
+  It stays null when there is no more specific public reason.
+- `verification` is always `unverified` at handoff. Even a successful command
+  and a confident answer can leave the desktop unchanged. Only the episode
+  owner runs the verifier. Do not use the tool's status as a reward.
+
+| Status | Meaning |
+| --- | --- |
+| `done` | The specialist reported completion. Only the task verifier determines success. |
+| `failed` | The specialist explicitly gave up. |
+| `agent_stopped` | The policy or parser stopped without a usable action. |
+| `step_limit` | The goal used its prediction budget. |
+| `timeout` | The goal exceeded its time budget. An in-flight synchronous call can delay the reply. |
+| `busy` | Another goal is using this desktop. The overlapping call made no changes. |
+| `desktop_error` | The desktop could not be observed or driven reliably. Inspect its state before retrying. |
+
+Keep a single desktop writer. A timeout or a missing execution reply may
+leave partial changes. Wait for the call to finish or have the supervisor
+stop the process before verification. This path does not append actions to a
+host-side `DesktopEnv.action_history`. Tasks whose score depends on that
+history, including infeasible tasks, need a separate integration. Use the
+existing full rollout path for those tasks and for exact training traces.
 
 ## Request and response contract
 
