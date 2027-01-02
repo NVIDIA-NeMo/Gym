@@ -1696,11 +1696,16 @@ class TestAgentStage:
     async def test_failed_agent_response_with_a_verify_cause_is_scored(self, tmp_path, monkeypatch):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
         server.server_client.turn_response = self.failed_turn('{"failure_kind":"agent_limit"}')
+        saved = server.server_client.turn_response["failure_report"]
 
-        response = await run_episode(server, task)
+        with RequestFailureLog.capture() as log:
+            response = await run_episode(server, task)
 
         assert response.failure is None, response.failure
         assert response.result.reward == 1.0 and response.result.response.status == "failed"
+        assert response.result.response.model_extra["failure_report"] == saved
+        assert log.report.events.keys() == {saved["failure_id"]}
+        assert log.report.failure_id is None
         assert any("test.sh" in call["command"] for call in sandbox.execs)
 
     async def test_agent_outcome_policy_is_configurable(self, tmp_path, monkeypatch):
