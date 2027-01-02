@@ -601,6 +601,7 @@ separate run, because the run id file shows only that the live run opened, not t
 | `mlflow_experiment_name` | yes | Experiment to log to. Created if it does not exist. |
 | `mlflow_run_name` | yes | Run name. |
 | `mlflow_tracking_token` | no | Bearer token. Omit for unauthenticated servers. |
+| `mlflow_run_tags` | no | Tags for the run, as a mapping such as `{suite: nightly}`. |
 
 ```bash
 gym eval run \
@@ -616,6 +617,27 @@ gym eval run \
 `gym dataset upload|download`. Setting only those two does not enable the exporter — it also needs
 an experiment and run name.
 </Note>
+
+#### Taskset tag
+
+Gym tags each MLflow run `nemo.gym.taskset` with the [taskset](/main/about/concepts/key-terminology) its results
+record in `_ng_taskset`, such as `gpqa/diamond`, so that other systems that read MLflow runs can match a run by Gym's
+catalog name. A run of several tasksets lists each once, sorted and joined with commas
+(`gpqa/diamond,swebench/verified:opencode`). A taskset keeps its run-local label, because a label such as `:example`
+selects other rows than the catalog entry does. A list too long for an MLflow tag value keeps the whole names that fit
+and ends with `...`. A run whose results record no taskset gets no tag, and a `nemo.gym.taskset` set in
+`mlflow_run_tags` is kept as set.
+
+A live run is tagged when its rollouts are uploaded or, with `upload_rollouts=false`, when the run completes and its
+delivery is confirmed. [`gym eval export mlflow`](/reference/cli-commands#gym-eval-export) tags the run it creates,
+including the run that replaces a live run whose delivery could not be confirmed, such as a resumed one. When the
+rollouts are not uploaded, the rollouts file is read only for the tag: a file or line that cannot be read logs a warning
+and leaves the tag off, and the export or the run's completion carries on. To find the
+runs of a taskset, pass this filter to MLflow's run search (`MlflowClient.search_runs` or the search box of the UI):
+
+```text
+tags.`nemo.gym.taskset` = 'gpqa/diamond'
+```
 
 ### Rollout upload
 
