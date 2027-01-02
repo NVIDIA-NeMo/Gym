@@ -108,6 +108,15 @@ def apply_observability_patch(config: dict, *, plugin_path: Path = ASSISTANT_MES
     config.setdefault("plugin", []).append(plugin_path.as_uri())
 
 
+def argv_prompt(text: str) -> str:
+    """The message `opencode run` builds from its message arguments when the text is one argv word.
+
+    OpenCode 1.17 wraps each argument that contains a space in double quotes (escaping inner ones)
+    before joining them, so a model whose launcher passes the instruction as an argument sees it quoted.
+    """
+    return '"' + text.replace('"', '\\"') + '"' if " " in text else text
+
+
 def command_failure_reason(message: str, result: "SandboxExecResult") -> str:
     """Keep bounded raw diagnostics; an error status need not represent a process exit."""
     return (
