@@ -128,7 +128,9 @@ _SUPPORTED_ANSWER_TYPES = {FLOAT, BOOL, STRING}
 _TRUE_TOKENS = {"1", "1.0", "true", "yes", "present", "t", "y"}
 _FALSE_TOKENS = {"0", "0.0", "false", "no", "absent", "f", "n"}
 
-_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
+_NUMBER_RE = re.compile(r"-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
+# A comma between a digit and exactly three more digits is a thousands separator: "1,234,567".
+_THOUSANDS_SEP_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 
 # Answer-format wrapper regexes locate the answer in arbitrary wrapper text.
 _ANSWER_FORMAT_REGEXES: dict[str, re.Pattern[str]] = {
@@ -400,7 +402,7 @@ def _compile_output_regex(output_regex: str) -> re.Pattern[str]:
 
 def _parse_bool(inner: str) -> Optional[float]:
     """Coerce a capture into 1.0/0.0, accepting word tokens or 0/1 numerics."""
-    token = inner.strip().lower()
+    token = inner.strip().lower().rstrip(".!")
     if token in _TRUE_TOKENS:
         return 1.0
     if token in _FALSE_TOKENS:
@@ -412,8 +414,12 @@ def _parse_bool(inner: str) -> Optional[float]:
 
 
 def _parse_numeric(inner: str) -> Optional[float]:
-    """Parse a number from a capture; fall back to the last number-like token."""
-    inner = inner.strip()
+    """Parse a number from a capture; fall back to the last number-like token.
+
+    The Unicode minus sign (U+2212) is read as ``-`` and thousands separators are
+    dropped first, so "−3.5" is negative and "1,234.5" is 1234.5.
+    """
+    inner = _THOUSANDS_SEP_RE.sub("", inner.strip().replace("\u2212", "-"))
     try:
         return float(inner)
     except (ValueError, TypeError):
