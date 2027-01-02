@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -155,6 +156,7 @@ elif [[ "$*" == *ElapsedRaw* ]]; then echo "${FAKE_ELAPSED:-}"; else echo "${FAK
 _FAKE_SBATCH = """#!/bin/bash
 echo "$* sentinel=${GYM_FOLLOWUP_SENTINEL:-}" >> "$FAKE_LOG_DIR/sbatch_calls"
 echo "${GYM_RESUBMIT:-}|${GYM_RESUBMIT_KEEP_BUDGET:-}" >> "$FAKE_LOG_DIR/sbatch_env"
+env | grep '^GYM_RESUBMIT' > "$FAKE_LOG_DIR/queued_job_env"
 if [[ -n "${FAKE_SBATCH_FAILS:-}" ]]; then echo "sbatch: error: Socket timed out"; exit 1; fi
 # The scheduler's refusal, as at a QOS submit limit: nothing is queued, and sbatch says why on stderr.
 if [[ -n "${FAKE_SBATCH_REFUSES:-}" ]]; then printf '%s\n' "$FAKE_SBATCH_REFUSES" >&2; exit 1; fi
@@ -227,6 +229,7 @@ def _run_prologue(
     driver: str | None = None,
     sentinel_id: str = "",
     scancel_fails: str = "",
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess:
     """Run the prologue as job ``job_id`` after ``prev_job_id`` ended ``prev_state`` (None: the first segment).
 
@@ -254,9 +257,9 @@ def _run_prologue(
             f"import sys; sys.path.insert(0, {str(Path(__file__).resolve().parents[3])!r}); "
             "from nemo_gym.eval.recovery.continuation import continuation_admission; "
             f"print('__GYM_CONTINUATION:' + continuation_admission({str(tmp_path)!r}, "
-            f"{resume.max_retries}, {_walltime_to_seconds(resume.max_walltime) if resume.max_walltime else None!r}, sys.argv[1], sys.argv[2], sys.argv[3]))"
+            f"int(sys.argv[4]), {_walltime_to_seconds(resume.max_walltime) if resume.max_walltime else None!r}, sys.argv[1], sys.argv[2], sys.argv[3]))"
         )
-        admission_command = f'{shlex.quote(sys.executable)} -c {shlex.quote(code)} "$_gym_exit_code" "$_prev_slurm_job_id" "$_prev_state"'
+        admission_command = f'{shlex.quote(sys.executable)} -c {shlex.quote(code)} "$_gym_exit_code" "$_prev_slurm_job_id" "$_prev_state" "$_gym_reader_max_retries"'
     body = (
         render_resume_prologue(resume, admission_command=admission_command, exports=exports) + "\necho REACHED_WORK\n"
     )
@@ -286,7 +289,7 @@ def _run_prologue(
         **({"FAKE_SCANCEL_FAILS": scancel_fails} if scancel_fails else {}),
         **(extra_env or {}),
     }
-    return subprocess.run(args, cwd=tmp_path, env=env, capture_output=True, text=True)
+    return subprocess.run(args, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=timeout)
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
@@ -954,6 +957,7 @@ def test_requeue_with_unaccounted_previous_incarnation_stops_without_recounting(
     (tmp_path / "pending").write_text(f"999|afternotok:200(unfulfilled)|{tmp_path}\n")
     (tmp_path / ".gym_accumulated_walltime").write_text("600\n")
     (tmp_path / ".gym_infra_retries").write_text("1\n")
+    _results_at_start(tmp_path, "200", 5)
     answer = tmp_path / "saved-answer.jsonl"
     answer.write_text('{"reward":0,"answer":"saved"}\n')
     before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
@@ -1233,13 +1237,17 @@ def test_a_chain_whose_accounting_is_already_unknown_names_the_continuation_and_
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
-def test_a_sentinel_stops_at_the_infra_retry_cap_so_dying_follow_ups_cannot_loop(tmp_path):
+@pytest.mark.parametrize("parent_state", ["TIMEOUT", "PREEMPTED"])
+def test_a_sentinel_stops_at_the_infra_retry_cap_so_dying_follow_ups_cannot_loop(tmp_path, parent_state):
     _write_inventory(tmp_path)
+    _store(tmp_path, [_RESULT])
+    _results_at_start(tmp_path, "100", 0)
     (tmp_path / ".gym_job_chain").write_text("100\n")
     (tmp_path / ".gym_infra_retries").write_text("2\n")
-    result = _run_prologue(tmp_path, ResumeConfig(max_retries=2), "TIMEOUT", extra_env=_sentinel_of("14"))
+    result = _run_prologue(tmp_path, ResumeConfig(max_retries=2), parent_state, extra_env=_sentinel_of("14"))
 
     assert result.returncode == 1 and "REACHED_WORK" not in result.stdout
+    assert "no infra retry" not in result.stdout
     assert "Infra retry limit (2) reached" in (tmp_path / INCOMPLETE_MARKER_NAME).read_text()
     assert _sbatch_calls(tmp_path) == []
 
@@ -1402,6 +1410,8 @@ _RESULT = '{"_ng_task_index":0,"_ng_rollout_index":0,"reward":1.0}'
 _KILLED = '{"_ng_task_index":1,"_ng_rollout_index":0,"_ng_failure_class":"kill_shaped"}'
 _NOT_SENT = '{"_ng_task_index":2,"_ng_rollout_index":0,"_ng_failure_class":"transient","_ng_failure_record":{"delivery":"not_sent"}}'
 _FAILED = '{"_ng_task_index":3,"_ng_rollout_index":0,"_ng_failure_class":"transient"}'
+# What a resumed job records for a rollout that was in flight at a second allocation end, before it runs anything.
+_ALLOCATION_ENDED = '{"_ng_task_index":4,"_ng_rollout_index":0,"_ng_failure_class":"rollout_allocation_ended"}'
 _KILLED_TERMINAL = (
     '{"_ng_task_index":4,"_ng_rollout_index":0,"_ng_failure_class":"kill_shaped","_ng_failure_terminal":true}'
 )
@@ -1417,6 +1427,10 @@ def _store(tmp_path, results=(), failures=(), tail="") -> None:
 
 def _rows_at_start(tmp_path, job_id, value) -> None:
     (tmp_path / f"{ROWS_AT_START_NAME}.{job_id}").write_text(f"{value}\n")
+
+
+def _results_at_start(tmp_path, job_id, value) -> None:
+    (tmp_path / f".gym_results_at_start.{job_id}").write_text(f"{value}\n")
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
@@ -1489,6 +1503,135 @@ def test_the_recovery_the_no_progress_stop_names_runs_and_records_its_start(tmp_
     assert result.returncode == 0 and "REACHED_WORK" in result.stdout, result.stdout + result.stderr
     assert "saved no rollout" not in result.stdout
     assert (tmp_path / f"{ROWS_AT_START_NAME}.200").read_text().strip() == "2"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_a_run_preempted_more_often_than_max_retries_continues_while_every_job_saves_a_result(tmp_path):
+    resume = ResumeConfig(max_retries=1)
+    first = _run_prologue(tmp_path, resume, None, job_id="100")
+    assert first.returncode == 0 and "REACHED_WORK" in first.stdout, first.stdout + first.stderr
+    for results, job_id in enumerate(range(101, 105), start=1):
+        _store(tmp_path, [_RESULT] * results)
+        result = _run_prologue(tmp_path, resume, "PREEMPTED", job_id=str(job_id), prev_job_id=str(job_id - 1))
+        assert result.returncode == 0 and "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+
+    assert not (tmp_path / ".gym_infra_retries").exists()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize(
+    ("start", "failures"),
+    [("2", []), ("2", [_FAILED, _ALLOCATION_ENDED]), (None, []), ("", []), ("unreadable", [])],
+    ids=["nothing-written", "only-failures-written", "no-record", "empty-record", "unreadable-record"],
+)
+def test_a_preempted_job_not_known_to_have_saved_a_result_spends_a_retry(tmp_path, start, failures):
+    _store(tmp_path, [_RESULT, _RESULT], failures)
+    if start is not None:
+        _results_at_start(tmp_path, "100", start)
+    (tmp_path / ".gym_job_chain").write_text("50\n100\n")
+    result = _run_prologue(tmp_path, ResumeConfig(max_retries=1), "PREEMPTED")
+
+    assert result.returncode == 0 and "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    assert (tmp_path / ".gym_infra_retries").read_text() == "1\n"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize("state", ["NODE_FAIL", "BOOT_FAIL"])
+def test_a_node_failure_spends_a_retry_whatever_the_job_saved(tmp_path, state):
+    _store(tmp_path, [_RESULT])
+    _results_at_start(tmp_path, "100", 0)
+    result = _run_prologue(tmp_path, ResumeConfig(max_retries=1), state)
+
+    assert result.returncode == 0 and "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    assert (tmp_path / ".gym_infra_retries").read_text() == "1\n"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_max_retries_zero_stops_after_a_preemption_whatever_the_job_saved(tmp_path):
+    _store(tmp_path, [_RESULT])
+    _results_at_start(tmp_path, "100", 0)
+    result = _run_prologue(tmp_path, ResumeConfig(max_retries=0), "PREEMPTED")
+
+    assert result.returncode == 1 and "REACHED_WORK" not in result.stdout, result.stdout + result.stderr
+    assert "Infra retry limit (0) reached" in (tmp_path / INCOMPLETE_MARKER_NAME).read_text()
+    assert _sbatch_calls(tmp_path) == []
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_preemptions_that_save_results_still_end_at_max_walltime(tmp_path):
+    _store(tmp_path, [_RESULT])
+    _results_at_start(tmp_path, "100", 0)
+    result = _run_prologue(tmp_path, ResumeConfig(max_walltime="04:00:00"), "PREEMPTED", elapsed="14400")
+
+    assert result.returncode == 1 and "REACHED_WORK" not in result.stdout, result.stdout + result.stderr
+    assert "walltime cap" in (tmp_path / INCOMPLETE_MARKER_NAME).read_text()
+    assert "no infra retry" not in result.stdout
+    assert _sbatch_calls(tmp_path) == []
+
+
+@contextmanager
+def _blocked_results(tmp_path):
+    """Every read of the saved results waits without an answer, as while another node keeps the file's lock."""
+    results = tmp_path / "artifacts" / "rollouts.jsonl"
+    results.parent.mkdir(exist_ok=True)
+    results.unlink(missing_ok=True)
+    os.mkfifo(results)
+    try:
+        yield
+    finally:
+        # Ends a read that still waits.
+        os.close(os.open(results, os.O_RDWR | os.O_NONBLOCK))
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize(
+    ("state", "resume", "failure_kind", "said"),
+    [
+        ("CANCELLED", {}, None, "was cancelled"),
+        ("FAILED", {}, "driver_install_failed", "driver_install_failed"),
+        ("OUT_OF_MEMORY", {}, None, "without an infrastructure cause"),
+        ("NODE_FAIL", {"max_retries": 0}, None, "Infra retry limit (0) reached"),
+        ("PREEMPTED", {"max_retries": 0}, None, "Infra retry limit (0) reached"),
+        ("PREEMPTED", {"max_walltime": "04:00:00"}, None, "reached max_walltime cap"),
+        ("PREEMPTED", {}, "server_spinup_timeout", "server_spinup_timeout"),
+    ],
+)
+def test_a_stop_that_needs_no_saved_result_never_waits_for_them(tmp_path, state, resume, failure_kind, said):
+    _results_at_start(tmp_path, "100", 0)
+    if failure_kind:
+        (tmp_path / f"{DRIVER_FAILURE_NAME}.100").write_text(f"{failure_kind}\n")
+    with _blocked_results(tmp_path):
+        result = _run_prologue(tmp_path, ResumeConfig(**resume), state, elapsed="14400", timeout=30)
+
+    assert result.returncode == 1 and "REACHED_WORK" not in result.stdout, result.stdout + result.stderr
+    assert said in (tmp_path / INCOMPLETE_MARKER_NAME).read_text()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_a_preemption_spends_a_retry_when_the_saved_results_do_not_answer_a_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(resume_script, "SAVED_RESULTS_READ_BOUND_S", 1)
+    _results_at_start(tmp_path, "100", 0)
+    with _blocked_results(tmp_path):
+        result = _run_prologue(tmp_path, ResumeConfig(max_retries=1), "PREEMPTED", timeout=30)
+
+    assert result.returncode == 0 and "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    assert result.stdout.count("the number of saved results is unknown") == 1
+    assert (tmp_path / ".gym_infra_retries").read_text() == "1\n"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_a_preempted_job_that_saved_nothing_stops_at_the_retry_limit_before_the_reader_runs(tmp_path):
+    _store(tmp_path, [_RESULT])
+    (tmp_path / "artifacts" / "rollouts_manifest.json").write_text("{}")
+    _results_at_start(tmp_path, "100", 1)
+    (tmp_path / ".gym_infra_retries").write_text("1\n")
+    result = _run_prologue(
+        tmp_path, ResumeConfig(max_retries=1), "PREEMPTED", admission_command=f"touch {tmp_path}/admission_ran"
+    )
+
+    assert result.returncode == 1 and "REACHED_WORK" not in result.stdout, result.stdout + result.stderr
+    assert "Infra retry limit (1) reached" in (tmp_path / INCOMPLETE_MARKER_NAME).read_text()
+    assert not (tmp_path / "admission_ran").exists()
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")

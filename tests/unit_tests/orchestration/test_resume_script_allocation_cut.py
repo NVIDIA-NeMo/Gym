@@ -32,7 +32,7 @@ from nemo_gym.server_runtime.supervisor.server_supervisor import ServerSpinupTim
 from tests.helpers.recovery_cut_runs import _cut_run, _digests
 from tests.unit_tests.orchestration.test_eval_resubmit import _local_index as _local_index
 from tests.unit_tests.orchestration.test_eval_resubmit import slurm_bin as slurm_bin
-from tests.unit_tests.orchestration.test_resume_script import _run_prologue
+from tests.unit_tests.orchestration.test_resume_script import _results_at_start, _run_prologue
 
 
 @pytest.mark.parametrize("state,debit", [("TIMEOUT", False), ("PREEMPTED", True)])
@@ -45,6 +45,18 @@ def test_the_guard_continues_a_cut_allocation_from_its_saved_rows(tmp_path, stat
     assert (tmp_path / ".gym_infra_retries").exists() is debit
     assert not (tmp_path / ".gym_chain_incomplete").exists()
     assert _digests(tmp_path) == before
+
+
+def test_the_guard_continues_a_preempted_allocation_that_saved_results_with_every_retry_spent(tmp_path):
+    _cut_run(tmp_path, scored=2)
+    _results_at_start(tmp_path, "100", 0)
+    (tmp_path / ".gym_infra_retries").write_text("3\n")
+    (tmp_path / ".gym_infra_retry_extension").write_text("1\n")
+    result = _run_prologue(tmp_path, ResumeConfig(max_retries=2), "PREEMPTED", exit_code="0:15", prev_job_id="100")
+    assert "REACHED_WORK" in result.stdout, result.stdout + result.stderr
+    assert "Saved recovery evidence: 4 identity(ies) need the policy again" in result.stdout
+    assert "spends no infra retry (3 of 3 used)" in result.stdout
+    assert (tmp_path / ".gym_infra_retries").read_text() == "3\n"
 
 
 def test_the_guard_stop_names_the_three_populations_when_the_chain_does_not_name_the_store_writer(tmp_path):

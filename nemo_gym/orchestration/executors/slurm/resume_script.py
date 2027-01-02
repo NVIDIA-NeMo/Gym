@@ -89,6 +89,9 @@ RESUBMIT_ENV = "GYM_RESUBMIT"
 # Set to 1 with RESUBMIT_ENV by `gym eval resubmit --recover`: the job resumes and keeps the spent retry count,
 # walltime and per-rollout attempts, so recovery stays within the budget it read.
 KEEP_BUDGET_ENV = "GYM_RESUBMIT_KEEP_BUDGET"
+# Set to 1 with KEEP_BUDGET_ENV by a sentinel that continues a preempted job which saved results: the recovery
+# spends no infra retry.
+UNCHARGED_ENV = "GYM_RESUBMIT_UNCHARGED"
 # Capability of the generated script, not evidence that a particular run completed.
 BOUNDED_BUDGET_MARKER = "# --- Bounded resume budgets v1 ---"
 # Capability: only PREEMPTED, NODE_FAIL and BOOT_FAIL admit an infra retry; FAILED, OUT_OF_MEMORY and DEADLINE stop.
@@ -125,6 +128,10 @@ RUNTIME_ADMISSION_MARKER = "# --- Installed-runtime continuation admission v1 --
 PRE_INVENTORY_REASON = "the segment ended before the task inventory was written; nothing can be resumed"
 # Where a resumed segment records how many progress rows the Store held when it started (one file per job id).
 ROWS_AT_START_NAME = ".gym_rows_at_start"
+# Where every job, the first one too, records how many results the Store held when it started (one file per job id).
+RESULTS_AT_START_NAME = ".gym_results_at_start"
+# How long counting the saved results may take: longer than a storage failover, far below a walltime.
+SAVED_RESULTS_READ_BOUND_S = 300
 # Why the chain ends after a resumed segment that timed out without saving a rollout: its walltime went to setup.
 NO_PROGRESS_SEGMENT_REASON = (
     "the segment saved no rollout: its walltime is shorter than this run's setup (Gym install and server start-up)"
@@ -345,8 +352,46 @@ _gym_requeue_unlock() {{
     rm -f "$OUTPUT_DIR/{resubmit_lock_name}"
     _gym_requeue_stop "$1"
 }}
+# The job whose requeue stopped chain $1 (the last one with a second incarnation in records $2), if Slurm preempted it.
+_gym_preempted_job() {{
+    awk -F'|' -v chain="$1" '
+        {{ rows[$1]++; if ($4 + 0 == 0) first[$1] = $2 }}
+        END {{
+            for (i = split(chain, ids, ","); i > 0; i--) if (rows[ids[i]] > 1) break
+            if (i > 0 && first[ids[i]] ~ /^PREEMPTED/) print ids[i]
+        }}' <<< "$2"
+}}
+# Counts the saved results into _gym_results_now, once: nothing saves one before this job's driver starts. A read can
+# block while another node holds the file's lock, so it runs beside the shell; past the bound the count is unknown.
+# Only newline-terminated lines count: the Store drops a cut tail and terminates a whole one, so it never shrinks.
+_gym_count_results() {{
+    [[ -z "${{_gym_results_now+x}}" ]] || return 0
+    local _results="$OUTPUT_DIR/artifacts/rollouts.jsonl"
+    read -r -t {saved_results_read_bound_s} _gym_results_now < <(
+        exec 2>/dev/null
+        if [[ -e "$_results" ]]; then wc -l < "$_results"; else echo 0; fi
+    ) && return 0
+    _gym_results_now=""
+    echo "WARNING: artifacts/rollouts.jsonl could not be read within {saved_results_read_bound_s}s; the number of saved results is unknown."
+}}
+# A preemption spends an infra retry only when the preempted job ($1) saved no result. Each one that spends none needs
+# a result that was not there when that job started, so the chain cannot go on without progress. When either count is
+# unknown it spends a retry, and with max_retries 0 every preemption does.
+_gym_reader_max_retries={max_retries}
+_gym_continue_uncharged() {{
+    local _then
+    (( {max_retries} > 0 )) || return 1
+    _then=$(head -n 1 "$OUTPUT_DIR/{results_at_start_name}.$1" 2>/dev/null) || return 1
+    [[ "$_then" =~ ^[0-9]{{1,15}}$ ]] || return 1
+    _gym_count_results
+    [[ -n "$_gym_results_now" ]] && (( _gym_results_now > 10#$_then )) || return 1
+    _gym_uncharged=1
+    # The installed reader counts every preemption as a retry, so its cap leaves room for this one.
+    _gym_reader_max_retries=$(({max_retries} + 1))
+    echo "Job $1 was preempted after it saved $((_gym_results_now - 10#$_then)) result(s)."
+}}
 _gym_reconcile_requeue() {{
-    local _ids _waited=0 _output _total _reason _old _pending _id _deps _cwd _claim _claimed _out _queued
+    local _ids _waited=0 _output _total _reason _old _pending _id _deps _cwd _claim _claimed _out _queued _preempted
     _ids=$(paste -sd, "$OUTPUT_DIR/{job_chain_name}" 2>/dev/null) || _ids=""
     [[ "$_ids" =~ ^[0-9]+(,[0-9]+)*$ ]] || _gym_requeue_stop "the recorded chain is unreadable"
     _gym_requeue_poll() {{
@@ -360,6 +405,8 @@ _gym_reconcile_requeue() {{
         _waited=$((_waited + {requeue_settle_poll_s}))
         _gym_requeue_poll
     done
+    _preempted=$(_gym_preempted_job "$_ids" "$_gym_requeue_rows")
+    [[ -z "$_preempted" ]] || _gym_continue_uncharged "$_preempted" || true
     # The installed reader decides as a recovery would, on the saved rows and the reconciled budget.
     _prev_state={requeue_reconcile_state}
     _gym_exit_code=""
@@ -397,7 +444,7 @@ _gym_reconcile_requeue() {{
         _gym_requeue_unlock "cannot preserve the accounted walltime"
     echo "{requeue_reconciled_note}" > "$_incomplete_file" || _gym_requeue_unlock "cannot record the reconciled accounting"
     _queued=""
-    if _out=$({resubmit_env}=1 {keep_budget_env}=1 sbatch "$_this_script" 2>&1); then
+    if _out=$({resubmit_env}=1 {keep_budget_env}=1 {uncharged_env}="${{_gym_uncharged:-}}" sbatch "$_this_script" 2>&1); then
         _queued="${{_out##* }}"
     fi
     if [[ "$_queued" =~ ^[0-9]+$ ]]; then
@@ -639,7 +686,8 @@ fi
 # are read once and unset, so the follow-up queued below (which inherits this environment) is an ordinary hop.
 _gym_resubmit="${{{resubmit_env}:-}}"
 _gym_keep_budget="${{{keep_budget_env}:-}}"
-unset {resubmit_env} {keep_budget_env}
+_gym_uncharged="${{{uncharged_env}:-}}"
+unset {resubmit_env} {keep_budget_env} {uncharged_env}
 
 {bounded_budget_marker}
 {scheduler_cause_marker}
@@ -699,8 +747,11 @@ if [[ "$_prev_slurm_job_id" != "" ]]; then
         TIMEOUT)
             # Scheduler allocation timeout continues the planned segments. This is not a model timeout.
             ;;
-        PREEMPTED|NODE_FAIL|BOOT_FAIL)
-            # The scheduler names the infrastructure cause: the node was taken, died, or never booted.
+        PREEMPTED)
+            # Decided below: whether it spends a retry depends on the saved results.
+            ;;
+        NODE_FAIL|BOOT_FAIL)
+            # The scheduler names the infrastructure cause: the node died or never booted.
             _gym_needs_retry=1 ;;
         FAILED|OUT_OF_MEMORY|DEADLINE)
             # These states do not establish a retryable infrastructure cause. A FAILED exit code can come
@@ -774,13 +825,18 @@ if [[ "$_prev_slurm_job_id" != "" ]]; then
     fi
 elif [[ "$_gym_resubmit" == 1 && "$_gym_keep_budget" == 1 ]]; then
     # Recovery is another allocation, not a fresh allowance. A plain manual resubmit reset above is explicit.
-    _gym_needs_retry=1
+    [[ "$_gym_uncharged" == 1 ]] || _gym_needs_retry=1
 fi
 
 if [[ "$_gym_needs_retry" == 1 && $_retries -ge $_gym_max_retries ]]; then
     _gym_stop_incomplete "Infra retry limit ($_gym_max_retries) reached. Stopping."
 fi
 {max_walltime_check}
+# Counting the results can take as long as its bound, so the stops above, which need no count, come first.
+if [[ "$_prev_state" == PREEMPTED ]] && ! _gym_continue_uncharged "$_prev_slurm_job_id"; then
+    _gym_needs_retry=1
+    (( _retries < _gym_max_retries )) || _gym_stop_incomplete "Infra retry limit ($_gym_max_retries) reached. Stopping."
+fi
 if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/artifacts/rollouts_manifest.json" ) ]]; then
     if [[ "$_prev_state" == FAILED || "$_prev_state" == TIMEOUT || "$_prev_state" == PREEMPTED || "$_prev_state" == NODE_FAIL || "$_prev_state" == BOOT_FAIL ]]; then
         _gym_exit_code=$(sacct -X -P -n -j "$_prev_slurm_job_id" --format=ExitCode) || \
@@ -830,7 +886,7 @@ if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/ar
         _gym_admission_reason=${{_gym_admission_reason#{continuation_reason_prefix}}}
         case "$_gym_admission" in
             __GYM_CONTINUATION:segment|__GYM_CONTINUATION:retry)
-                [[ "$_gym_admission" == __GYM_CONTINUATION:retry ]] && _gym_needs_retry=1 || _gym_needs_retry=0
+                [[ "$_gym_admission" == __GYM_CONTINUATION:retry && "$_gym_uncharged" != 1 ]] && _gym_needs_retry=1 || _gym_needs_retry=0
                 [[ -z "$_gym_admission_reason" ]] || echo "Saved recovery evidence: $_gym_admission_reason" ;;
             # The installed reader could not run: no verdict on the saved artifacts, which an inspection reads again.
             __GYM_CONTINUATION:unknown)
@@ -843,14 +899,10 @@ if [[ -n "$_gym_stop_reason" || ( -n "$_prev_slurm_job_id" && -e "$OUTPUT_DIR/ar
 fi
 # The rows the Store counts as progress (RolloutStore.record_outcome): every saved result, and every recorded failure
 # but an interruption (kill_shaped, not sent, refused at admission) that is neither terminal nor an omission. Only
-# newline-terminated lines count: the Store drops a cut tail and terminates a whole one, so the count never shrinks.
+# newline-terminated lines count, as in _gym_count_results.
 _gym_progress_rows() {{
-    local _results="$OUTPUT_DIR/artifacts/rollouts.jsonl" _failures="$OUTPUT_DIR/artifacts/rollouts_failures.jsonl"
-    local _rows=0 _lines
-    if [[ -e "$_results" ]]; then
-        _lines=$(wc -l < "$_results") || return 1
-        _rows=$((_rows + _lines))
-    fi
+    local _failures="$OUTPUT_DIR/artifacts/rollouts_failures.jsonl" _rows="$_gym_results_now" _lines
+    [[ -n "$_rows" ]] || return 1
     if [[ -e "$_failures" ]]; then
         _lines=$(wc -l < "$_failures") || return 1
         _lines=$(head -n "$_lines" "$_failures" | awk -v q='"' '
@@ -863,6 +915,7 @@ _gym_progress_rows() {{
     fi
     echo "$_rows"
 }}
+_gym_count_results
 # A resumed segment that timed out without saving a rollout spent its walltime on setup (or on one rollout longer
 # than what was left): the next segment would do the same. The previous segment recorded the Store's progress rows
 # when it started; only an unchanged count stops, and a missing or unreadable record continues. Nothing here depends
@@ -881,6 +934,8 @@ fi
 if [[ -n "$_prev_slurm_job_id" || "$_gym_resubmit" == 1 ]] && _gym_rows_now=$(_gym_progress_rows); then
     echo "$_gym_rows_now" > "$OUTPUT_DIR/{rows_at_start_name}.$SLURM_JOB_ID" || true
 fi
+# Every job records the results it starts with, for _gym_continue_uncharged.
+echo "$_gym_results_now" > "$OUTPUT_DIR/{results_at_start_name}.$SLURM_JOB_ID" || true
 # The infrastructure ended the follow-up this sentinel replaces, so the takeover is an infra retry: dying
 # follow-ups spend the chain's retry budget and stop at its cap instead of continuing without end.
 [[ -z "$_gym_sentinel_takeover" ]] || _gym_needs_retry=1
@@ -895,6 +950,8 @@ if [[ "$_gym_needs_retry" == 1 ]]; then
         : > "$OUTPUT_DIR/{fresh_restart_marker_name}.$SLURM_JOB_ID" || _gym_stop_incomplete "Cannot record the fresh restart."
     fi
     echo "Infra retry $_retries/$_gym_max_retries..."
+elif [[ "$_gym_uncharged" == 1 ]]; then
+    echo "The preempted job saved results, so this one spends no infra retry ($_retries of $_gym_max_retries used)."
 fi
 
 # This job continues the run, so an earlier stop no longer describes it: its provisional line replaced that stop when
@@ -1157,6 +1214,7 @@ def render_resume_prologue(
         incomplete_marker_name=INCOMPLETE_MARKER_NAME,
         resubmit_env=RESUBMIT_ENV,
         keep_budget_env=KEEP_BUDGET_ENV,
+        uncharged_env=UNCHARGED_ENV,
         max_retries=resume.max_retries,
         bounded_budget_marker=BOUNDED_BUDGET_MARKER,
         scheduler_cause_marker=SCHEDULER_CAUSE_MARKER,
@@ -1191,6 +1249,8 @@ def render_resume_prologue(
         accounted_walltime_prefix=ACCOUNTED_WALLTIME_PREFIX,
         pre_inventory_reason=PRE_INVENTORY_REASON,
         rows_at_start_name=ROWS_AT_START_NAME,
+        results_at_start_name=RESULTS_AT_START_NAME,
+        saved_results_read_bound_s=SAVED_RESULTS_READ_BOUND_S,
         no_progress_segment_reason=NO_PROGRESS_SEGMENT_REASON,
         # The job dir is <output_path>/<gym_job_id>/<benchmark>: the command names both from the directory it runs in.
         server_start_failed=SERVER_START_FAILED,
