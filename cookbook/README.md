@@ -48,5 +48,44 @@ No recipes yet.
   - `## Cost and budget` (optional): model calls, time, and spend for one run.
   - `## Check the result`: the output a successful run prints or writes, and where to find it.
   - `## Adapt it`: what to change to make it yours, and how to check the change.
-- A recipe that is not a task folder or dataset needs a `test_recipe.py` beside its README; the Cookbook recipes workflow runs it.
+- A recipe that is not a task folder or dataset needs a `test_recipe.py` beside its README; see [Test a recipe](#test-a-recipe).
 - Run `pytest tests/unit_tests/test_cookbook.py`, which checks what every recipe needs, including this outline and the group folders.
+
+## Test a recipe
+
+A recipe needs no CI of its own. The Cookbook recipes workflow (`.github/workflows/cookbook.yml`) finds every recipe and runs it on a pull request that changes the cookbook or the code recipes run on, and once a night on `main`.
+
+- A task folder or dataset needs nothing more: the workflow plays its reference solutions with `gym dataset validate <recipe> --sandbox docker`, and each must score 1.
+- Any other recipe is run by its `test_recipe.py`, which the workflow runs with `pytest` from the repository root.
+- Write `test_recipe.py` to run the commands in the README's `## Run` section and assert the result `## Check the result` shows: an exit code, a file, or a metric.
+
+  ```python
+  import subprocess
+  from pathlib import Path
+
+  RECIPE = Path(__file__).parent
+
+
+  def test_recipe(tmp_path: Path) -> None:
+      result = subprocess.run(
+          ["bash", str(RECIPE / "run.sh"), str(tmp_path)], capture_output=True, text=True, timeout=120
+      )
+      assert result.returncode == 0, result.stderr
+      assert (tmp_path / "metrics.json").is_file()
+  ```
+
+- The workflow runs on a CPU runner with Docker, so the test must pass there.
+- A recipe that calls a hosted model reads `NVIDIA_INFERENCE_KEY` and `NVIDIA_INFERENCE_URL`. Only the nightly run sets them; a pull request run has neither, so skip the test when the key is unset. Use `pytestmark`, as below: a file that skips at import time collects no tests, and the workflow counts that as a failure:
+
+  ```python
+  import os
+
+  import pytest
+
+  pytestmark = pytest.mark.skipif(not os.environ.get("NVIDIA_INFERENCE_KEY"), reason="needs a hosted-model key")
+  ```
+
+- Keep it short: each recipe test has a 5-minute limit, all recipe tests share a 10-minute limit, and all task recipes a 30-minute limit.
+- Before you push, run what the workflow runs: `pytest cookbook/<group>/<name>/test_recipe.py`, or `gym dataset validate cookbook/<group>/<name> --sandbox docker` for a task folder.
+- The cookbook checks do not block a merge, and their names say so: `Detect cookbook changes (non-blocking)`, `Validate recipe solutions (non-blocking)`, and `Cookbook gate (non-blocking)`, which sums up the other two.
+- A failed nightly or manual run on `main` or a release branch notifies the Gym alerts channel; a pull request shows its own failed check.

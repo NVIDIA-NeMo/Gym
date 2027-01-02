@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Runs every cookbook recipe's reference solutions in Docker sandboxes (tier 1 of the cookbook's CI).
+# Runs every cookbook recipe's reference solutions in Docker sandboxes (tier 1 of the cookbook's CI) and every
+# recipe's test_recipe.py. Its checks are non-blocking; a failed scheduled or manual run on main or a release branch
+# notifies the Gym alerts channel.
 # The recipe contract checks that need no sandbox run with the unit tests (tests/unit_tests/test_cookbook.py).
 
 name: Cookbook recipes
@@ -16,6 +18,12 @@ on:
   schedule:
     - cron: "0 6 * * *"
   workflow_dispatch:
+    inputs:
+      send_notification:
+        description: Send a Slack notification to the Gym alerts channel on failure
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -26,7 +34,7 @@ defaults:
 
 jobs:
   changes:
-    name: Detect cookbook changes
+    name: Detect cookbook changes (non-blocking)
     runs-on: ubuntu-latest
     outputs:
       relevant: ${{ steps.diff.outputs.relevant }}
@@ -70,11 +78,13 @@ jobs:
           fi
 
   validate:
-    name: Validate recipe solutions
+    name: Validate recipe solutions (non-blocking)
     needs: [changes]
     if: needs.changes.outputs.relevant == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Longer than the step timeouts below added together, so a step that hangs ends as a failed step, not a
+    # cancelled job.
+    timeout-minutes: 60
     steps:
       # Later steps run pull-request code (setup, recipe tests, gym servers), so no token stays on disk.
       - name: Checkout repository
@@ -91,6 +101,7 @@ jobs:
             uv-${{ runner.os }}-
 
       - name: Install Gym
+        timeout-minutes: 10
         run: |
           source scripts/ci/setup_dev.sh
           uv sync --extra dev
@@ -98,13 +109,16 @@ jobs:
           dirname "$(command -v uv)" >> "$GITHUB_PATH"
 
       - name: Recipe contract
+        timeout-minutes: 5
         run: |
           source .venv/bin/activate
           pytest tests/unit_tests/test_cookbook.py
 
       # Each solution must score 1. Input comes from /dev/null and output is not piped, so a server process
-      # that outlives the command cannot hold the step open.
+      # that outlives the command cannot hold the step open. The step timeout fails the job and names this step
+      # when a recipe hangs.
       - name: Play reference solutions
+        timeout-minutes: 30
         run: |
           source .venv/bin/activate
           failed=()
@@ -121,14 +135,31 @@ jobs:
 
       # A recipe that is not a task folder or dataset ships a test_recipe.py, which the recipe contract requires.
       - name: Run recipe tests
+        timeout-minutes: 10
+        env:
+          # Only the nightly run gets the hosted-model key. A pull-request run executes pull-request code, so it
+          # gets none, and a recipe test that calls a hosted model skips there.
+          NVIDIA_INFERENCE_KEY: ${{ github.event_name == 'schedule' && secrets.NVIDIA_INFERENCE_KEY || '' }}
+          NVIDIA_INFERENCE_URL: ${{ github.event_name == 'schedule' && secrets.NVIDIA_INFERENCE_URL || '' }}
         run: |
           source .venv/bin/activate
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" && -z "$NVIDIA_INFERENCE_KEY" ]]; then
+            echo "::warning::NVIDIA_INFERENCE_KEY is not set on this nightly run, so hosted-model recipe tests skip."
+          fi
           shopt -s nullglob
           tests=(cookbook/*/*/test_recipe.py)
-          if (( ${#tests[@]} )); then
-            pytest "${tests[@]}"
-          else
+          if (( ! ${#tests[@]} )); then
             echo "No recipe has a test_recipe.py."
+          fi
+          # One pytest run per file: the files share a name, which a single run refuses to import twice. Each
+          # run has its own limit, so one slow recipe is named and the rest still run.
+          failed=()
+          for test in "${tests[@]}"; do
+            timeout 5m pytest "$test" || failed+=("$test")
+          done
+          if (( ${#failed[@]} )); then
+            printf '::error::Recipe tests failed: %s\n' "${failed[*]}"
+            exit 1
           fi
 
       - name: Upload validation results
@@ -138,3 +169,57 @@ jobs:
           name: cookbook-validation-${{ github.run_id }}-${{ github.run_attempt }}
           path: results/harbor/validation/
           if-no-files-found: ignore
+
+  # One check that sums up the cookbook run. It stays out of Nemo_CICD_Test, so a failure never blocks a merge.
+  cookbook-gate:
+    name: Cookbook gate (non-blocking)
+    needs: [changes, validate]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      # validate is skipped when a pull request touches nothing the recipes run on.
+      - name: Check the cookbook jobs
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          VALIDATE: ${{ needs.validate.result }}
+        run: |
+          if [[ "$CHANGES" == "success" && ( "$VALIDATE" == "success" || "$VALIDATE" == "skipped" ) ]]; then
+            echo "Cookbook recipes passed or did not need to run."
+          else
+            echo "::error::Cookbook recipes did not pass (changes: $CHANGES, validate: $VALIDATE). This check does not block a merge."
+            exit 1
+          fi
+
+  # A pull request shows its own failed check; only a scheduled or manual run needs the alert.
+  notify-failure:
+    name: Notify recipe failure
+    runs-on: ubuntu-latest
+    needs: [changes, validate, cookbook-gate]
+    environment: main
+    permissions: {}
+    if: >-
+      ${{
+        always() && !cancelled() && failure() &&
+        (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+        (github.event_name != 'workflow_dispatch' || inputs.send_notification)
+      }}
+    steps:
+      # Dispatches on feature branches must not alert the shared channel.
+      - name: Check ref is main or a release branch
+        id: ref_check
+        shell: bash
+        env:
+          REF: ${{ github.ref_name }}
+        run: |
+          if [[ "$REF" == "main" || "$REF" =~ ^r[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Notify Gym alerts channel
+        if: steps.ref_check.outputs.allowed == 'true'
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@60ab30e64eef6e68648a3c6c31c7521ac686420b
+        with:
+          needs-json: ${{ toJSON(needs) }}
+          webhook: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}
