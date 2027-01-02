@@ -74,6 +74,23 @@ class TestParseJudgement:
         # Mirror Skills' is_correct_judgement that anchors on the last line.
         assert parse_judgement("Judgement: NO\n... actually Judgement: YES") == "YES"
 
+    @mark.parametrize(
+        "text,verdict",
+        [
+            ("Judgement: **YES**", "YES"),
+            ("**Judgement:** YES", "YES"),
+            ("**Judgement: NO**", "NO"),
+            ("*Judgement*: _yes_", "YES"),
+            ("Judgement: `NO`", "NO"),
+        ],
+    )
+    def test_markdown_marks_ignored(self, text: str, verdict: str) -> None:
+        assert parse_judgement("Reasoning\n" + text) == verdict
+
+    def test_final_bold_verdict_overrides_earlier_plain_one(self) -> None:
+        text = "At first glance, Judgement: YES. But the sign is wrong.\nJudgement: **NO**"
+        assert parse_judgement(text) == "NO"
+
     def test_no_marker(self) -> None:
         assert parse_judgement("This response has no verdict marker") is None
 
