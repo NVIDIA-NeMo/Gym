@@ -1,0 +1,54 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: litmus_agent
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-verifier
+domain: knowledge
+description: Molecular-property and ADME questions, answered directly. Given a molecule
+  as SMILES, the model computes or predicts a property and earns 1 when the value
+  it reports in the requested format matches the expected answer under the row's rule
+  (exact, within a tolerance, or boolean). Trains on the train split of Nemotron-RL-litmus-bench-v0.2,
+  whose held-out split is the litmus-bench benchmark.
+modality:
+- text
+licensing: CC-BY-SA-4.0 AND LicenseRef-OpenMDW-1.1
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- OliviaViessmann
+capabilities:
+- knowledge
+- knowledge/expert_knowledge
+- knowledge/procedural_knowledge
+- reasoning
+- reasoning/quantitative_reasoning
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+domains:
+- chemistry
+- medicine
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+prompt_source: prepared
+resources_server: litmus_agent
+agent_server: simple_agent
+datasets:
+- name: train
+  type: train
+  jsonl_fpath: resources_servers/litmus_agent/data/litmus-bench/train.jsonl
+  num_repeats: 1
+- name: example
+  type: example
+  jsonl_fpath: resources_servers/litmus_agent/data/example.jsonl
+  num_repeats: 1
+model_server: policy_model
+lifecycle: active

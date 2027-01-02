@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: math_advanced_calculations
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-verifier
+domain: agent
+description: Tool use against altered calculators. The model evaluates expressions
+  with deliberately changed arithmetic tools and earns 1 when every expected value
+  appears among its tool outputs; trains on Nemotron-RL-math-advanced_calculations.
+modality:
+- text
+licensing: Apache-2.0
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- bxyu-nvidia
+- banghuaz-nvidia
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/tool_calling
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/env_feedback_interpretation
+- instruction_and_format_following
+- instruction_and_format_following/instruction_following
+- reasoning
+- reasoning/quantitative_reasoning
+domains:
+- mathematics
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+prompt_source: prepared
+resources_server: math_advanced_calculations
+agent_server: simple_agent
+datasets:
+- name: train
+  type: train
+  jsonl_fpath: resources_servers/math_advanced_calculations/data/train.jsonl
+  num_repeats: 1
+- name: example
+  type: example
+  jsonl_fpath: resources_servers/math_advanced_calculations/data/example.jsonl
+  num_repeats: 1
+model_server: policy_model
+lifecycle: active

@@ -1,0 +1,54 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: xlam_fc
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-verifier
+domain: agent
+description: Function calling. The model answers a request by calling APIs from the
+  row's tool list and earns 1 only when its calls match the expected calls by name
+  and expected arguments, with no extra calls; trains and validates on splits of Salesforce
+  xlam-function-calling-60k.
+modality:
+- text
+licensing: Apache-2.0
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- cmunley1
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/tool_calling
+- tool_and_computer_use/parallel_tool_calling
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+domains:
+- general
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+prompt_source: prepared
+resources_server: xlam_fc
+agent_server: simple_agent
+datasets:
+- name: example
+  type: example
+  jsonl_fpath: resources_servers/xlam_fc/data/example.jsonl
+  num_repeats: 1
+- name: train
+  type: train
+  jsonl_fpath: resources_servers/xlam_fc/data/train.jsonl
+  num_repeats: 1
+- name: valid
+  type: validation
+  jsonl_fpath: resources_servers/xlam_fc/data/valid.jsonl
+  num_repeats: 1
+model_server: policy_model
+lifecycle: active

@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: swerl_gen
+version: 0.1.0
+experimental: true
+kind: environment
+integration_profile: custom-gym-verifier
+domain: coding
+description: SWE patch and reproduction-test generation. The model's SEARCH/REPLACE
+  fix or reproduction test runs in a local Singularity SWE-bench image; a full fix
+  earns 1 and a partial fix 0.2, and a test that fails before the gold patch and passes
+  after it earns 1.
+modality:
+- text
+licensing: Apache-2.0
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- atefehsz
+capabilities:
+- coding
+- coding/code_editing
+- coding/debugging_and_testing
+- coding/repository_coding
+- coding/code_understanding
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+domains:
+- computer_science
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+prompt_source: prepared
+resources_server: swerl_gen
+agent_server: simple_agent
+datasets:
+- name: train
+  type: train
+  jsonl_fpath: resources_servers/swerl_gen/data/train.jsonl
+  num_repeats: 1
+- name: validation
+  type: validation
+  jsonl_fpath: resources_servers/swerl_gen/data/validation.jsonl
+  num_repeats: 1
+- name: example
+  type: example
+  jsonl_fpath: resources_servers/swerl_gen/data/example.jsonl
+  num_repeats: 1
+model_server: policy_model
+lifecycle: active
