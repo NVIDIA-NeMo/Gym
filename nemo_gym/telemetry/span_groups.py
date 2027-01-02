@@ -124,6 +124,7 @@ class GymSpanGroup:
         "default": frozenset([JOB, STARTUP]) | CROSS_PROCESS_SPINE,
         # ``per_rollout`` omits the run-level ``job`` and ``startup`` spans; trace shape does not depend on it.
         "per_rollout": frozenset([VERIFY, AGENT, MODEL_CALL]) | CROSS_PROCESS_SPINE,
+        "diagnostics": frozenset([JOB, STARTUP, VERIFY, AGENT, MODEL_CALL, SANDBOX]) | CROSS_PROCESS_SPINE,
     }
 
     @classmethod

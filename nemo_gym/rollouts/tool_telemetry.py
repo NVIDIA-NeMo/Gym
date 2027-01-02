@@ -53,13 +53,58 @@ def record_tool_telemetry(result: Mapping[str, Any], dispatch_span_context: Opti
                 status=tool.status,
                 durations={timing.boundary: timing.duration_ms for timing in tool.timings},
             )
-        if dispatch_span_context is not None and tools:
-            _emit_tool_spans(tools, dispatch_span_context)
+        if dispatch_span_context is not None:
+            trajectory = result.get(NG_TRAJECTORY_KEY) or {}
+            rollout_id = trajectory.get("capture_key") or trajectory.get("rollout_id")
+            if tools:
+                _emit_tool_spans(tools, dispatch_span_context, rollout_id=rollout_id)
+            if trajectory.get("model_calls"):
+                _emit_model_spans(trajectory, dispatch_span_context, rollout_id=rollout_id)
     except Exception:
         logger.debug("Could not record tool telemetry.", exc_info=True)
 
 
-def _emit_tool_spans(tools: list[TrajectoryToolCall], dispatch_span_context: "SpanContext") -> None:
+def _emit_model_spans(trajectory: Mapping[str, Any], parent: "SpanContext", *, rollout_id: str | None) -> None:
+    """Report captured request endpoints and upstream accounting even after the HTTP handler returned."""
+    from opentelemetry import trace as otel_trace
+    from opentelemetry.trace import NonRecordingSpan, set_span_in_context
+
+    from nemo_gym.telemetry._fallbacks import is_span_group_enabled, safe_set_span_attributes
+    from nemo_gym.telemetry.span_groups import GymSpanGroup
+
+    if not is_span_group_enabled(GymSpanGroup.MODEL_CALL):
+        return
+    tracer = otel_trace.get_tracer(__name__)
+    context = set_span_in_context(NonRecordingSpan(parent))
+    for call in trajectory["model_calls"]:
+        start, end = call.get("started_at"), call.get("completed_at")
+        if start is None or end is None or end < start:
+            continue
+        metadata = call.get("response_metadata") or {}
+        usage = call.get("token_stats") or {}
+        attempts = [op["http_attempts"] for op in metadata.get("model_operations") or [] if op.get("http_attempts")]
+        attributes = {
+            "nemo.gym.rollout.id": rollout_id,
+            "nemo.gym.model.call_id": call.get("model_call_id"),
+            "nemo.gym.model.agent_instance": call.get("agent_instance"),
+            "nemo.gym.model.duration_ms": call.get("duration_ms")
+            if call.get("duration_ms") is not None
+            else (end - start) * 1000,
+            "nemo.gym.model.ttft_ms": metadata.get("latency_ttft_ms"),
+            "http.response.status_code": metadata.get("status_code"),
+            "nemo.gym.model.upstream_status_code": metadata.get("upstream_status_code"),
+            "nemo.gym.model.retries_total": sum(count - 1 for count in attempts) if attempts else None,
+            "gen_ai.usage.input_tokens": usage.get("prompt_tokens"),
+            "gen_ai.usage.output_tokens": usage.get("completion_tokens"),
+        }
+        span = tracer.start_span("gym.model.capture", context=context, start_time=int(start * 1e9))
+        safe_set_span_attributes(span, {key: value for key, value in attributes.items() if value is not None})
+        span.end(end_time=int(end * 1e9))
+
+
+def _emit_tool_spans(
+    tools: list[TrajectoryToolCall], dispatch_span_context: "SpanContext", *, rollout_id: str | None
+) -> None:
     from opentelemetry import trace as otel_trace
     from opentelemetry.trace import NonRecordingSpan, set_span_in_context
 
@@ -81,7 +126,14 @@ def _emit_tool_spans(tools: list[TrajectoryToolCall], dispatch_span_context: "Sp
             context=set_span_in_context(NonRecordingSpan(parent)),
             start_time=int(timing.started_at * 1e9),
         )
-        safe_set_span_attributes(span, tool_span_attributes(tool, timing))
+        attributes = tool_span_attributes(tool, timing)
+        if rollout_id:
+            attributes["nemo.gym.rollout.id"] = rollout_id
+        if timing.duration_ms is not None:
+            attributes["nemo.gym.tool.duration_ms"] = timing.duration_ms
+        if tool.failure_id:
+            attributes["nemo.gym.tool.failure_id"] = tool.failure_id
+        safe_set_span_attributes(span, attributes)
         span.end(end_time=int(timing.completed_at * 1e9))
         return span.get_span_context()
 

@@ -143,6 +143,8 @@ class _FakeConnection(LocalConnection):
         self.commands = []
 
     def run(self, commands):
+        if "__GYM_MISSING_COLLECTOR" in commands[0]:
+            return super().run(commands)
         self.commands.append(commands)
         return self._replies.pop(0)
 
@@ -152,6 +154,26 @@ def _install(monkeypatch, conn):
     monkeypatch.setattr(slurm_judge_job, "get_connection", lambda hostname: conn)
     monkeypatch.setattr(slurm_executor, "get_connection", lambda hostname: conn)
     monkeypatch.setattr(slurm_executor, "_validate_mounts", lambda config, connection: None)
+
+
+def test_local_export_checks_the_collector_before_submitting(tmp_path, monkeypatch):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    config = _submit_config(tmp_path, ["bench_a"])
+    config.otel.enabled = True
+    config.otel.remote_export = False
+    config.otel.gym_telemetry = False
+    config.otel.binary = str(tmp_path / "missing collector")
+
+    with pytest.raises(ValueError, match=r"otel\.binary.*missing collector"):
+        SlurmExecutor().run(config)
+    assert not conn.commands
+    assert not Path(config.job.output_path).exists()
+
+    config.otel.container = "collector:latest"
+    record = SlurmExecutor().run(config)
+    assert record.benchmarks[0].job_id == "111"
 
 
 def test_run_returns_a_record_naming_every_benchmark(tmp_path, monkeypatch):
@@ -534,6 +556,7 @@ def test_submission_environment_matches_actual_exports(tmp_path, monkeypatch, en
         monkeypatch.delenv("TEST_TELEMETRY_KEY", raising=False)
     config = _submit_config(tmp_path, ["bench_a"])
     config.compute["hsg"].forward_env = ["FORWARDED_KEY"]
+    config.otel.binary = "/bin/true"
     config.otel.enabled = enabled
     config.otel.remote_export = remote
     config.otel.token_env = "TEST_TELEMETRY_KEY"
@@ -607,6 +630,7 @@ def test_the_manifest_names_the_directories_each_benchmark_writes(tmp_path, monk
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     config = _config_with_a_service(tmp_path, ["bench_a"])
     config.job.export = {"evalrdl": {}}
+    config.otel.binary = "/bin/true"
     config.otel.enabled, config.otel.remote_export, config.otel.gym_telemetry = True, False, False
 
     record = SlurmExecutor().run(config)

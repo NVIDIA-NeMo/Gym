@@ -32,6 +32,7 @@ from nemo_gym.agents.base_responses_api_agent import (
 )
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import ModelServerRef
+from nemo_gym.core.episode_context import current_rollout_id
 from nemo_gym.core.model_call_sampling import ModelCallSampling, encode_model_sampling
 from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.server_runtime.base_resources_server import AggregateMetricsRequest, BaseRunRequest
@@ -208,6 +209,7 @@ class TestModelSampling:
         class _Agent(SimpleResponsesAPIAgent):
             async def responses(self, request: Request, body: dict = Body()) -> dict:
                 seen["responses"] = {
+                    "rollout_id": current_rollout_id(),
                     "model_path": self.url_path_for_request("/v1/responses", request),
                     "model_url": self.resolve_model_base_url("policy_model"),
                 }
@@ -291,6 +293,7 @@ class TestModelSampling:
 
         assert response.status_code == 200, response.text
         assert seen["responses"] == {
+            "rollout_id": "3-1",
             "model_path": f"/ng-rollout/3-1{capture}/ng-sampling/{self.SEGMENT}/v1/responses",
             "model_url": f"http://model-host:8000/ng-sampling/{self.SEGMENT}/v1",
         }

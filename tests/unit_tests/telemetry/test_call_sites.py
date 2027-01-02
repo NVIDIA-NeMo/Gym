@@ -26,25 +26,13 @@ pytestmark = requires_lens
 
 
 @pytest.fixture
-def recorded_spans(monkeypatch):
-    """Capture spans without installing a global provider."""
-    from nemo.lens.state import set_enabled_span_groups
-    from opentelemetry.sdk.trace import TracerProvider
+def recorded_spans(span_provider):
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
     exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    tracer = provider.get_tracer("test")
-
-    import nemo.lens.helpers as lens_helpers
-
-    monkeypatch.setattr(lens_helpers, "get_tracer", lambda *a, **k: tracer)
-    monkeypatch.setattr("opentelemetry.trace.get_tracer", lambda *a, **k: tracer)
-    set_enabled_span_groups(GymSpanGroup.resolve("all"))
-    yield exporter.get_finished_spans
-    set_enabled_span_groups(frozenset())
+    span_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return exporter.get_finished_spans
 
 
 @pytest.fixture
@@ -108,6 +96,88 @@ def started_sandbox():
     return build
 
 
+async def test_hosted_diagnostics_join_each_rollout_without_remote_export(
+    monkeypatch, tmp_path, span_provider, started_sandbox, rollout_attributes_registered
+):
+    """Exercise the producers with the SDK writing JSONL in place of the Slurm collector."""
+    import json
+    import socket
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    import yaml
+    from nemo.lens.state import set_enabled_span_groups
+    from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor
+
+    from nemo_gym.core.episode_context import rollout_context
+    from nemo_gym.orchestration.api import SubmitConfig
+    from nemo_gym.orchestration.executors.otel import render_collector_config, resolve_token
+    from nemo_gym.rollouts.tool_telemetry import record_tool_telemetry
+
+    monkeypatch.delenv("OTEL_TOKEN", raising=False)
+    connect = Mock(side_effect=AssertionError("unexpected connection"))
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    config = SubmitConfig(
+        services={},
+        compute={"cluster": {"type": "slurm", "account": "test", "hostname": None}},
+        driver={"benchmarks": {"gsm8k": {}}},
+        job={"output_path": str(tmp_path)},
+        otel={"remote_export": False},
+    )
+    assert resolve_token(config) is None
+    doc = yaml.safe_load(render_collector_config(config, "gsm8k", tmp_path, node_local=False))
+    pipelines = doc["service"]["pipelines"]
+    assert "traces" not in pipelines
+    assert pipelines["traces/local"]["exporters"] == ["file/traces"]
+    path = Path(doc["exporters"]["file/traces"]["path"])
+    assert path == tmp_path / "otel" / "traces.jsonl"
+    path.parent.mkdir()
+    set_enabled_span_groups(GymSpanGroup.resolve(config.otel.gym_span_groups))
+    tracer = span_provider.get_tracer("test")
+    agents = ["hermes", "openclaw", "opencode"]
+    with path.open("w") as stream:
+        exporter = ConsoleSpanExporter(out=stream, formatter=lambda span: span.to_json(indent=None) + "\n")
+        span_provider.add_span_processor(SimpleSpanProcessor(exporter))
+        for agent in agents:
+            key = f"run-{agent}"
+            with rollout_context(key), tracer.start_as_current_span("gym.rollout.dispatch") as dispatch:
+                sandbox = started_sandbox()
+                try:
+                    await sandbox.start()
+                    await sandbox.exec("true")
+                finally:
+                    await sandbox.stop()
+            call = {"agent_instance": agent, "model_call_id": "model"}
+            timing = {"boundary": "executor", "timing_source": "test", "started_at": 3, "completed_at": 4}
+            tool = dict(
+                call,
+                invocation_id="session",
+                tool_call_id="call",
+                tool_name="bash",
+                span_id="a",
+                status="completed",
+                timings=[timing],
+            )
+            trajectory = {
+                "schema_version": "2.0",
+                "capture_key": key,
+                "model_calls": [dict(call, started_at=1, completed_at=2)],
+                "tool_calls": [tool],
+            }
+            record_tool_telemetry({"ng_trajectory": trajectory}, dispatch.get_span_context())
+    connect.assert_not_called()
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    traces = set()
+    for agent in agents:
+        spans = {row["name"]: row for row in rows if row["attributes"].get("nemo.gym.rollout.id") == f"run-{agent}"}
+        assert {"gym.sandbox.start", "gym.sandbox.exec", "gym.model.capture", "gym.tool"} <= spans.keys()
+        assert spans["gym.tool"]["attributes"]["nemo.gym.agent.instance"] == agent
+        assert spans["gym.model.capture"]["attributes"]["nemo.gym.model.agent_instance"] == agent
+        (trace_id,) = {span["context"]["trace_id"] for span in spans.values()}
+        traces.add(trace_id)
+    assert len(traces) == len(agents)
+
+
 async def test_sandbox_start_emits_a_span(recorded_spans, started_sandbox):
     await started_sandbox().start()
     spans = recorded_spans()
@@ -115,6 +185,7 @@ async def test_sandbox_start_emits_a_span(recorded_spans, started_sandbox):
     start_span = next(span for span in spans if span.name == "gym.sandbox.start")
     assert start_span.attributes["nemo.gym.sandbox.provider"] == "stub"
     assert start_span.attributes["nemo.gym.sandbox.id"] == "handle-1"
+    assert start_span.attributes["nemo.gym.sandbox.duration_ms"] >= 0
 
 
 async def test_sandbox_exec_emits_a_span_with_the_exit_code(recorded_spans, started_sandbox):
@@ -126,6 +197,7 @@ async def test_sandbox_exec_emits_a_span_with_the_exit_code(recorded_spans, star
     assert exec_span.attributes["nemo.gym.sandbox.return_code"] == 3
     assert exec_span.attributes["nemo.gym.sandbox.provider"] == "stub"
     assert exec_span.attributes["nemo.gym.sandbox.id"] == "handle-1"
+    assert exec_span.attributes["nemo.gym.sandbox.duration_ms"] >= 0
 
 
 async def test_sandbox_stop_emits_a_span_for_the_release(recorded_spans, started_sandbox):
@@ -154,6 +226,7 @@ async def test_sandbox_transfers_emit_spans_with_size_but_no_paths(recorded_span
         assert spans[name].attributes["nemo.gym.sandbox.request.id"] == request_id
         assert spans[name].attributes["nemo.gym.sandbox.id"] == "handle-1"
         assert spans[name].attributes["nemo.gym.sandbox.transfer.size_bytes"] == size
+        assert spans[name].attributes["nemo.gym.sandbox.duration_ms"] >= 0
         assert not any("task-secret-name" in str(value) for value in spans[name].attributes.values())
 
 

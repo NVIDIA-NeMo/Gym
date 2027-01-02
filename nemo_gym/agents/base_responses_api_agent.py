@@ -1023,12 +1023,21 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
             operation="agent.responses",
         )
         app.post("/v1/responses")(traced_responses)
-        # A self-call made with ``url_path_for_run`` lands on a prefixed twin.
-        # ``responses`` recovers the rollout id from the path.
-        # The same handler serves prefixed and unprefixed calls.
+
+        @wraps(traced_responses)
+        async def prefixed_responses(*args: Any, **kwargs: Any) -> NeMoGymResponse:
+            # Session agents receive the path on the request. Carry the same attempt into their sandbox tasks.
+            request = kwargs.get("request")
+            if not isinstance(request, Request):
+                return await traced_responses(*args, **kwargs)
+            with rollout_context(request.path_params["rollout_id"]):
+                return await traced_responses(*args, **kwargs)
+
         # Only the training-tagged twin captures: the caller that built the path decided.
-        app.post(f"/{ROLLOUT_PATH_PREFIX}/{{rollout_id}}/v1/responses")(_without_token_capture(traced_responses))
-        app.post(f"/{ROLLOUT_PATH_PREFIX}/{{rollout_id}}/{TOKEN_CAPTURE_PATH_SEGMENT}/v1/responses")(traced_responses)
+        app.post(f"/{ROLLOUT_PATH_PREFIX}/{{rollout_id}}/v1/responses")(_without_token_capture(prefixed_responses))
+        app.post(f"/{ROLLOUT_PATH_PREFIX}/{{rollout_id}}/{TOKEN_CAPTURE_PATH_SEGMENT}/v1/responses")(
+            prefixed_responses
+        )
 
         # Traced *inside* rollout_context, not outside it. The span reads
         # `current_rollout_id()` when it starts, so wrapping the other way round would
@@ -1156,7 +1165,9 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
                 # Before setup, so a stop that arrives during it reaches this worker's seeding record.
                 self._acquire_rollout_ownership(body.episode_id)
                 try:
-                    record.state = await self._seed_agent_session_state(body.model_copy(deep=True))
+                    # Unlike /responses, session setup has no rollout prefix on its URL.
+                    with rollout_context(body.episode_id.capture_key):
+                        record.state = await self._seed_agent_session_state(body.model_copy(deep=True))
                 except AgentSessionSetupError as error:
                     record.state = error.state
                     self._keep_failed_seed(body.agent_session_id, record)
@@ -1188,9 +1199,10 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
                 # its restore installed the session without a connection to the sandbox the seed names.
                 if not self._rebinds(record, body):
                     raise AgentSessionConflictError("agent_session_id is already bound to another seed request")
-                record.state = await self._rebind_restored_agent_session_state(
-                    record.state, body.model_copy(deep=True)
-                )
+                with rollout_context(body.episode_id.capture_key):
+                    record.state = await self._rebind_restored_agent_session_state(
+                        record.state, body.model_copy(deep=True)
+                    )
                 record.state.request = body.model_copy(deep=True)
                 record.restored = False
             if participant is not None and self.rebinds_tool_accesses and response is not None:
@@ -1251,7 +1263,8 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
                     raise AgentSessionConflictError("Agent session is no longer available")
                 result = AgentCloseSessionResponse(agent_session_id=session_id)
             else:
-                result = await self._close_session_state(session_id, record)
+                with rollout_context(episode_id.capture_key):
+                    result = await self._close_session_state(session_id, record)
             if task.cancelling() > cancellations_at_entry:
                 raise asyncio.CancelledError
             record.state = None

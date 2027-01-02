@@ -464,6 +464,10 @@ async def _instrumented_transfer(
             recording = span is not None and span.is_recording()
             if recording or is_metrics_exporter_active():
                 size_bytes = _file_size(local_path)
+            if recording:
+                safe_set_span_attributes(
+                    span, {"nemo.gym.sandbox.duration_ms": (time.perf_counter() - started) * 1000}
+                )
             if recording and size_bytes is not None:
                 safe_set_span_attributes(span, {"nemo.gym.sandbox.transfer.size_bytes": size_bytes})
         outcome = "ok"
@@ -692,7 +696,13 @@ class AsyncSandbox:
             ) as span:
                 handle = await create()
                 if span is not None:
-                    safe_set_span_attributes(span, {"nemo.gym.sandbox.id": _sandbox_id(handle)})
+                    safe_set_span_attributes(
+                        span,
+                        {
+                            "nemo.gym.sandbox.id": _sandbox_id(handle),
+                            "nemo.gym.sandbox.duration_ms": (time.perf_counter() - started) * 1000,
+                        },
+                    )
             record_sandbox_startup((time.perf_counter() - started) * 1000.0, provider=provider_name)
             record_sandbox_active(1, provider=provider_name)
             self._counted_active = True
@@ -824,6 +834,7 @@ class AsyncSandbox:
                     {
                         "nemo.gym.sandbox.id": _sandbox_id(self._handle),
                         "nemo.gym.sandbox.return_code": result.return_code,
+                        "nemo.gym.sandbox.duration_ms": (time.perf_counter() - started) * 1000,
                         "nemo.gym.sandbox.error_type": result.error_type,
                     },
                 )
