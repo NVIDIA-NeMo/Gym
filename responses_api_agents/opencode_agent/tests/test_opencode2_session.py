@@ -4,6 +4,7 @@
 
 import hashlib
 import json
+import os
 import shlex
 import shutil
 import sqlite3
@@ -698,6 +699,8 @@ def test_the_plugin_registers_its_hooks_and_acts_on_them(tmp_path):
     }
     run = subprocess.run(
         [shutil.which("node"), str(harness), PLUGIN_SOURCE.as_uri(), json.dumps(options)],
+        # The model's shell gets this PATH without the limited rg of OpenCode's own searches.
+        env=os.environ | {"PATH": "/session/limited-ripgrep:/tools:/bin"},
         capture_output=True,
         text=True,
         timeout=60,
@@ -713,7 +716,7 @@ def test_the_plugin_registers_its_hooks_and_acts_on_them(tmp_path):
         "subscribed",
     ]
     assert result["subscribed"] == ["session.step.started", "session.step.failed"]
-    assert result["shellEnv"] == {**environment, "PATH": "/bin"}
+    assert result["shellEnv"] == {**environment, "PATH": "/tools:/bin"}
     # Only tools offered outside Code Mode remain: OpenCode's own tools and the MCP grants.
     assert result["tools"] == ["shell", "weather_forecast"]
     assert result["sampled"] == [{"maxOutputTokens": 9, "temperature": 0.25, "topP": 0.5}] * 2

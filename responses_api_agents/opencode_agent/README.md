@@ -185,6 +185,18 @@ apt-get or apk as root and fails if `rg` is still missing, unless
 needs GitHub access from the sandbox. Cached matching OpenCode runtimes need no
 runtime download. A pinned binary is never downloaded. Task dependencies are preserved.
 
+OpenCode waits for `rg` without a limit, so one search of a huge or stuck mount could use up
+the rollout. In a sandbox session, `search_timeout_seconds` stops each grep or glob search
+after that time. It is off by default, because it can change a benchmark's results. 120 is
+the default limit of OpenCode's shell tool. The model then reads "Search stopped after 120
+seconds without finishing. Search a smaller directory." as the tool's error and goes on. The
+observations record such a call with status `timeout` and error type `tool_timeout`, so
+stopped searches can be counted. The limit works by putting a script named `rg` first on the
+`PATH` of the OpenCode process. That script runs the sandbox's own `rg`, and the model's
+shell keeps its own `PATH`. The limit does not apply when OpenCode downloads its own `rg`
+(`sandbox_ripgrep_download`), which setup logs.
+Results with and without the limit are not comparable where searches ran longer.
+
 Local and sandbox execution share `runtime.OPENCODE_VERSION` and the model-call
 correlation plugin. The plugin is uploaded into each sandbox when model-call
 observability is enabled. Sessions disable automatic updates and models.dev fetches.

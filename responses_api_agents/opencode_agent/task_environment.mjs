@@ -12,6 +12,10 @@ export const TaskEnvironment = async () => {
       throw new Error(`Invalid task directory: ${key}`);
     }
   }
+  // The limited rg is for OpenCode's own grep and glob tools; the model's shell keeps the sandbox's rg.
+  const path = (process.env.PATH ?? "").split(":");
+  const taskPath = path.filter((directory) => !directory.endsWith("/limited-ripgrep"));
+  if (taskPath.length < path.length) env.PATH = taskPath.join(":");
   const hooks = {
     "shell.env": async (_input, output) => {
       Object.assign(output.env, env);

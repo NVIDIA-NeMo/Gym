@@ -5,7 +5,7 @@
 // (task_environment.mjs, required_mcp.mjs, assistant_message_header.js) through the OpenCode 2 plugin API.
 // The adapter passes every setting as plugin options; file paths are absolute sandbox paths.
 //
-// - Tool shells get the task's HOME and XDG directories (shell `create.before`).
+// - Tool shells get the task's HOME, XDG directories and PATH (shell `create.before`).
 // - Code Mode is off: the adapter denies its `execute` tool, and the plugin removes the tools that OpenCode offers
 //   only through Code Mode (sessions, worktrees, models, automations or schedules, artifacts, MCP resources and
 //   events), which OpenCode would otherwise offer directly. The model gets OpenCode's own tools and the MCP grants, as in OpenCode 1.
@@ -53,6 +53,10 @@ export default {
           throw new Error(`Invalid task directory: ${key}`)
         }
       }
+      // The limited rg is for OpenCode's own grep and glob tools; the model's shell keeps the sandbox's rg.
+      const path = (process.env.PATH ?? "").split(":")
+      const taskPath = path.filter((directory) => !directory.endsWith("/limited-ripgrep"))
+      if (taskPath.length < path.length) env.PATH = taskPath.join(":")
       await ctx.shell.hook("create.before", (event) => {
         Object.assign(event.env, env)
       })

@@ -367,6 +367,8 @@ _SHELL_TERMINATION_TRAILER = re.compile(
     r"\n\n<shell_metadata>\n(?:(?P<timeout>shell tool terminated command after exceeding timeout \d+ ms\.[^\n]*)"
     r"|(?P<aborted>User aborted the command))\n</shell_metadata>\Z"
 )
+# What limited_ripgrep.sh prints when it stops a grep or glob search at search_timeout_seconds.
+_STOPPED_SEARCH = re.compile(r"Search stopped after \S+ seconds without finishing\.")
 _COMPACTED_TOOL_OUTPUT = "[Old tool result content cleared]"
 
 
@@ -403,6 +405,8 @@ def opencode_tool_outcome(tool: Any, state: dict[str, Any]) -> OpenCodeToolOutco
         )
     if interrupted:
         return OpenCodeToolOutcome("cancelled", "tool_aborted", output, None)
+    if opencode_status == "error" and tool in ("grep", "glob") and _STOPPED_SEARCH.search(output or ""):
+        return OpenCodeToolOutcome("timeout", "tool_timeout", output, None)
     if opencode_status == "error":
         return OpenCodeToolOutcome("failed", "tool_error", output, None)
     if opencode_status != "completed":
