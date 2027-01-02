@@ -75,14 +75,14 @@ JUDGE_WALLTIME_REASON_DEFAULT = (
     f"the default judge walltime {DEFAULT_JUDGE_WALLTIME}: the run records no segment walltime and the partition's "
     "MaxTime is unknown"
 )
-# Job-level directives of the original allocation's shape, GPU resources and QOS, which one CPU judge node does not
-# take: a GPU QOS can require GPUs of every job (QOSMinGRES).
+# Job-level directives of the original allocation's shape, GPU resources, QOS and reservation, which one CPU judge node
+# does not take: a GPU QOS can require GPUs of every job (QOSMinGRES), and a reservation of GPU nodes has no CPU node.
 _ALLOCATION_SHAPE_DIRECTIVES = frozenset(
-    {"partition", "nodes", "ntasks-per-node", "gpus", "gpus-per-node", "gpus-per-task", "gres", "qos"}
+    {"partition", "nodes", "ntasks-per-node", "gpus", "gpus-per-node", "gpus-per-task", "gres", "qos", "reservation"}
 )
-# Job-level directives of the original allocation's size, which the kept node pools state for themselves; its QOS and
-# per-node GRES stay with the served-judge job, a GPU job on nodes of the same allocation's shape.
-_SERVED_SHAPE_DIRECTIVES = _ALLOCATION_SHAPE_DIRECTIVES - {"gres", "qos"}
+# Job-level directives of the original allocation's size, which the kept node pools state for themselves; its QOS,
+# reservation and per-node GRES stay with the served-judge job, a GPU job on nodes of the same allocation's shape.
+_SERVED_SHAPE_DIRECTIVES = _ALLOCATION_SHAPE_DIRECTIVES - {"gres", "qos", "reservation"}
 # What choose_judge_partition's refusal says when no CPU partition is named anywhere; the dispatch classifies on it.
 NO_CPU_PARTITION = "no CPU partition is known"
 _NO_PROFILE = "this submission has no existing CPU-only judge execution profile and none can be derived"
@@ -284,10 +284,10 @@ def judge_execution_profile(
     partition's MaxTime ``limit`` bounding the walltime (see ``bound_judge_walltime``).
 
     The derived compute keeps the account, forwarded env and job-level directives of the run, less the directives
-    that shape the original allocation, request its GPUs or name its QOS; a saved CPU pool of the partition lends its
-    own directives to the judge node. The job's QOS is ``qos`` (``--judge-qos``), else the saved CPU pool's, else the
-    reader placement's (``reader_srun``, the value of ``NEMO_GYM_REMOTE_READER_SRUN``) when that placement names this
-    partition or none, else the partition's default.
+    that shape the original allocation, request its GPUs or name its QOS or reservation; a saved CPU pool of the
+    partition lends its own directives to the judge node. The job's QOS is ``qos`` (``--judge-qos``), else the saved
+    CPU pool's, else the reader placement's (``reader_srun``, the value of ``NEMO_GYM_REMOTE_READER_SRUN``) when that
+    placement names this partition or none, else the partition's default.
     """
     compute = config.compute[cluster]
     if served_judge_placement(config, cluster) is not None:
