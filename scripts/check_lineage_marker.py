@@ -30,7 +30,11 @@ def revision_to_check(environ: Mapping[str, str]) -> str | None:
     """The revision whose history must be free of the marker, or ``None`` when its destination isn't GitHub."""
     remote_url = environ.get("PRE_COMMIT_REMOTE_URL", "")
     if remote_url:
-        return environ.get("PRE_COMMIT_TO_REF") or "HEAD" if PUBLIC_HOST in remote_url else None
+        if PUBLIC_HOST not in remote_url.lower():
+            return None
+        # A first push can include the root commit. In that case pre-commit supplies
+        # the local ref without a diff range, and HEAD may be on another branch.
+        return environ.get("PRE_COMMIT_TO_REF") or environ.get("PRE_COMMIT_LOCAL_BRANCH") or "HEAD"
     return "HEAD" if environ.get("GITHUB_ACTIONS") == "true" else None
 
 

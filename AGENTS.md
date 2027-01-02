@@ -58,6 +58,10 @@ error messages, test names, docs, commit messages, and PR text.
 
 ## Pull Requests
 
+- Create the branch locally and push it in a separate step. Check `git remote get-url --push --all <remote>`.
+  Review the outgoing commits with `git log -p <base>..HEAD` against the intended target, including changes
+  reverted later. If you find unexpected content or are unsure it can be published, stop and ask the author.
+  Push one reviewed branch at a time. The local pre-push hook can check only one outgoing ref per push.
 - For normal authored PRs, use a Conventional Commit-style title: `type(optional-scope): imperative summary`.
   Common types are `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci`, and `chore`; use `design` for a
   design-only proposal. The scope is optional but should name the affected component, such as `agent`, `eval`,

@@ -17,9 +17,14 @@ uv venv --python 3.13.14
 source .venv/bin/activate
 uv sync --extra dev
 
-# Install pre-commit hooks (required for contributors)
+# Install the commit and push hooks (required for contributors)
 pre-commit install
 ```
+
+In an existing checkout, rerun `pre-commit install` to enable the push hook.
+Push one branch at a time so the hook checks its history for a `.lineage` marker before it reaches GitHub.
+If the hook finds a marker, start from a clean public base and transfer only changes approved for publication.
+Deleting the marker leaves it in earlier commits.
 
 To work on servers that use Ray, or run the Ray-dependent unit tests, add `--extra ray` to `uv sync`.
 
