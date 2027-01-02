@@ -10,7 +10,7 @@ The `docker` provider runs each sandbox as one long-lived container on the local
 
 Install Docker and make sure the `docker` binary is on `PATH` with a running daemon. The provider does not install or start Docker; constructing it raises `RuntimeError` if the binary is missing, and `create()` fails if the daemon is unreachable.
 
-Images can be any reference the daemon can run, such as `ubuntu:22.04`, `python:3.13.14-slim`, or a registry reference. An Apptainer-style `docker://` prefix is tolerated and stripped. GPU passthrough needs the NVIDIA Container Toolkit; CPU and memory limits need cgroups.
+Images can be any reference the daemon can run, such as `ubuntu:22.04`, `python:3.13.14-slim`, or a registry reference. An Apptainer-style `docker://` prefix is tolerated and stripped. GPU passthrough needs the NVIDIA Container Toolkit; CPU and memory limits need cgroups; a disk limit needs a storage driver that enforces one (see [Disk limit](#disk-limit)).
 
 ## Provider Config
 
@@ -58,7 +58,7 @@ The provider constructor accepts three optional config sections:
 
 | Section | Purpose |
 | --- | --- |
-| `create` | Keep-alive command, `docker run` start timeout, `--init` zombie reaping, isolation flags (network, read-only root, dropped capabilities, security options, pids limit), and CPU/memory limit behavior. |
+| `create` | Keep-alive command, `docker run` start timeout, `--init` zombie reaping, isolation flags (network, read-only root, dropped capabilities, security options, pids limit), and CPU, memory and disk limit behavior. |
 | `exec` | Per-command timeout, the shell used for `<shell> -c <command>` (auto-detected when unset), extra `docker exec` flags, and subprocess concurrency. |
 | `probe` | Post-create command probe used to verify command execution before the sandbox is returned. |
 
@@ -87,7 +87,7 @@ sandbox_spec:
 | `env` | Passed as `--env KEY=VALUE` at `docker run` and re-applied on each `exec()`. |
 | `workdir` | `-w` at `docker run` (created if absent) and the default `exec()` working directory. |
 | `files` | Seed files uploaded before the first command. |
-| `resources` | Mapped to CPU, memory, and GPU flags (see Resource Mapping). |
+| `resources` | Mapped to CPU, memory, disk and GPU flags (see Resource Mapping). |
 | `entrypoint` | Overrides the keep-alive: the container runs this as its main process instead. |
 | `provider_options` | `volumes` and `run_args`, applied per-sandbox. |
 | `ttl_s` | Max lifetime: the keep-alive sleeps for `ttl_s` and the container self-removes (`--rm`) on exit. Ignored when a custom `entrypoint` owns the container lifetime. |
@@ -101,8 +101,70 @@ sandbox_spec:
 | `cpu` | `--cpus <value>` |
 | `memory_mib` | `--memory <value>m`, plus a matching `--memory-swap` so the limit is a hard cap rather than doubled through swap. |
 | `gpu` | `--gpus <count>` when nonzero (needs the NVIDIA Container Toolkit). |
-| `disk_gib` | No direct flag; ignored. |
+| `disk_gib` | `--storage-opt size=<value>G` where the daemon enforces it; elsewhere reported and not applied (see Disk limit). |
 | `gpu_type` | No direct flag; ignored. |
+
+### Disk limit
+
+`disk_gib` is a whole number of GiB, 1 or more. The provider passes it as `--storage-opt size=<disk_gib>G`, and Docker
+reads `G` as GiB. A value of zero or less fails `create()` with `resources.disk_gib must be greater than 0` before any
+container starts. A mapping such as `resources: {disk_gib: 0.5}` is truncated to a whole number first, so it fails the
+same way.
+
+Docker enforces a container size limit only on some daemons. The provider reads the daemon's storage driver from
+`docker info` once per process, the first time a sandbox asks for a disk limit:
+
+| Daemon | `disk_gib` |
+| --- | --- |
+| `overlay2` storage driver on xfs mounted with `pquota` | Enforced. |
+| `overlay2` on xfs without `pquota` | Not enforced. `docker info` does not show the mount option, so the provider asks for the limit, `docker run` refuses it, and the sandbox starts without it. |
+| `overlay2` on any other filesystem, such as ext4 | Not enforced. |
+| containerd image store (`docker info` shows `driver-type io.containerd.snapshotter.v1`), the default of a new Docker Engine 29 install | Not enforced. Docker accepts the option and ignores it, so the provider does not send it. |
+| Rootless Docker | Not enforced. Docker does not set project quotas from inside a user namespace, so the provider does not ask a rootless daemon for a limit. |
+| Any other storage driver (`btrfs`, `zfs`, `vfs`, `fuse-overlayfs`, `windowsfilter`) | Not enforced. The provider does not ask for a limit there. Docker takes a size on `btrfs`, `zfs` and `windowsfilter`, but counts it another way: on `btrfs` it includes the image's files. |
+
+Where the limit is not enforced, the sandbox starts and runs as it did before the provider mapped `disk_gib`, with its
+writable layer limited only by the host's free space. The provider logs one warning per process that names the request,
+the image and the reason, for example:
+
+```text
+resources.disk_gib=30 for image='ubuntu:22.04' is not enforced: storage driver 'overlay2' is on 'extfs', not on xfs.
+The sandbox runs with no limit on its writable layer. The limit needs a Docker daemon with the overlay2 storage driver
+on xfs mounted with pquota, that is not rootless and does not use the containerd image store. Later sandboxes are
+logged at DEBUG.
+```
+
+After `docker run` has refused one limit, the provider stops asking that daemon for one in the same process.
+
+What the limit covers:
+
+- It covers the container's writable layer: the files the sandbox adds or changes on top of the image. The image's
+  own files do not count.
+- It does not cover bind mounts (`provider_options.volumes`), named volumes, tmpfs mounts (`--tmpfs`, `/dev/shm`), or
+  the container's log on the host. Writes there are limited by the host filesystem or, for tmpfs, by the mount's own
+  size and the memory limit.
+- A write past the limit fails inside the sandbox (`No space left on device`), and the sandbox keeps running.
+  OpenSandbox maps the same field to a Kubernetes `ephemeral-storage` limit, which also counts the container's log and
+  disk-backed `emptyDir` volumes, and Kubernetes evicts a pod that exceeds it.
+
+To see what a daemon does, read its storage driver and write past a limit:
+
+```bash
+docker info --format '{{.Driver}} {{.DriverStatus}} {{.SecurityOptions}}'
+docker run --rm --storage-opt size=1G busybox dd if=/dev/zero of=/big bs=1M count=1100
+```
+
+The write fails where the limit is enforced. `docker run` itself fails where `overlay2` has no project quotas (ext4,
+or xfs without `pquota`). On the containerd image store the container starts and the write succeeds.
+
+<Note>
+Tasks that already declare storage are affected only on a daemon that enforces the limit. A task folder's `storage_mb`
+and an agent config's `resources.disk_gib` were ignored by this provider before. On such a daemon a sandbox that writes
+more than it declared now gets a failed write where it used to succeed. Raise the request (for a task folder, with
+`sandbox_resources_override: {disk_gib: <n>}` on the `harbor` Environment Server), or set
+`create.apply_resource_limits: false` to drop the CPU, memory and disk limits together. On every other daemon nothing
+changes except the warning. A request of zero or less, which was ignored before, now fails on every daemon.
+</Note>
 
 ## Lifecycle
 
@@ -245,7 +307,7 @@ Docker containers share the host kernel. This is process and namespace isolation
 
 - Never run with `--privileged` and never mount the Docker socket into the sandbox; either grants host root.
 - Networking is on by default because most tasks need egress (pip, git). Set `network: none` to cut it entirely, or `network: <name>` to attach a locked-down internal network.
-- Harden with `read_only: true`, `cap_drop: ["ALL"]`, `security_opt: ["no-new-privileges"]`, and `pids_limit: <n>` as a fork-bomb guard. Enforce `resources` so one sandbox cannot starve the host. `read_only: true` leaves `/tmp` read-only too (add `extra_run_args: ["--tmpfs", "/tmp"]` for programs that need one); PTY sessions keep working, their pid record moves to `/dev/shm` (see Interactive Terminals).
+- Harden with `read_only: true`, `cap_drop: ["ALL"]`, `security_opt: ["no-new-privileges"]`, and `pids_limit: <n>` as a fork-bomb guard. Enforce `resources` so one sandbox cannot starve the host; a disk limit applies only on some daemons (see [Disk limit](#disk-limit)). `read_only: true` leaves `/tmp` read-only too (add `extra_run_args: ["--tmpfs", "/tmp"]` for programs that need one); PTY sessions keep working, their pid record moves to `/dev/shm` (see Interactive Terminals).
 - Rootless Docker narrows the blast radius (container root is not host root) and is recommended for shared machines; `docker cp` ownership and some `--user` behaviors differ under it.
 - Every container is labeled `nemo-gym.sandbox=1`. Reap leaks from an unclean shutdown with `docker rm -f $(docker ps -aq --filter label=nemo-gym.sandbox=1)`.
 
