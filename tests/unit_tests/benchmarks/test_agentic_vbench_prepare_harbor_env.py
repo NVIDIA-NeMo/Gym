@@ -189,6 +189,8 @@ def test_write_entry_is_flat_keeps_committed_files_and_replaces_previous_tasks(
     monkeypatch.setattr(prepare_module, "STAGING_DIR", tmp_path / "staging")
     entry = tmp_path / "environments" / "harbor" / "agentic_vbench"
     entry.mkdir(parents=True)
+    (entry / "taskset.yaml").write_text("name: agentic_vbench\n")
+    (entry / "taskset-index.json").write_text('{"taskset_id": "agentic_vbench"}')
     (entry / "README.md").write_text("# entry\n")
     (entry / "dataset.toml").write_text('[gym]\ntype = "benchmark"\n')
     (entry / "harbor_sandbox.yaml").write_text("sandbox: {}\n")
@@ -206,7 +208,11 @@ def test_write_entry_is_flat_keeps_committed_files_and_replaces_previous_tasks(
         "dataset.toml",
         "harbor_sandbox.yaml",
         "task_data.py",
+        "taskset-index.json",
+        "taskset.yaml",
     ]
+    assert (entry / "taskset.yaml").read_text() == "name: agentic_vbench\n"
+    assert (entry / "taskset-index.json").read_text() == '{"taskset_id": "agentic_vbench"}'
     assert (entry / "README.md").read_text() == "# entry\n"
     assert (entry / "task_data.py").read_text() == "class TaskData: ...\n"
     assert (entry / RECORDS_DIR / "boxing" / "judge_protocol.json").is_file()

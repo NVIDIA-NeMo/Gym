@@ -169,11 +169,12 @@ def test_prepare_clones_pinned_tasks_and_writes_both_conditions(tmp_path: Path, 
     monkeypatch.setattr(prepare_module, "STAGING_DIR", data_dir)
     entries = tmp_path / "environments" / "harbor"
     monkeypatch.setattr(prepare_module, "ENTRIES_DIR", entries)
-    # The committed entry files stay, as .gitignore keeps them (README.md, dataset.toml, *.yaml); tasks and loader
-    # files from an earlier prepare are replaced.
+    # Replace previous tasks and loader records, preserving the committed catalog files.
     for name in DATASETS.values():
         (entries / name / "stale-task").mkdir(parents=True)
         (entries / name / "manifest.toml").write_text("stale\n")
+        (entries / name / "taskset.yaml").write_text(f"name: {name}\n")
+        (entries / name / "taskset-index.json").write_text(json.dumps({"taskset_id": name}))
         (entries / name / "README.md").write_text(f"# {name}\n")
         (entries / name / "dataset.toml").write_text('[gym]\ntype = "benchmark"\n')
         (entries / name / "harbor_sandbox.yaml").write_text("overlay: true\n")
@@ -205,7 +206,11 @@ def test_prepare_clones_pinned_tasks_and_writes_both_conditions(tmp_path: Path, 
             "alpha",
             "dataset.toml",
             "harbor_sandbox.yaml",
+            "taskset-index.json",
+            "taskset.yaml",
         ]
+        assert (folder / "taskset.yaml").read_text() == f"name: {folder.name}\n"
+        assert json.loads((folder / "taskset-index.json").read_text()) == {"taskset_id": folder.name}
         assert (folder / "README.md").read_text() == f"# {folder.name}\n"
         assert (folder / "harbor_sandbox.yaml").read_text() == "overlay: true\n"
     assert sorted(path.name for path in data_dir.iterdir()) == ["source"]

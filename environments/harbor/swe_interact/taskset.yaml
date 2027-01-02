@@ -1,0 +1,24 @@
+name: swe_interact
+version: 0.1.0
+kind: benchmark
+description: The 75 SWE-Interact tasks in which a coding agent works with a simulated user across five turns.
+maintainers:
+- adil-a
+capabilities:
+- coding
+- coding/repository_coding
+- coding/code_generation
+- tool_and_computer_use
+- tool_and_computer_use/multi_step_tool_use
+- instruction_and_format_following
+- instruction_and_format_following/instruction_following
+domains:
+- computer_science
+licensing: Apache-2.0
+requirements:
+  gpu: false
+  network: public
+primary_metric: mean/reward
+data_access: public
+intended_use: evaluation
+source_revision: 1ae6d90b1ebea3d667a3f5ea21411c68514446f3

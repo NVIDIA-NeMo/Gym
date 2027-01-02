@@ -1,0 +1,862 @@
+{
+  "dataset_digest": "c0a9e1501e9200bccd7b0c90e71db99642624d9d7a1aafeaedfe43bb50f60c3a",
+  "schema_version": 1,
+  "source_revision": "12ebd8653093e0734c7902835cb20c054196026c",
+  "tasks": [
+    {
+      "digest": "b8127c82e4414638f1784c009c0115fcdc7e2d4b0e5e6f2f9040fd6a32a57f9b",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "b8127c82e4414638f1784c009c0115fcdc7e2d4b0e5e6f2f9040fd6a32a57f9b",
+      "task_id": "3d-scan-calc"
+    },
+    {
+      "digest": "a158575cfb562d0bcf8b4b24e54e3a8119e6151aa05ca33487abb8c6e6010927",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "a158575cfb562d0bcf8b4b24e54e3a8119e6151aa05ca33487abb8c6e6010927",
+      "task_id": "ada-bathroom-plan-repair"
+    },
+    {
+      "digest": "000c67a6430c2372fc1f863ab3d33c47dd04b04131c415e5b94db2fe9908acf6",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "000c67a6430c2372fc1f863ab3d33c47dd04b04131c415e5b94db2fe9908acf6",
+      "task_id": "adaptive-cruise-control"
+    },
+    {
+      "digest": "8567005ed97552c55b0fe251dc51a774324a7915b07ab48a5002a98a110e0255",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "8567005ed97552c55b0fe251dc51a774324a7915b07ab48a5002a98a110e0255",
+      "task_id": "azure-bgp-oscillation-route-leak"
+    },
+    {
+      "digest": "6d664d6f6462cf3334cfb22a5655bbb52bc0c5b400f0778a773ac4fdd3a6a532",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "6d664d6f6462cf3334cfb22a5655bbb52bc0c5b400f0778a773ac4fdd3a6a532",
+      "task_id": "bike-rebalance"
+    },
+    {
+      "digest": "36609272efad613cf8eac13eaff61021ded146a794d1fa2e8a2312f9f275b32a",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "36609272efad613cf8eac13eaff61021ded146a794d1fa2e8a2312f9f275b32a",
+      "task_id": "citation-check"
+    },
+    {
+      "digest": "897358f3a681e2505736c115cba2be8256785a5b44b48b3c395c90c172213ff5",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh",
+        "tests/tools/civ6map_to_scenario.py"
+      ],
+      "folder_digest": "897358f3a681e2505736c115cba2be8256785a5b44b48b3c395c90c172213ff5",
+      "task_id": "civ6-adjacency-optimizer"
+    },
+    {
+      "digest": "7a2ffae6f682262d32766877c843e0dc49b4f6782f97ad7fcf15aa75c6d2c08e",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "7a2ffae6f682262d32766877c843e0dc49b4f6782f97ad7fcf15aa75c6d2c08e",
+      "task_id": "court-form-filling"
+    },
+    {
+      "digest": "04d21d78f15bd7e80ba8ad3dbe78a81f1fb5d183be47c22e34471c69834c173b",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "04d21d78f15bd7e80ba8ad3dbe78a81f1fb5d183be47c22e34471c69834c173b",
+      "task_id": "crystallographic-wyckoff-position-analysis"
+    },
+    {
+      "digest": "65c2aff8d0ed82d8fb2ae4b0a9d20feceea12e21affda738e154d0beba73c775",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "65c2aff8d0ed82d8fb2ae4b0a9d20feceea12e21affda738e154d0beba73c775",
+      "task_id": "dapt-intrusion-detection"
+    },
+    {
+      "digest": "256ce769fb4da7af255fd6905a35bbe848bc22badc60b68633bdda8d1ca8bdc1",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "256ce769fb4da7af255fd6905a35bbe848bc22badc60b68633bdda8d1ca8bdc1",
+      "task_id": "data-to-d3"
+    },
+    {
+      "digest": "7fe152e1802cc541d2d3d729bca77c4cc4f2c5fd478e3d58b01a81b6b1745383",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "7fe152e1802cc541d2d3d729bca77c4cc4f2c5fd478e3d58b01a81b6b1745383",
+      "task_id": "debug-trl-grpo"
+    },
+    {
+      "digest": "f063802181b37192d4f6cc11fae976701b2806d34de08a39249ecdcdc8272276",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "f063802181b37192d4f6cc11fae976701b2806d34de08a39249ecdcdc8272276",
+      "task_id": "dialogue-parser"
+    },
+    {
+      "digest": "8219b82957860ee500d9ce6a72c881420590e175921fc3cf6aeff23aadae205d",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "8219b82957860ee500d9ce6a72c881420590e175921fc3cf6aeff23aadae205d",
+      "task_id": "drone-planning-control"
+    },
+    {
+      "digest": "c608ea6d00d5184686fe11bd8eabc389e35cf8b415bdbdc9ed67dd08de0c9bc7",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "c608ea6d00d5184686fe11bd8eabc389e35cf8b415bdbdc9ed67dd08de0c9bc7",
+      "task_id": "dynamic-object-aware-egomotion"
+    },
+    {
+      "digest": "fd66718ecbe30bdb9ae222727b28be61d863c35c9cf8aaeb2de311a909fe2541",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "fd66718ecbe30bdb9ae222727b28be61d863c35c9cf8aaeb2de311a909fe2541",
+      "task_id": "earthquake-phase-association"
+    },
+    {
+      "digest": "f85308037c66092d4919e1b3be1514fe5e446500c46f759470fd522d385aff27",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "f85308037c66092d4919e1b3be1514fe5e446500c46f759470fd522d385aff27",
+      "task_id": "earthquake-plate-calculation"
+    },
+    {
+      "digest": "be3ed6f31bb12a9cefcf704dbbb579bd6b4de495ca594e5b7d6b5af2f91211fb",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "be3ed6f31bb12a9cefcf704dbbb579bd6b4de495ca594e5b7d6b5af2f91211fb",
+      "task_id": "econ-detrending-correlation"
+    },
+    {
+      "digest": "a3ba6a858777edac57e7dbbc5391908d1a092d245ccdcaa99e9691296fde1520",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "a3ba6a858777edac57e7dbbc5391908d1a092d245ccdcaa99e9691296fde1520",
+      "task_id": "edit-pdf"
+    },
+    {
+      "digest": "876a18f81cda29055e7ad0cf219580e1d917a7b4020c7ad6722ae414de9cce6d",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "876a18f81cda29055e7ad0cf219580e1d917a7b4020c7ad6722ae414de9cce6d",
+      "task_id": "energy-ac-optimal-power-flow"
+    },
+    {
+      "digest": "589898148f01d3d5176f3c66d897522cc766718468649b5e299ee829c633c854",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "589898148f01d3d5176f3c66d897522cc766718468649b5e299ee829c633c854",
+      "task_id": "energy-market-pricing"
+    },
+    {
+      "digest": "07065848017867ffac859ab0f98fbaadd3ce12e75772604db831ab19a486c502",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "07065848017867ffac859ab0f98fbaadd3ce12e75772604db831ab19a486c502",
+      "task_id": "energy-unit-commitment"
+    },
+    {
+      "digest": "fd060bbba936a2b6e869024f2b4488d98456ce141ea1abb1fa4eb9a923c0ea70",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "fd060bbba936a2b6e869024f2b4488d98456ce141ea1abb1fa4eb9a923c0ea70",
+      "task_id": "enterprise-information-search"
+    },
+    {
+      "digest": "02813aecaeeba1a2ea08d9a764919063a042f54c8db7e933071a8d841b0d1b5d",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "02813aecaeeba1a2ea08d9a764919063a042f54c8db7e933071a8d841b0d1b5d",
+      "task_id": "exam-block-sequencing"
+    },
+    {
+      "digest": "0c00b5f5e26335a49a0ecd8e283a9562850957e0853fff547c7d6b208675f5e5",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "0c00b5f5e26335a49a0ecd8e283a9562850957e0853fff547c7d6b208675f5e5",
+      "task_id": "exceltable-in-ppt"
+    },
+    {
+      "digest": "33c40b16b6fb600a27578ea858bc19b01602288f6b1084a14ec7b81e669b8c44",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "33c40b16b6fb600a27578ea858bc19b01602288f6b1084a14ec7b81e669b8c44",
+      "task_id": "exoplanet-detection-period"
+    },
+    {
+      "digest": "1a3df1e2af868a027c3a1adb9174f474940459f6b9f64c8bf6d5654a96f472dd",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "1a3df1e2af868a027c3a1adb9174f474940459f6b9f64c8bf6d5654a96f472dd",
+      "task_id": "financial-modeling-qa"
+    },
+    {
+      "digest": "dd11dfc7ef505d9b3a08b27408b46981e49cd47e54414d9acf30f0114a2381dd",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/run_passed.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "dd11dfc7ef505d9b3a08b27408b46981e49cd47e54414d9acf30f0114a2381dd",
+      "task_id": "fix-build-agentops"
+    },
+    {
+      "digest": "0c1dd0288afd2d4066e052fd1215b52cc149d6ac18345c7f19d402e8b6e5b915",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/run_passed.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "0c1dd0288afd2d4066e052fd1215b52cc149d6ac18345c7f19d402e8b6e5b915",
+      "task_id": "fix-build-google-auto"
+    },
+    {
+      "digest": "6d6b72b43687739f3727653b32bd9a7acbf6e3f1bad1a6c139c80ad10d72ccdf",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "6d6b72b43687739f3727653b32bd9a7acbf6e3f1bad1a6c139c80ad10d72ccdf",
+      "task_id": "fix-druid-loophole-cve"
+    },
+    {
+      "digest": "1b7af3e44eb9f99e53638ec3d4eaa48bddb9b32bcbf142296bd2052a5e6d03ce",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "1b7af3e44eb9f99e53638ec3d4eaa48bddb9b32bcbf142296bd2052a5e6d03ce",
+      "task_id": "fix-erlang-ssh-cve"
+    },
+    {
+      "digest": "7c65b9f7211c4a3e3b505c1feff90a60b1cf0c21905d884f33fcfe5f38aa3493",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "7c65b9f7211c4a3e3b505c1feff90a60b1cf0c21905d884f33fcfe5f38aa3493",
+      "task_id": "fix-visual-stability"
+    },
+    {
+      "digest": "c8da00f27f916d463646d678481644f89751297968e23122b965f1154e568366",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "c8da00f27f916d463646d678481644f89751297968e23122b965f1154e568366",
+      "task_id": "flink-query"
+    },
+    {
+      "digest": "506fb61b0985d22f8e77f4939affeeaf2fff7fc64c725b7f9210dbb6f5d0a1d7",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "506fb61b0985d22f8e77f4939affeeaf2fff7fc64c725b7f9210dbb6f5d0a1d7",
+      "task_id": "flood-risk-analysis"
+    },
+    {
+      "digest": "1f5734824ffce9bddfc1776f2cd02d29337a42d7bfd8a96ec18e2a318d94f46c",
+      "executable_files": [
+        "environment/glm",
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "1f5734824ffce9bddfc1776f2cd02d29337a42d7bfd8a96ec18e2a318d94f46c",
+      "task_id": "glm-lake-mendota"
+    },
+    {
+      "digest": "9c5bbb870da1954549e1c8b2c5a271c1673a05eb97e4b974cab9d5057d3450a8",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "9c5bbb870da1954549e1c8b2c5a271c1673a05eb97e4b974cab9d5057d3450a8",
+      "task_id": "gravitational-wave-detection"
+    },
+    {
+      "digest": "4f0c918ba8d7f2ca88da499e03de5ab248a076b09a188af374a96a372535918d",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "4f0c918ba8d7f2ca88da499e03de5ab248a076b09a188af374a96a372535918d",
+      "task_id": "grid-dispatch-operator"
+    },
+    {
+      "digest": "05cbb7f6368d709eb19ba468d6623e1d1e025f5b965d35c07c0c01be90765d7b",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "05cbb7f6368d709eb19ba468d6623e1d1e025f5b965d35c07c0c01be90765d7b",
+      "task_id": "hvac-control"
+    },
+    {
+      "digest": "bd506c3384d43be431b3d24e87644685c6dea1f6d35aba8683bcd140c5e21a1e",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "bd506c3384d43be431b3d24e87644685c6dea1f6d35aba8683bcd140c5e21a1e",
+      "task_id": "invoice-fraud-detection"
+    },
+    {
+      "digest": "6074a2461315f64666def7f9c4ecf9dec28685ee1f9a9ec9d1a33d89183970ea",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "6074a2461315f64666def7f9c4ecf9dec28685ee1f9a9ec9d1a33d89183970ea",
+      "task_id": "jax-computing-basics"
+    },
+    {
+      "digest": "04accc03383df7e34498aa371760fba7ca449abb96d0e51bc49309cd1a80ec08",
+      "executable_files": [
+        "environment/workspace/dataset/img/007.jpg",
+        "environment/workspace/dataset/img/009.jpg",
+        "environment/workspace/dataset/img/010.jpg",
+        "environment/workspace/dataset/img/011.jpg",
+        "environment/workspace/dataset/img/019.jpg",
+        "environment/workspace/dataset/img/034.jpg",
+        "environment/workspace/dataset/img/039.jpg",
+        "environment/workspace/dataset/img/052.jpg",
+        "environment/workspace/dataset/img/063.jpg",
+        "environment/workspace/dataset/img/064.jpg",
+        "environment/workspace/dataset/img/069.jpg",
+        "environment/workspace/dataset/img/071.jpg",
+        "environment/workspace/dataset/img/074.jpg",
+        "environment/workspace/dataset/img/077.jpg",
+        "environment/workspace/dataset/img/078.jpg",
+        "environment/workspace/dataset/img/080.jpg",
+        "environment/workspace/dataset/img/083.jpg",
+        "environment/workspace/dataset/img/087.jpg",
+        "environment/workspace/dataset/img/088.jpg",
+        "environment/workspace/dataset/img/090.jpg",
+        "environment/workspace/dataset/img/094.jpg",
+        "environment/workspace/dataset/img/097.jpg",
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "04accc03383df7e34498aa371760fba7ca449abb96d0e51bc49309cd1a80ec08",
+      "task_id": "jpg-ocr-stat"
+    },
+    {
+      "digest": "4935fca9818952931f8a3fe0c5c02925bf69c09090581164c4520052a4a81b0e",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "4935fca9818952931f8a3fe0c5c02925bf69c09090581164c4520052a4a81b0e",
+      "task_id": "lab-unit-harmonization"
+    },
+    {
+      "digest": "8a679663b2a4958bcdf3990f3de0cc33ad866a90f28173962caa9516fec15b2e",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "8a679663b2a4958bcdf3990f3de0cc33ad866a90f28173962caa9516fec15b2e",
+      "task_id": "lake-warming-attribution"
+    },
+    {
+      "digest": "7cd62c799fbe3b6787692a7e551b7d1cd1596a3c71e2718b9d066368c4bf5836",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "7cd62c799fbe3b6787692a7e551b7d1cd1596a3c71e2718b9d066368c4bf5836",
+      "task_id": "latex-formula-extraction"
+    },
+    {
+      "digest": "15c31bd39fe44a956ed7e0050f11784292920a0803abdf412ea7daf23331fa75",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "15c31bd39fe44a956ed7e0050f11784292920a0803abdf412ea7daf23331fa75",
+      "task_id": "lean4-proof"
+    },
+    {
+      "digest": "0277b73e3b0b59c7ceb18798973118d5f5a32e5b181d10fb75ec788d5416b04c",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "0277b73e3b0b59c7ceb18798973118d5f5a32e5b181d10fb75ec788d5416b04c",
+      "task_id": "llm-prefix-cache-replay"
+    },
+    {
+      "digest": "33d12786226633995c0147b6dcfff6d3e8901aa818b3aded54be28379e75f7fe",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "33d12786226633995c0147b6dcfff6d3e8901aa818b3aded54be28379e75f7fe",
+      "task_id": "manufacturing-codebook-normalization"
+    },
+    {
+      "digest": "56faaaa82b2f0aa1baf9c89bc579c12e3fe1f94f39b2d05075c569a5bbfa5678",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "56faaaa82b2f0aa1baf9c89bc579c12e3fe1f94f39b2d05075c569a5bbfa5678",
+      "task_id": "manufacturing-equipment-maintenance"
+    },
+    {
+      "digest": "031e7e90c38aa3544a8d4a73535669d22fe7bc0092a326f8ffe2c6858237c8be",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "031e7e90c38aa3544a8d4a73535669d22fe7bc0092a326f8ffe2c6858237c8be",
+      "task_id": "manufacturing-fjsp-optimization"
+    },
+    {
+      "digest": "56647b9a22cbd504393655bb91b8a45dbe577dd8cd3c84ddc5571b97726d2d33",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "56647b9a22cbd504393655bb91b8a45dbe577dd8cd3c84ddc5571b97726d2d33",
+      "task_id": "mario-coin-counting"
+    },
+    {
+      "digest": "6539915f212526affb36eb4b0c173d2ae64909c20176762691bafe3eac002913",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "6539915f212526affb36eb4b0c173d2ae64909c20176762691bafe3eac002913",
+      "task_id": "mars-clouds-clustering"
+    },
+    {
+      "digest": "2c962c358df2e72b4f531ddb99dc3e99511608e0bafa0f0f035c0f6a53718ab4",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "2c962c358df2e72b4f531ddb99dc3e99511608e0bafa0f0f035c0f6a53718ab4",
+      "task_id": "multilingual-video-dubbing"
+    },
+    {
+      "digest": "addf910d2c94c0a37cfa9e636ad4c123ce7e46cfd860f567093811eb41e4dbaf",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "addf910d2c94c0a37cfa9e636ad4c123ce7e46cfd860f567093811eb41e4dbaf",
+      "task_id": "offer-letter-generator"
+    },
+    {
+      "digest": "e1dc3744ca4da99eda779467693866946c65021dac8648f309fba7587ff91448",
+      "executable_files": [
+        "environment/download_papers.sh",
+        "environment/paper_file_1.docx",
+        "environment/paper_file_2.docx",
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "e1dc3744ca4da99eda779467693866946c65021dac8648f309fba7587ff91448",
+      "task_id": "organize-messy-files"
+    },
+    {
+      "digest": "cf3c916727721e51bba2d6a5f76166631f7ee522c61d3d24963d051f5e1b4f24",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "cf3c916727721e51bba2d6a5f76166631f7ee522c61d3d24963d051f5e1b4f24",
+      "task_id": "paper-anonymizer"
+    },
+    {
+      "digest": "a9a790352c7e5c50870d5230b22b73871d8b044804e7693539609077d937c279",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "a9a790352c7e5c50870d5230b22b73871d8b044804e7693539609077d937c279",
+      "task_id": "parallel-tfidf-search"
+    },
+    {
+      "digest": "e82912bd142d428b34a044bc8a62e69f156f55ede487d47e4a80c0ebfb5c7e44",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "e82912bd142d428b34a044bc8a62e69f156f55ede487d47e4a80c0ebfb5c7e44",
+      "task_id": "paratransit-routing"
+    },
+    {
+      "digest": "247dc38092f165dc31bbae51390c0c8a4ad82ae9faf899628adaeb952dbb6e10",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "247dc38092f165dc31bbae51390c0c8a4ad82ae9faf899628adaeb952dbb6e10",
+      "task_id": "pddl-airport-planning"
+    },
+    {
+      "digest": "a4bf006d94c35869af94ed341be239b6189edeba6b4ec9b36b346c79b26cb056",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "a4bf006d94c35869af94ed341be239b6189edeba6b4ec9b36b346c79b26cb056",
+      "task_id": "pddl-tpp-planning"
+    },
+    {
+      "digest": "96b0d5d173d29101327c0b7881bd3d73674926b8ef968faba7aaddd9b761a8db",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "96b0d5d173d29101327c0b7881bd3d73674926b8ef968faba7aaddd9b761a8db",
+      "task_id": "pdf-excel-diff"
+    },
+    {
+      "digest": "97d6725b67d2c85b7be8bea28f19597ce6c0eb7fe53a38acc7180c0676f56c89",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "97d6725b67d2c85b7be8bea28f19597ce6c0eb7fe53a38acc7180c0676f56c89",
+      "task_id": "powerlifting-coef-calc"
+    },
+    {
+      "digest": "a85cfd68229ca08280d9f5c3f8e3a1db5d211c1408a999a08c553a08e7db116f",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "a85cfd68229ca08280d9f5c3f8e3a1db5d211c1408a999a08c553a08e7db116f",
+      "task_id": "pptx-reference-formatting"
+    },
+    {
+      "digest": "8d1cacf74a23cca696d26c9f1f820577819f36774cec13a07d857b5d158ec016",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "8d1cacf74a23cca696d26c9f1f820577819f36774cec13a07d857b5d158ec016",
+      "task_id": "protein-expression-analysis"
+    },
+    {
+      "digest": "7ebcda391ab6538aaaeba6eeaa1d509508464a18e442a50e7dd7873339c5a68f",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "7ebcda391ab6538aaaeba6eeaa1d509508464a18e442a50e7dd7873339c5a68f",
+      "task_id": "python-scala-translation"
+    },
+    {
+      "digest": "b9427a3ee35c9689e53a035489284b14ec4f3889fcfd22ac013d9be4ddc3b0c8",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "b9427a3ee35c9689e53a035489284b14ec4f3889fcfd22ac013d9be4ddc3b0c8",
+      "task_id": "quantum-numerical-simulation"
+    },
+    {
+      "digest": "fb8a98a722ccd2d514c41a4eb76928d4ae3ae9da8be3b23265dff0714d67dd82",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "fb8a98a722ccd2d514c41a4eb76928d4ae3ae9da8be3b23265dff0714d67dd82",
+      "task_id": "r2r-mpc-control"
+    },
+    {
+      "digest": "b9a097ce9e9dc19cfcb9818a34550b91ea21169fd82ca9f5e7862faf20bf7f91",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "b9a097ce9e9dc19cfcb9818a34550b91ea21169fd82ca9f5e7862faf20bf7f91",
+      "task_id": "radar-vital-signs"
+    },
+    {
+      "digest": "ff4627751fa5180d6a251fb8c0223b9f9c857f2d33419d765330b9de76eb0e31",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "ff4627751fa5180d6a251fb8c0223b9f9c857f2d33419d765330b9de76eb0e31",
+      "task_id": "react-performance-debugging"
+    },
+    {
+      "digest": "5bca998de074a926f69919b91f0ed70030cfa040440ff63e64d2d05eab35e9e5",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "5bca998de074a926f69919b91f0ed70030cfa040440ff63e64d2d05eab35e9e5",
+      "task_id": "reserves-at-risk-calc"
+    },
+    {
+      "digest": "6996b32991324aa5ebcbe3d61da3147f696061eb73d9cb2503576bf337480f29",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "6996b32991324aa5ebcbe3d61da3147f696061eb73d9cb2503576bf337480f29",
+      "task_id": "sales-pivot-analysis"
+    },
+    {
+      "digest": "2964b031f63b1e6b0ddd793d4a3d21da2f6bc340e583547bfcc707617e88c2d4",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "2964b031f63b1e6b0ddd793d4a3d21da2f6bc340e583547bfcc707617e88c2d4",
+      "task_id": "sec-financial-report"
+    },
+    {
+      "digest": "7c9d2b7b7cf56f42dae1e2cecd36f3426ea27129332898d94b00c166625aaee8",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "7c9d2b7b7cf56f42dae1e2cecd36f3426ea27129332898d94b00c166625aaee8",
+      "task_id": "seismic-phase-picking"
+    },
+    {
+      "digest": "21622637b554e7e6321a4064642dd8454bea9f4ba97a8f996c2054c3cb5620b5",
+      "executable_files": [
+        "environment/build_dataset.sh",
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "21622637b554e7e6321a4064642dd8454bea9f4ba97a8f996c2054c3cb5620b5",
+      "task_id": "setup-fuzzing-py"
+    },
+    {
+      "digest": "c09b24ff3c3a4db523e2d8365a4d3c45aae14c620e35e7d0ace0e3808427e8c0",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "c09b24ff3c3a4db523e2d8365a4d3c45aae14c620e35e7d0ace0e3808427e8c0",
+      "task_id": "shock-analysis-demand"
+    },
+    {
+      "digest": "76cf78b17ead470d92dc50ad82ddd19b8e20a21658d9713fe0042355401c025b",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "76cf78b17ead470d92dc50ad82ddd19b8e20a21658d9713fe0042355401c025b",
+      "task_id": "shock-analysis-supply"
+    },
+    {
+      "digest": "f67cfdd2ab6bd66092c8ee9053255eb294d31e90249782d9a3ec6187449ad8bd",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "f67cfdd2ab6bd66092c8ee9053255eb294d31e90249782d9a3ec6187449ad8bd",
+      "task_id": "simpo-code-reproduction"
+    },
+    {
+      "digest": "7ad8a896e8cb8b49e5b9f08c2f5136b51fd9fd6eee164c67b2bed946f7614c71",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "7ad8a896e8cb8b49e5b9f08c2f5136b51fd9fd6eee164c67b2bed946f7614c71",
+      "task_id": "software-dependency-audit"
+    },
+    {
+      "digest": "7d3a335124e21d910784bf1b9a850d0b7ab1c13165fdd75db0a02c24d71794e1",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "7d3a335124e21d910784bf1b9a850d0b7ab1c13165fdd75db0a02c24d71794e1",
+      "task_id": "spring-boot-jakarta-migration"
+    },
+    {
+      "digest": "f7abbe9b60bb7c8a60cb4cefe569e6127c862a54534314013ae3d22b3e32c9b1",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "f7abbe9b60bb7c8a60cb4cefe569e6127c862a54534314013ae3d22b3e32c9b1",
+      "task_id": "suricata-custom-exfil"
+    },
+    {
+      "digest": "9e3e5937c1478cc46fb5638c978d9a12b92e94ab0545ccc4a981751e9930d37b",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "9e3e5937c1478cc46fb5638c978d9a12b92e94ab0545ccc4a981751e9930d37b",
+      "task_id": "syzkaller-ppdev-syzlang"
+    },
+    {
+      "digest": "f151fc4ab13b0bb109a30abb2eadf4139a757652531696320b459b9f55ad0a08",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "f151fc4ab13b0bb109a30abb2eadf4139a757652531696320b459b9f55ad0a08",
+      "task_id": "threejs-structure-parser"
+    },
+    {
+      "digest": "335e19b6d2b274f97a6b23fd4bbefcd0cefca03acc9aecb638fd5ac3b0f4ab1e",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "335e19b6d2b274f97a6b23fd4bbefcd0cefca03acc9aecb638fd5ac3b0f4ab1e",
+      "task_id": "threejs-to-obj"
+    },
+    {
+      "digest": "6aa6ed65d10c8cda4e2c0d78aed604052e9079f5b958f34f1054892e2ba9b522",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "6aa6ed65d10c8cda4e2c0d78aed604052e9079f5b958f34f1054892e2ba9b522",
+      "task_id": "tictoc-unnecessary-abort-detection"
+    },
+    {
+      "digest": "4946a2ecf9655306fb6d80cb799e11a60092e1c6add182d9298e6f556e2fef29",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "4946a2ecf9655306fb6d80cb799e11a60092e1c6add182d9298e6f556e2fef29",
+      "task_id": "travel-planning"
+    },
+    {
+      "digest": "e38b9b29c02de32950168597a04b6ad7a5262a384bd56be75e3560b0378c5f29",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.original.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "e38b9b29c02de32950168597a04b6ad7a5262a384bd56be75e3560b0378c5f29",
+      "task_id": "video-silence-remover"
+    },
+    {
+      "digest": "b22a05a35ac97c44a1ca721b23d7fbc33734893eeeca1f2409e1bdc36676bb4e",
+      "executable_files": [
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "b22a05a35ac97c44a1ca721b23d7fbc33734893eeeca1f2409e1bdc36676bb4e",
+      "task_id": "weighted-gdp-calc"
+    },
+    {
+      "digest": "5df3e03444f1858528297758f1211a8cd9825aa115887ec10386ac78def71b95",
+      "executable_files": [
+        "solution/solve.original.sh",
+        "solution/solve.sh",
+        "tests/test.sh"
+      ],
+      "folder_digest": "5df3e03444f1858528297758f1211a8cd9825aa115887ec10386ac78def71b95",
+      "task_id": "xlsx-recover-data"
+    }
+  ],
+  "taskset_id": "skillsbench_no_skill",
+  "taskset_version": "0.1.0"
+}

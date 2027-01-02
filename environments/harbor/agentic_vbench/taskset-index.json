@@ -1,0 +1,1033 @@
+{
+  "dataset_digest": "886db818e936dea351f8f08fcbec590e2748cde8c864abb04a562909ffab48fd",
+  "harbor_dataset": {
+    "name": "philolabs/agentic-vbench",
+    "version": "0.1.0"
+  },
+  "schema_version": 1,
+  "source_revision": "410a75fe3dae37de4344fc9e5317da089505330a",
+  "tasks": [
+    {
+      "digest": "7df0a3607fc67f78d929c2bcddebe09c6242f41151de1a00b011b8890c59c873",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task1",
+      "folder_digest": "78721c88c33806aca3ab917728937c581d667e367335719bc2825735263a5876",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task1"
+    },
+    {
+      "digest": "67a91f5b99447fc8a9a91840ebe3c510edec4cc0bacb54bfbdc36f053d07f46a",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task10",
+      "folder_digest": "295246f331c3d0008c8506f1c24aca35890f61ceab6926ea29945856da5eaf2c",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task10"
+    },
+    {
+      "digest": "499852291657bd67f5c24ca90a19eefd70081b3c631a5f82105b042e79b6ab51",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task11",
+      "folder_digest": "193b04353a2a91dfcefa173a25c3d08b5935d786c6c8d0beb292f0a5170fbc20",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task11"
+    },
+    {
+      "digest": "12224112ba90d6c7716e0611b90009104c9f3460ba45ab9e0b7441aa36ba05f5",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task12",
+      "folder_digest": "43e4ccba66de447855c720aa31c2a6008eb11ad3fcbea899c69200b48966210c",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task12"
+    },
+    {
+      "digest": "756e71087ea6c9574ee0f02d74a3a23e30c3163d2db8987582239e934038a44b",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task13",
+      "folder_digest": "24812d3a40c1a008335d48632d86e994500901fc5d275f3ed0cab442275e6b2f",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task13"
+    },
+    {
+      "digest": "7975ef6a2c5f26ee8e7244074f99d7aa0606ca92e9931cece87e85a675d3fa67",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task14",
+      "folder_digest": "99738cda6aefd9121b22c49317429ec219e3207c002df0a40279c89e4365277a",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task14"
+    },
+    {
+      "digest": "0c6c42858cd277d355af50d17595c015748b70f8decb508063fa642debd246a1",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task15",
+      "folder_digest": "bfda80935f27a881a494cd9accd53bb551455486cbd1571b796f5702b2919c4e",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task15"
+    },
+    {
+      "digest": "3679f78da3bf49ec381303ed1d6c38187a43ede35aef8dba6eddc1338a39b33e",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task16",
+      "folder_digest": "3664efbe13a7677ddcbec1a412fd3edde5a33dad572c286f02c0dd8fd852ea7f",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task16"
+    },
+    {
+      "digest": "ed0ebf589188ef5d4e2431096eb406a01b6b76c5b452294c5823c142b9fe906f",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task17",
+      "folder_digest": "bcdb92992654284c212a47d69011336dc6d869bd188fe0ad83ab789a2f85b5da",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task17"
+    },
+    {
+      "digest": "60af26b33e3fed9598d3b90e09adf264f869e70edfca8ae177e763b42b692dc8",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task18",
+      "folder_digest": "460cc69ce1593e2052d32f7321d0167b4164cb5f6ba625d37283c9b7b3a5453a",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task18"
+    },
+    {
+      "digest": "7459199712031324a071ff27bc671450324205649357a0bca05b75de62c27df9",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task2",
+      "folder_digest": "feac95da00d8bfdf5a39aa76902924eee5c7f7e841b30cc4e98308f8cb0269a8",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task2"
+    },
+    {
+      "digest": "c9aba27aef7bed00c9135832efe904e5a149cd3a595508c6f237efa5938a3604",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task3",
+      "folder_digest": "02c13a9801f2c8ef86bc9f2ca65627a315fae70c74c41c8a07a075663eafef6d",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task3"
+    },
+    {
+      "digest": "bd0196b1340f9184df058f2b375705ac8d830a800b40fb089ba6624a456dde4d",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task4",
+      "folder_digest": "7056735f37ac75e07b116a7a690cf6ed20c670ffad3209f2bdf1256ee263dc1c",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task4"
+    },
+    {
+      "digest": "eac4bd5dbeff14b6ad7322d41953c29978115acee84c89871ba4a9b8e561f4ff",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task5",
+      "folder_digest": "74603dd5c2fd8dda5c20c27242e88c44db98de1e6b2e67d5892bb3599797bed7",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task5"
+    },
+    {
+      "digest": "973a698d7c6446fb967ced205e5297d8a258727871963994989f7306b5776c64",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task6",
+      "folder_digest": "69c519939883c580272534c70ec5d16ea713fec20000bd2e7ee744872ba59f35",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task6"
+    },
+    {
+      "digest": "b1f1022257eafa2bf16300c902c0223b9c75973c8714ebf3b3286c0a54da57a1",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task7",
+      "folder_digest": "fe02e86b0900b266ed5aabc8c2f054353a9f14acc9d7738d0317b968e6933f57",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task7"
+    },
+    {
+      "digest": "8eb935223219d017efdcb6f01826e50c19b283e197b4faf004c95ad0899c35a8",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task8",
+      "folder_digest": "e81b40de8c8ff0b4a47c23151bd0873cf085a43616867bbca582cde402f64501",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task8"
+    },
+    {
+      "digest": "fd61533c5cf67304b8717cf1db2b650c31f48dbe17bf37a756aa7ab7ce3ed91c",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-assembly-task9",
+      "folder_digest": "cc10dd263bee7b32c0c2f3dff1d3ba2b263b1a266e896908973078935ade3cd4",
+      "task_id": "agentic-vbench/agentic-vbench-assembly-task9"
+    },
+    {
+      "digest": "3f9e5c0f5076a46213dff6cbba4f467d596c4de18ae0c9657493854b2e70b909",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task1",
+      "folder_digest": "e11d5ad4cdb8783c79fb738f56cac33f6dcfaeb363fc4ab51514c818ea518fb6",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task1"
+    },
+    {
+      "digest": "cddc14a0e3425dbd4d9b3aaab7fa0e5644b6a77fedeea4a4cc8f7a8a14212cf1",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task10",
+      "folder_digest": "86d3005a399fd70bc8a6112306d6b02401cae7d424c7c414dda720eea5f6f89f",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task10"
+    },
+    {
+      "digest": "f2b9d2e604d1bd89e2c9882c5ac9f69fde64f848bbac85cfc333b7ddd94fd252",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task11",
+      "folder_digest": "eca07c7ce6ac3783d32d776509386501824b2969132ea8d8d7906c5aa0f661a7",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task11"
+    },
+    {
+      "digest": "4d4308fc91a43b07dfeeb7ca150a60826e9bb88e6fb80483407ef4703395058a",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task12",
+      "folder_digest": "f29bdfc8c6940f25dca92d016c6d73ae0b640177c9dada5723d24267ac5deb31",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task12"
+    },
+    {
+      "digest": "0c422ef6e39e8f6bccbb4acba94fcb0d9857b97d3f0f0bd913cf4d3872f01920",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task13",
+      "folder_digest": "efb8aeb5f6005a83114d1f640d6445029bc2d11ed6c6088e914860cce9bde92b",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task13"
+    },
+    {
+      "digest": "bc5288f11706d1ebcac00332d97352f2eb046506bc95efb61dde440ad6ab3aab",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task14",
+      "folder_digest": "5498852ac88dd1c103fbea53c44ecead2f4a54492e40ac69a53e103b60b47e15",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task14"
+    },
+    {
+      "digest": "59a755a2c19ac5962e14cd709eabcec74ab5fdedd532e3081abc1230803d25e5",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task15",
+      "folder_digest": "82228fde2b8a76aad1ff07895e1f3d768ea8cce4572d12498afa0a5092255eee",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task15"
+    },
+    {
+      "digest": "264bdcfedcb1db1e985896acd6738e3a38b58c6bae58167e29253a7fe79668f6",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task16",
+      "folder_digest": "6735416533ba18764dda1bfda65ca4d2b2f82814391c7f2594388680ddeaf20b",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task16"
+    },
+    {
+      "digest": "b8cd084857f758b975c506a2873d6cbcc274391b4247ede762cc05199ef6b922",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task17",
+      "folder_digest": "44162cc6caa9aac5c2b7821f626c5a25c7272e5f9173a6a38680e47d652402ea",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task17"
+    },
+    {
+      "digest": "653578754951e949a8cdeaccaa0b12fad7a53ca92ae75121a7ad183a356150b3",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task18",
+      "folder_digest": "03850b25df3b13afc667753fae14f3ef0524df93f0f972b70bd0b579d6dea0d5",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task18"
+    },
+    {
+      "digest": "8ffc1a2c006a2b672a37c4039b798693d0f48f6b6fa05dfb1537d06fd4bd731a",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task19",
+      "folder_digest": "28804c7e9210cf9899ad3b43e4fdb56d6e315467c8c19263caebef49dac1a445",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task19"
+    },
+    {
+      "digest": "dd0ab68eb0a9012e4922a4678247fdbc9d1bc6df5f48220782cb60b110fc66f4",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task2",
+      "folder_digest": "1dd5a3516d045a9419c63d17c46b592af0588c3fb659505bb3e456ef9a897d76",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task2"
+    },
+    {
+      "digest": "6eaf61c491a6e360a978b6a92fe609130ca2ebe9a61a0491277383c4b6911e64",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task20",
+      "folder_digest": "63a5d96f067d6825761821ef88967f394cf0c2515678ed29c1c0486ddf44b791",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task20"
+    },
+    {
+      "digest": "fe62e020cf111dd9b594c9f0c4c09a04624366d8386fcce476d2e5e3599d7471",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task21",
+      "folder_digest": "691070394dc391c4d0708ea08b49f1684be53f54ebb3b27818699a8c4706fccd",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task21"
+    },
+    {
+      "digest": "5c467cd047ef2b19eb7ae169a53e50d9d6322e22f0e0783ebb591f2c31f758ee",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task22",
+      "folder_digest": "b30b01b6a12063ecb62805b62b61fb10527dd88ff65fed7640c5864e950fb583",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task22"
+    },
+    {
+      "digest": "aace28f83739f39c85f257a6f9ecc8f51965a150b221d8c5184991571fb2ea52",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task23",
+      "folder_digest": "4de3931b4f8ca7e5322b6429d26ba22c65c871393ae176e90d19b7c6837c4a47",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task23"
+    },
+    {
+      "digest": "e73bf0f0ea926fdfde4a49c4ea522a1aa6ad29958eab653597cc8cdeec3b0a6e",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task24",
+      "folder_digest": "57639e9e838e0dd4d4794d17ba28b163715be167ac03eb9e7588af5c7774ca0f",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task24"
+    },
+    {
+      "digest": "098b868b786f43d0f4868513eb93f2419885b89d013b51ae1c34fb60e6528315",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task25",
+      "folder_digest": "51aff684a3b33e56337e4f1177e24c875f77088bb5628a19e4ee826191a0f590",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task25"
+    },
+    {
+      "digest": "86f34d187897bab334795360f50a6368bd50961e7d0855e7ff510eb1f8b6f1eb",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task26",
+      "folder_digest": "92587a13aa1962a139e1b647feeccb101e6f1b8e1f7b934833ef5cfb5bc769e3",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task26"
+    },
+    {
+      "digest": "75ad9df3b377b516df6e7c7457358489384e2eec30aec012324a40808ad83412",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task27",
+      "folder_digest": "bee01634acda0849310565814425eb07cc8a48af7b0291dd3cdf0e373f0c16c2",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task27"
+    },
+    {
+      "digest": "1b849b36f9ebc867cbdb8e306504370255b9f07d85954041bfd67496e334a1df",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task28",
+      "folder_digest": "725e8acda07f0f7ebbd869ae446d78d6122b086162867cf90967fd506c40be92",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task28"
+    },
+    {
+      "digest": "67945a0a96b78d5d6240164b79eda7a896ce3b16cc99b0f0d4e94dcf507f3f40",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task3",
+      "folder_digest": "dd0b5c8544932b355f9f6f89d767a8b25a4faeb29ab23fdb311b66b60ac8efd8",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task3"
+    },
+    {
+      "digest": "f52cbcfbb820184b259d3169065e387d3c0b7c4a92d214e02450fecdda6095e2",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task4",
+      "folder_digest": "f82dcca4b3bab7390f69c503bcd1a818f5120df7667ec617c89724fe637be301",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task4"
+    },
+    {
+      "digest": "ef657bb30881d4841a1e23a53eb0baf0562042b60347006ce44d9ea22f161ea0",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task5",
+      "folder_digest": "0b3c69060696fbd66964eebd0b55804ed9ef4f54af02f30e292292ded3546dff",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task5"
+    },
+    {
+      "digest": "b2ad893c5feda32bb6967f62eadf12f70fe4658eb9e128c2ac93fc0c62324d43",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task6",
+      "folder_digest": "820728f4b5d1d3f691d8a14a7851f2c6aaf364e42928f378a962e790acd0bbe1",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task6"
+    },
+    {
+      "digest": "bab05f536e546615755bc463066318661f685986ae9b7aaf6cc12a360a1956d3",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task7",
+      "folder_digest": "13de5a2e6b97b2fdbc6251a2b2f58670db887169c77679acc660a6404721e65b",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task7"
+    },
+    {
+      "digest": "cb19683edb9dcab2af3f83558ad82214788820688b9f1f23dc182e5cb748a27d",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task8",
+      "folder_digest": "aad3e8b121b05c61c932333fea07950fd6f25307d4caf6bad2b5cf652b0cf4de",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task8"
+    },
+    {
+      "digest": "9041fc39a1fbdb7142101106a57e36be33844ca6f860b190f8f66680f62459a0",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "agentic-vbench-sequencing-task9",
+      "folder_digest": "a58fed9290ac42e409e16217317c100f8332a0dc41733e187a48e08fbe2d8698",
+      "task_id": "agentic-vbench/agentic-vbench-sequencing-task9"
+    },
+    {
+      "digest": "2831ba0747c019daeedde5ac8dc99f556ada1e5def25aeb3447f1860e090c66c",
+      "executable_files": [],
+      "folder": "boxing",
+      "folder_digest": "8e8e557d74cfc6f4117865641d47395a30f73936cbc2a7c9b238a0cc5f8dab24",
+      "task_id": "agentic-vbench/boxing"
+    },
+    {
+      "digest": "a33284b4f4583adc1f4db10c337010b32d99de733b19c4350299db6bb1eba10e",
+      "executable_files": [],
+      "folder": "comedy-knead",
+      "folder_digest": "3221b5df3f9478e034547ec38d1b4ca1ad3242ee4e899db2d143c2f71613bdbd",
+      "task_id": "agentic-vbench/comedy-knead"
+    },
+    {
+      "digest": "ff2195a7d5b9cccb8e4097fdb284740e567d515976f7c25a408251fa284865cc",
+      "executable_files": [],
+      "folder": "conf-tech",
+      "folder_digest": "6a7e9a038558b441fec9afa973427c4aa5f2b9c7c5f9a383249beed46947e5d8",
+      "task_id": "agentic-vbench/conf-tech"
+    },
+    {
+      "digest": "617cee0690d08df38c4b38c26081c030ebbcbfa64b6f537142872464050a1235",
+      "executable_files": [],
+      "folder": "einaudi-experience",
+      "folder_digest": "8531be2249afa1e4dbf470b4e905ef260102dd35b422e03a0c79ec951ad2d4dd",
+      "task_id": "agentic-vbench/einaudi-experience"
+    },
+    {
+      "digest": "d8f8fe327f20df489c32587f875f50d92154bbf1fbb911e5d3449f5d4c570d14",
+      "executable_files": [],
+      "folder": "event-apollo-11-50th-anniversary",
+      "folder_digest": "62006a28db3c005a06baafe623adebd30b1834e87ceead41eb59b94f391c2ca6",
+      "task_id": "agentic-vbench/event-apollo-11-50th-anniversary"
+    },
+    {
+      "digest": "1b458d3ec366f77945408e5203cc600e2786c9321fb1e4b3403d8588c3769602",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-codec-restore-task01",
+      "folder_digest": "0620a8f58f9ee25a6c286a4c7f3899871fef802874f0e9705492b0069b404d67",
+      "task_id": "agentic-vbench/exp-codec-restore-task01"
+    },
+    {
+      "digest": "cd4d1c3049bcb5b99df48b676baf9bfa2b3b07f826a470d733f8766cb3fefc54",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-color-shot-gobelins-task01",
+      "folder_digest": "120b62e93b6a5b824e10fe18195389f050f6f4fd23103689471289bb11d2cd99",
+      "task_id": "agentic-vbench/exp-color-shot-gobelins-task01"
+    },
+    {
+      "digest": "cef82b2d2508cb0698619dd491ad0dd49add91dbe5dd13a50e154dd30714da69",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-color-shot-v3-s1-task01",
+      "folder_digest": "009f732d1329dfcf121584c17e1f66fd504264bc21e066d887a8223da171cda2",
+      "task_id": "agentic-vbench/exp-color-shot-v3-s1-task01"
+    },
+    {
+      "digest": "2a3979a0f5de8cad2e069b87f0ddfc9e60908806f33ece6740a7027f347fc7f9",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-color-shot-visit-korea-task01",
+      "folder_digest": "0918cd37583b13fe8a3f483506bc9d8b141c16847a2bb041ef7e09a56c9491ba",
+      "task_id": "agentic-vbench/exp-color-shot-visit-korea-task01"
+    },
+    {
+      "digest": "eca7f787b21a83bc6206cbfe5bcaab8547d0605e4b28a38708f08629dfdcd8b2",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-content-cut-mkbhd-task01",
+      "folder_digest": "d9f9304ec50c397e94e7a7c495bbafd58eae66e73d9123f6dae5e3feabc5e01c",
+      "task_id": "agentic-vbench/exp-content-cut-mkbhd-task01"
+    },
+    {
+      "digest": "f17b1effeaff4aa2acb9293ac210fba3309d88ef7d4390e0e32a3e52900e7701",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-content-cut-wsj-task01",
+      "folder_digest": "f191e9bf2b926ba65d7bd8a01744fe61fc414b27c7774d31372677b6c095f855",
+      "task_id": "agentic-vbench/exp-content-cut-wsj-task01"
+    },
+    {
+      "digest": "cc4c643e4194a7ccb6e338e3ad8d310a770021dc1fd16daad4d292f0f5223dd3",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-deblur-gaussian-mkbhd-task01",
+      "folder_digest": "23dbbdffc91f70607b6a921c70bfca05fea80860020cb3601c5e0621680a76f8",
+      "task_id": "agentic-vbench/exp-deblur-gaussian-mkbhd-task01"
+    },
+    {
+      "digest": "96f2dc6011b990e9e70ca8c44c80cd7b871a2f71e444805e177cdee3733838f1",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-deblur-motion-f1-task01",
+      "folder_digest": "80c2622c868e966d0953a400944468f7f785aca986b92bcd2fd46d501fa08aa0",
+      "task_id": "agentic-vbench/exp-deblur-motion-f1-task01"
+    },
+    {
+      "digest": "0e8787321306cde9c827e43c3f2a135c45cd30c8289fe2fc5f6fae4d6eba12c0",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-declip-task01",
+      "folder_digest": "0eff0d1d0d366c19cd3c555a90bb447e9733836f03415ce5319bac7f81fc05bd",
+      "task_id": "agentic-vbench/exp-declip-task01"
+    },
+    {
+      "digest": "3d396a48e9f21b78e35f524756035ce092a9eac78a9da96bed8eab5ae6b6a0eb",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-dereverb-task01",
+      "folder_digest": "d8ebb7a51d90ac3ef9072f7bc91dca131f2e458643ab442bc6121be6fca236e7",
+      "task_id": "agentic-vbench/exp-dereverb-task01"
+    },
+    {
+      "digest": "3f7c0dc4833a21c25da2d1c1a3b10839821ff91a72cc21c33be0d3ff6a36627c",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-disfluency-interview-3-task01",
+      "folder_digest": "3ac0e7798efbb28a684e5447f84d188fe067124f37211858a71d27002f61730c",
+      "task_id": "agentic-vbench/exp-disfluency-interview-3-task01"
+    },
+    {
+      "digest": "6a54202b1e21bd540cc312a1119d397a80587732b720cd86ff7081181a7932b9",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-disfluency-interview-4-task01",
+      "folder_digest": "4c43639feeae552ff35581082e13e160d4a255293a66a56dd4e9a9714c6ae876",
+      "task_id": "agentic-vbench/exp-disfluency-interview-4-task01"
+    },
+    {
+      "digest": "f2b5211619b09ae1571c12d8812263cc3ff1cdad10d723566df3a92426af87b2",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-dns-denoise-task01",
+      "folder_digest": "77d15fdbd73bdbefe0547506040a71445648a65e98c59aa748ff5113c7b1fe06",
+      "task_id": "agentic-vbench/exp-dns-denoise-task01"
+    },
+    {
+      "digest": "a7a954fb1d8d8070daa76a6c58de35839ce500bab7c990e549ca66f038a96f3f",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-glitch-dup-long-task01",
+      "folder_digest": "a74fd6601099700c393474c2c0dff14b4c7b0cfa70ccd1475d389c76cfabe86e",
+      "task_id": "agentic-vbench/exp-glitch-dup-long-task01"
+    },
+    {
+      "digest": "80095ac9361670890a2f0a170680aab34a55f87bdef3d3a124c8bbe88104203c",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-sr-4x-shot-task01",
+      "folder_digest": "0657ba30fd88d4a7bc13bcece2f3e4eafd7350cad736f8321064a3b6c0688e80",
+      "task_id": "agentic-vbench/exp-sr-4x-shot-task01"
+    },
+    {
+      "digest": "8baffea2563fd651cc8d70f62e78522cf1bab7749ff417ecd61c61987db50dea",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-swap-car-task01",
+      "folder_digest": "261266c77d9a5911aa1d35c57a65cfa6b7265f613c9e5fe31ed6d739ba09fa40",
+      "task_id": "agentic-vbench/exp-swap-car-task01"
+    },
+    {
+      "digest": "4e8c3d8c0fbd9cd38a978e040721b3290187a6ea42e298a64809d30b39b0f03c",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-swap-product-task01",
+      "folder_digest": "3136cbb5cc941717573d4eeb0316c6c6ce756d273a666a7206887c13fa5ab8fb",
+      "task_id": "agentic-vbench/exp-swap-product-task01"
+    },
+    {
+      "digest": "0534830ae1dfc4efdd3099c702428538fb0a7570b94d43abe000b2e54eaead49",
+      "executable_files": [
+        "steps/solve/solution/solve.sh",
+        "steps/solve/tests/judge.py",
+        "steps/solve/tests/test.sh",
+        "steps/solve/workdir/setup.sh"
+      ],
+      "folder": "exp-voicebank-denoise-task01",
+      "folder_digest": "cd5717d2a56b185e4918637329fe19e59dd552c0fbe28b0a0bba253dc82f3f77",
+      "task_id": "agentic-vbench/exp-voicebank-denoise-task01"
+    },
+    {
+      "digest": "b0714aa9afdfc52dd6056d5fff50e2b6628a7a3aa76635afe6af65f1fabac99e",
+      "executable_files": [],
+      "folder": "film-2001-space-odyssey-trailer",
+      "folder_digest": "e1b0846273db1140d7d13ef8462a5afa046f16ca535b8f3e0bffb8ac518c4e39",
+      "task_id": "agentic-vbench/film-2001-space-odyssey-trailer"
+    },
+    {
+      "digest": "7d12beaa5a64bc704cfe7c64d801f65a84b5612d3c333d29c4f777a75420c19d",
+      "executable_files": [],
+      "folder": "film-casablanca-warner-4k-trailer",
+      "folder_digest": "a69fc8b7fd84d87a35864b2aa950bb8a2a557827b9a4b0d83f4f100dce60d351",
+      "task_id": "agentic-vbench/film-casablanca-warner-4k-trailer"
+    },
+    {
+      "digest": "2d258d27e1ce4c44d17f90439167d8bc96690f3861653cdab9d708f6c80da3e6",
+      "executable_files": [],
+      "folder": "film-in-the-mood-for-love-criterion-trailer",
+      "folder_digest": "210def0ce53989f26b5dcfb7530d8703e071eba013d864db6f0510bd9ef4f119",
+      "task_id": "agentic-vbench/film-in-the-mood-for-love-criterion-trailer"
+    },
+    {
+      "digest": "d1eca41f3f41c3a7e17aeb7df0bec8ae24f590dceb74f0eb517f93b3fee118d5",
+      "executable_files": [],
+      "folder": "film-memento-2000-three-minute-essay",
+      "folder_digest": "c3147bf0ae3687c7f23987859973f1edfd17776ab5386092a88621c25f9919b4",
+      "task_id": "agentic-vbench/film-memento-2000-three-minute-essay"
+    },
+    {
+      "digest": "1f7815e1ae0b5d2b7bfe27f1a0c5a305ae31b935e69d919bdfde9322579b012c",
+      "executable_files": [],
+      "folder": "film-mulholland-drive-lynch-essay",
+      "folder_digest": "e2624bb6da3487bef5cde701e4433188264467c42df395ca998772dc97a73bc0",
+      "task_id": "agentic-vbench/film-mulholland-drive-lynch-essay"
+    },
+    {
+      "digest": "c84c455b304962a02b61ea85d85cf59375e721313cdbd3b73a36003215b28f8c",
+      "executable_files": [],
+      "folder": "film-oldboy-neon-trailer",
+      "folder_digest": "db732fe410bc3c6390a7d40cf6011770db2b9cd55be8a46229fb3454ac2e7fee",
+      "task_id": "agentic-vbench/film-oldboy-neon-trailer"
+    },
+    {
+      "digest": "6a84550b7d7db458aabb43001a846e0c9c39ec510cf0681b2789803d10a6caba",
+      "executable_files": [],
+      "folder": "film-parasite-2019-neon-trailer",
+      "folder_digest": "2dc5e10f4acc7b59093fc754361f90f9b0aef4aa7c30d6318ef3480aef14149a",
+      "task_id": "agentic-vbench/film-parasite-2019-neon-trailer"
+    },
+    {
+      "digest": "a31ee9c58ab8dbc8fd64438d0e2849a226169f9b4f2f23ac6af3ba2d6b080694",
+      "executable_files": [],
+      "folder": "film-stop-making-sense-a24-trailer",
+      "folder_digest": "06b711f518b4e1ec24986175eee5d7bbad9a67632460f81a65d507165381c43c",
+      "task_id": "agentic-vbench/film-stop-making-sense-a24-trailer"
+    },
+    {
+      "digest": "f71ea060fe2e2bc7d8a2f148acbc311735bc30244cf0b6a7b9a1dcbf9eb928a7",
+      "executable_files": [],
+      "folder": "football",
+      "folder_digest": "2e3bba44ff2a8188e57fb41c4d171e2073764aa52f06d27afd1891ba4fa34265",
+      "task_id": "agentic-vbench/football"
+    },
+    {
+      "digest": "1bcf09a65ebca6f81054d1435c7bb13b200c4e998660a38479d947fe43c0d91e",
+      "executable_files": [],
+      "folder": "horror-raremedium",
+      "folder_digest": "7eb15de6b0f4244ac057623c36ca89e6ecfa577ad6b216dd084f13809b19705d",
+      "task_id": "agentic-vbench/horror-raremedium"
+    },
+    {
+      "digest": "ec9dbf66bb1f196ac1b547af509ada8213c0abb1b737242ecbe6d5178d8c7a72",
+      "executable_files": [],
+      "folder": "late-night",
+      "folder_digest": "3156bbf04a2bb7f849d50ada6ff81ff4cad5850f1f2e85f5e3263fb330305bac",
+      "task_id": "agentic-vbench/late-night"
+    },
+    {
+      "digest": "ea0ded3f17c5d920d8698e78408f68c4a6138ed9adc6f19088dc1b3ef9480d82",
+      "executable_files": [],
+      "folder": "music-bts-butter-highlight-teaser",
+      "folder_digest": "8424684a10ff9305dbe8dba8f1d17a035ff5a95383676e32390f89f4ef8f0c29",
+      "task_id": "agentic-vbench/music-bts-butter-highlight-teaser"
+    },
+    {
+      "digest": "af5a62bcbcc445ecdf5c64e0fa9af99c5280f2773c5c449bbd9e9438aeeb7a5b",
+      "executable_files": [],
+      "folder": "panel",
+      "folder_digest": "88cf071b23eff233c8452529f4704277d2858c6466457b8e4c43f142c31d4c79",
+      "task_id": "agentic-vbench/panel"
+    },
+    {
+      "digest": "8f8a026e5a9734c800998a51ad9f4fb06690919579acaf9ed9ae85f74fe418f3",
+      "executable_files": [],
+      "folder": "romance-pickup",
+      "folder_digest": "9af486799655ede5e620155897febe82053bda6118cf2f53971116e3025935dc",
+      "task_id": "agentic-vbench/romance-pickup"
+    },
+    {
+      "digest": "01544488f819603d1ed532278e9b3a5fad09cac24c39467410bd426a80cdcc20",
+      "executable_files": [],
+      "folder": "scifi-lie",
+      "folder_digest": "577a5874daa6ffb0eb6587c70e0af1b98f47859c91c8e15c71055fb3a786a100",
+      "task_id": "agentic-vbench/scifi-lie"
+    },
+    {
+      "digest": "e2da5e959ab899d0fa78931a9ff72f7d00bf5f415c39684adb745df5237885cd",
+      "executable_files": [],
+      "folder": "silent-piper",
+      "folder_digest": "215f148bd0fbc96de8f3681454fd88c9bfa8dd3102260625b077718b68c0ca88",
+      "task_id": "agentic-vbench/silent-piper"
+    },
+    {
+      "digest": "96846b697eb4fecacbd0107a9af1dbfb4b7814bfec9d5b0ac7319cea39957cd5",
+      "executable_files": [],
+      "folder": "skateboarding",
+      "folder_digest": "9fdbdf2caba29f04be2fde81b69aac953f72e339504cd9cf79c5574e95881882",
+      "task_id": "agentic-vbench/skateboarding"
+    },
+    {
+      "digest": "13bbd26c6bb7d6a6504d48b808f1bf1ea170bba4cbfa18c132ea38684773f569",
+      "executable_files": [],
+      "folder": "skating",
+      "folder_digest": "dd55466a534348ab5473e297b22c91851148d16e83e65af2af65be55e646e062",
+      "task_id": "agentic-vbench/skating"
+    },
+    {
+      "digest": "9b796214fea8c16d62930dfbff8a56ae1a538a969a3671ff171321b00e27ea33",
+      "executable_files": [],
+      "folder": "soccer",
+      "folder_digest": "450390bbfcd390bdcddfab12f45b53bdd872b9e776bfe5fcb03190516782e740",
+      "task_id": "agentic-vbench/soccer"
+    },
+    {
+      "digest": "ac860b5ef2f5c430ef5a09f976ce2c3ee1752b04017b2902f8f7584e2e8eb84c",
+      "executable_files": [],
+      "folder": "sports-bolt-beijing-2008-100m",
+      "folder_digest": "039244ff0611545304f24acd27cfd942a5dcd4ddeabedc706fa3e7d381910923",
+      "task_id": "agentic-vbench/sports-bolt-beijing-2008-100m"
+    },
+    {
+      "digest": "a1b6b96b46134ab2f3dbe9e3e729cfbaa064fc24a339b6924493c88537cc69b2",
+      "executable_files": [],
+      "folder": "sports-federer-nadal-wimbledon-2008",
+      "folder_digest": "0bb65f2fdc4ac127ff06fbb3b5b8b32ba1399ccef8f6c731f1267fed5a0ea4c8",
+      "task_id": "agentic-vbench/sports-federer-nadal-wimbledon-2008"
+    },
+    {
+      "digest": "3d31357feabdfbb2660d288334aa0675a5a9cdcb8ec2a28a3149a1ebb405e2d9",
+      "executable_files": [],
+      "folder": "sports-tony-hawk-900-1999-v2",
+      "folder_digest": "12e33daa132fac065f87e28a47a422d5491adfe5a5cd29caca1b4c88f6eb3986",
+      "task_id": "agentic-vbench/sports-tony-hawk-900-1999-v2"
+    },
+    {
+      "digest": "3a81e9b3d52a0e83a79f5d6fe87c6c4fdc35675e42779b0e71a88bd6c1cac4bd",
+      "executable_files": [],
+      "folder": "sports-wc2022-final-argentina-france",
+      "folder_digest": "9d89dc82c4db76220d7da0cd0192e301428a527b538a1297b2557e9f868b2541",
+      "task_id": "agentic-vbench/sports-wc2022-final-argentina-france"
+    },
+    {
+      "digest": "1ca3d5b8d951f878272ce311a2dbf3d186a9ef828c94ebfebb86fe4afdad149e",
+      "executable_files": [],
+      "folder": "sports-yuna-kim-vancouver-2010",
+      "folder_digest": "d8156282508901c00d00ea8ae94dbdb62b0590f69eec4805557fe3dac12d5438",
+      "task_id": "agentic-vbench/sports-yuna-kim-vancouver-2010"
+    },
+    {
+      "digest": "17e17649edb7cf67189898e15e9610effb28fa90c8419ed92994d269a0ae3533",
+      "executable_files": [],
+      "folder": "standup",
+      "folder_digest": "946b2775c9ca1ef4db9e2c083c24759986fdac24ca1dc59e1f9e1f013b7f800a",
+      "task_id": "agentic-vbench/standup"
+    },
+    {
+      "digest": "d6aea2cd2022ffd351673ff3182c97ca5d9bf025eb62513f64120b3f959c8e2e",
+      "executable_files": [],
+      "folder": "talk-greta-un-climate-2019",
+      "folder_digest": "a8cc242d2334ae49bacf3987ca143aba8164cb4d8f3eca237c2997dfc47a63a5",
+      "task_id": "agentic-vbench/talk-greta-un-climate-2019"
+    },
+    {
+      "digest": "94f48da9e364f16d9e20ffdd94e1a2c63f50213dca5e110e869b7895c5645533",
+      "executable_files": [],
+      "folder": "talk-mlk-i-have-a-dream",
+      "folder_digest": "d2cda12efbf508e0550a5cda572635c4c41234c2f2334eebee1503026a6747d0",
+      "task_id": "agentic-vbench/talk-mlk-i-have-a-dream"
+    },
+    {
+      "digest": "a8576316cbbd5a3bff760ce3128529990796b5df260961e993b7295597b5992f",
+      "executable_files": [],
+      "folder": "talk-tim-urban-procrastinator-ted",
+      "folder_digest": "ab1fd3bf9c5a3c035c6424c56cb254399a9c616b98e92563f9eb6b5e1878d0fe",
+      "task_id": "agentic-vbench/talk-tim-urban-procrastinator-ted"
+    },
+    {
+      "digest": "20c89aaf0b5f6c3ab6a2cded4de483f525307ff11299f4493180bbe31084be7f",
+      "executable_files": [],
+      "folder": "ted",
+      "folder_digest": "c23bd27bf2a5f8ff1d839d75d02a3b6d61246c0f238ab5a0428874924b3ed93e",
+      "task_id": "agentic-vbench/ted"
+    },
+    {
+      "digest": "7a6024ea6d980c912614394028ecf53c49592a86eacd7c6aa5287445026341c3",
+      "executable_files": [],
+      "folder": "tennis",
+      "folder_digest": "d2406e2d6d9b801ef639ab73667cc8d3926199fe8cfbfd6180704cc7cbf3bda6",
+      "task_id": "agentic-vbench/tennis"
+    },
+    {
+      "digest": "02c4d1954f7b22058359909574598b2eead5a30344629113314f15ccb151b7ff",
+      "executable_files": [],
+      "folder": "this-is-america",
+      "folder_digest": "bee9c025219392b6f1bade5d35455c16b319bb48792d390dc7e3844203c2e01b",
+      "task_id": "agentic-vbench/this-is-america"
+    }
+  ],
+  "taskset_id": "agentic_vbench",
+  "taskset_version": "0.1.0"
+}

@@ -1,0 +1,6 @@
+[dataset]
+name = "scale-ai/swe-interact"
+
+[gym]
+type = "benchmark"
+license = "Apache 2.0"

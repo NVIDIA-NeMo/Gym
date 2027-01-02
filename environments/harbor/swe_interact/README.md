@@ -5,9 +5,14 @@ SWE-bench Pro) into user-driven sessions. Its [dataset](https://github.com/scale
 through the generic `harbor` environment server:
 
 ```sh
-git clone https://github.com/scaleapi/SWE-Interact.git
+folder=environments/harbor/swe_interact
+source_dir=$(mktemp -d)
+git clone https://github.com/scaleapi/SWE-Interact.git "$source_dir"
+git -C "$source_dir" archive 1ae6d90b1ebea3d667a3f5ea21411c68514446f3:data/multiturn | tar -x -C "$folder"
+gym dataset index "$folder" --output "$folder/taskset-index.json" --check
+
 export USER_MODEL_BASE_URL=<openai-compatible endpoint> USER_MODEL_API_KEY=<key>
-gym eval run SWE-Interact/data/multiturn --agent codex_agent --sandbox opensandbox \
+gym eval run swe_interact --agent codex_agent --sandbox opensandbox \
   --config environments/harbor/swe_interact/swe_interact.yaml \
   --model-type openai_model --model <model> --model-url <url>
 ```

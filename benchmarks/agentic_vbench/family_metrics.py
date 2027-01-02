@@ -24,6 +24,13 @@ def task_families(entry: Path) -> dict[str, str]:
     families: dict[str, str] = {}
     for path in sorted(entry.glob("*/task_data.json")):
         families[path.parent.name] = json.loads(path.read_text())["family"]
+    # Registered runs use the Harbor name. Earlier runs and unregistered entries use the folder name.
+    index = entry / "taskset-index.json"
+    if index.is_file():
+        for task in json.loads(index.read_text())["tasks"]:
+            folder = task.get("folder")
+            if folder in families:  # Preparation can select just a subset of the indexed families.
+                families[task["task_id"]] = families[folder]
     return families
 
 

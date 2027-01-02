@@ -51,7 +51,7 @@ ENTRY_DIR = ENTRIES_DIR / ENTRY_NAME
 TASK_DATA_FILE = "task_data.json"
 FAMILY_FOLDER_PREFIX = "agentic_vbench_"
 # The files an entry commits beside its tasks: what the repository's .gitignore keeps under environments/harbor/.
-ENTRY_FILES = ("README.md", "dataset.toml", "task_data.py")
+ENTRY_FILES = ("README.md", "dataset.toml", "taskset-index.json", "task_data.py")
 ENTRY_SUFFIXES = (".yaml",)
 RECORDS_DIR = ".records"
 FAMILIES_ENV_VAR = "AGENTIC_VBENCH_HARBOR_FAMILIES"
