@@ -70,6 +70,37 @@ def test_reservations_do_not_rewrite_the_configuration_identity(prepared_run):
     assert RunManifest.model_validate_json(manifest_path_for(output).read_bytes()).next_attempt == {"0-0": 1, "1-0": 1}
 
 
+@pytest.mark.parametrize("failed", [False, True])
+def test_outcome_with_surrogates_can_be_saved_and_reopened(prepared_run, failed):
+    output, prepare = prepared_run
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        row, other = store.pending(3)
+        store.record_dispatches([row, other])
+        payload = {"response": {"parts": ["café", "\ud83d\ude80", "x\ud800y\udfff"]}}
+        if failed:
+            payload["_ng_failure_class"] = "agent_run_error"
+        store.record_outcome(row | payload)
+        store.record_outcome(other | {"reward": 1.0})
+
+    saved = RolloutStore.read(output)
+    first = list(saved.failures())[0] if failed else saved.selected("success")[0]
+    assert first["response"]["parts"] == ["café", "🚀", "x�y�"]
+    assert saved.selected("success")[-1]["reward"] == 1.0
+
+
+def test_unicode_repair_cannot_overwrite_keys_or_hide_other_encoding_errors(prepared_run):
+    output, prepare = prepared_run
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        row, _ = store.pending(3)
+        store.record_dispatch(row)
+        before = snapshot(output)
+        with pytest.raises(ValueError, match="merge distinct rollout keys"):
+            store.record_outcome(row | {"response": {"\ud800": 1, "\ufffd": 2}})
+        with pytest.raises(orjson.JSONEncodeError, match="not JSON serializable"):
+            store.record_outcome(row | {"response": object()})
+        assert snapshot(output) == before
+
+
 def test_invalid_outcomes_are_rejected_before_appending_bytes(prepared_run):
     output, prepare = prepared_run
     with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
