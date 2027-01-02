@@ -74,6 +74,7 @@ from nemo_gym.server_runtime.supervisor.server_supervisor import (
     ServerSupervisor,
     _resolve_server_dir,
 )
+from nemo_gym.server_runtime.supervisor_pipe import SUPERVISOR_PIPE_ENV
 
 
 @pytest.fixture(autouse=True)
@@ -878,6 +879,9 @@ class TestServerSupervisorRayStartup:
         # Servers that don't declare Ray can't quietly start a private cluster on their first Ray call.
         auto_connect = run_command.call_args.kwargs["extra_env"].get("RAY_ENABLE_AUTO_CONNECT")
         assert auto_connect == (None if expect_ray else "0")
+        # Every server can tell when the process that started it is gone.
+        (read_fd,) = run_command.call_args.kwargs["pass_fds"]
+        assert run_command.call_args.kwargs["extra_env"][SUPERVISOR_PIPE_ENV].split()[0] == str(read_fd)
 
     def test_ray_server_without_ray_installed_fails_before_launching_anything(
         self, monkeypatch: MonkeyPatch, tmp_path: Path

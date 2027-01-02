@@ -1,9 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
+import gc
 import os
 import shlex
 import signal
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +21,7 @@ import nemo_gym.server_runtime.supervisor.server_supervisor as server_supervisor
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import SERVER_SHUTDOWN_TIMEOUT_SECONDS_KEY_NAME
 from nemo_gym.server_runtime.supervisor.server_venv import run_command
+from nemo_gym.server_runtime.supervisor_pipe import SupervisorPipe
 
 
 def _supervisor(processes, grace_s=0.1):
@@ -229,3 +233,101 @@ def test_shutdown_uses_shared_grace_and_reap_deadlines(monkeypatch):
         for i, call in enumerate(calls)
         if call[0] == "wait" and call[2] == pytest.approx(server_supervisor._FORCE_KILL_REAP_TIMEOUT_SEC)
     )
+
+
+@pytest.mark.parametrize("ending", [signal.SIGHUP, signal.SIGKILL])  # a closed terminal, `kill -9`
+def test_server_and_its_children_stop_when_the_supervisor_process_is_gone(tmp_path, ending):
+    ready, stopped, child_pid = tmp_path / "ready", tmp_path / "stopped", tmp_path / "child_pid"
+    (tmp_path / "server.py").write_text(
+        f"""
+import signal, subprocess, sys, time
+from pathlib import Path
+from nemo_gym.server_runtime.supervisor_pipe import stop_when_supervisor_is_gone
+stop_when_supervisor_is_gone()  # as run_webserver does
+def stop(*_):
+    print('cleanup writes to stdout', flush=True)
+    print('cleanup writes to stderr', file=sys.stderr, flush=True)
+    Path({str(stopped)!r}).touch()
+    sys.exit(0)
+signal.signal(signal.SIGINT, stop)
+child = subprocess.Popen([sys.executable, '-c',
+    'import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); print(1, flush=True); time.sleep(60)'],
+    stdout=subprocess.PIPE)
+child.stdout.readline()
+Path({str(child_pid)!r}).write_text(str(child.pid))
+Path({str(ready)!r}).touch()
+while True:
+    time.sleep(0.01)
+"""
+    )
+    # Both of the server's output streams are pipes to the supervisor's process, so they break when it ends.
+    supervisor = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            f"""
+import shlex, sys, time
+from pathlib import Path
+from subprocess import PIPE
+from omegaconf import OmegaConf
+from nemo_gym.server_runtime.supervisor.server_venv import run_command
+from nemo_gym.server_runtime.supervisor_pipe import SupervisorPipe
+pipe = SupervisorPipe(shutdown_timeout_seconds=1)
+server = run_command(shlex.join([sys.executable, {str(tmp_path / "server.py")!r}]), Path({str(tmp_path)!r}),
+    global_config_dict=OmegaConf.create({{"uv_cache_dir": {str(tmp_path)!r}}}), extra_env=pipe.server_env,
+    stdout_target=PIPE, stderr_target=PIPE, start_new_session=True, pass_fds=(pipe.read_fd,))
+print(server.pid, flush=True)
+time.sleep(60)
+""",
+        ],
+        stdout=subprocess.PIPE,
+    )
+    group = int(supervisor.stdout.readline())
+    try:
+        _wait_for(ready, supervisor, timeout_s=30)
+        child = int(child_pid.read_text())
+        supervisor.send_signal(ending)
+        supervisor.wait(timeout=5)
+
+        deadline = time.monotonic() + 10
+        while _running(child) and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        assert stopped.exists()  # the server ran its own shutdown to the end
+        assert not _running(child)  # which left behind a child that ignores the interrupt
+    finally:
+        supervisor.kill()
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGKILL)
+
+
+def test_server_keeps_running_when_a_caller_only_drops_its_supervisor(tmp_path):
+    # A trainer can start the servers and keep nothing but their addresses.
+    pipe = SupervisorPipe(shutdown_timeout_seconds=0)
+    read_fd, server_env = pipe.read_fd, pipe.server_env
+    ready = tmp_path / "ready"
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            f"""
+import time
+from pathlib import Path
+from nemo_gym.server_runtime.supervisor_pipe import stop_when_supervisor_is_gone
+stop_when_supervisor_is_gone()
+Path({str(ready)!r}).touch()
+time.sleep(60)
+""",
+        ],
+        env=os.environ | server_env,
+        pass_fds=(read_fd,),
+        start_new_session=True,
+    )
+    try:
+        _wait_for(ready, process, timeout_s=30)
+        del pipe
+        gc.collect()
+        with pytest.raises(subprocess.TimeoutExpired):
+            process.wait(timeout=0.5)
+    finally:
+        _kill_group(process)

@@ -107,6 +107,7 @@ from nemo_gym.server_runtime.request_handling.session_routing import (
     install_session_routing,
 )
 from nemo_gym.server_runtime.request_handling.trace_context import install_trace_context_path
+from nemo_gym.server_runtime.supervisor_pipe import stop_when_supervisor_is_gone
 from nemo_gym.server_runtime.uvicorn_reuse_port import reuse_port_supported, run_with_reuse_port
 from nemo_gym.telemetry._fallbacks import is_span_group_enabled
 from nemo_gym.telemetry.connection_pool import (
@@ -821,6 +822,7 @@ repr(e): {repr(e)}"""
     @classmethod
     def run_webserver(cls) -> Optional[FastAPI]:  # pragma: no cover
         _unblock_shutdown_signals()
+        stop_when_supervisor_is_gone()
         startup = ServerStartupTimeline(
             getenv(NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME, cls.__name__),
             _telemetry_server_type(cls),

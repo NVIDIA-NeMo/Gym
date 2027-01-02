@@ -81,6 +81,7 @@ from nemo_gym.server_runtime.supervisor.server_venv import (
     run_command,
     setup_env_command,
 )
+from nemo_gym.server_runtime.supervisor_pipe import SupervisorPipe
 from nemo_gym.telemetry.config import MemoryProfilingConfig
 from nemo_gym.telemetry.memory import MemoryProfiler, ServerMemoryTarget, process_tree_memory_supported
 from nemo_gym.telemetry.metrics import record_active_servers
@@ -783,6 +784,8 @@ class ServerSupervisor:  # pragma: no cover
     _config_dict_file: Path | None = None
     # The run's token and its file, from the start of the servers until shutdown.
     _run_token: Optional["_RunToken"] = None
+    # Tells the servers when this process is gone, from their start until shutdown.
+    _supervisor_pipe: SupervisorPipe | None = None
 
     def __init__(
         self, *, use_current_environment: bool = False, stop_requested: Callable[[], bool] | None = None
@@ -937,6 +940,7 @@ class ServerSupervisor:  # pragma: no cover
         self._startup.mark("start_head_server")
 
         self._server_instance_display_configs: List[ServerInstanceDisplayConfig] = []
+        self._supervisor_pipe = SupervisorPipe(self._server_shutdown_timeout_seconds)
 
         start_time = time()
 
@@ -965,6 +969,7 @@ class ServerSupervisor:  # pragma: no cover
                 # starting a private cluster in each of its processes.
                 extra_env[RAY_ENABLE_AUTO_CONNECT_ENV_VAR_NAME] = "0"
             extra_env |= self._startup.server_env(top_level_path, first_key)
+            extra_env |= self._supervisor_pipe.server_env
             process = self._spawn_server(
                 top_level_path,
                 command,
@@ -972,6 +977,7 @@ class ServerSupervisor:  # pragma: no cover
                 project_root=_project_root(dir_path),
                 extra_env=extra_env,
                 start_new_session=True,
+                pass_fds=(self._supervisor_pipe.read_fd,),
             )
             self._check_startup_stop()
             # In dry run mode, wait for each setup command to finish before starting the next.
@@ -1078,6 +1084,7 @@ class ServerSupervisor:  # pragma: no cover
         extra_env: Dict[str, str],
         global_config_dict: DictConfig | None = None,
         start_new_session: bool = False,
+        pass_fds: tuple[int, ...] = (),
     ) -> Popen:
         """Start one server, forwarding the stream its errors go to and keeping that stream's tail for poll()."""
         if global_config_dict is None:
@@ -1094,6 +1101,7 @@ class ServerSupervisor:  # pragma: no cover
             stderr_target=None if merged else PIPE,
             extra_env=extra_env,
             start_new_session=start_new_session,
+            pass_fds=pass_fds,
         )
         self._processes[server_name] = process
         self._output_tails[server_name] = (
@@ -1400,6 +1408,9 @@ rpc_client.h:203: Failed to connect to GCS within 60 seconds. GCS may have been 
             and all(process.returncode in (0, -SIGINT) for process in self._processes.values())
         )
         self._processes = dict()
+        if self._supervisor_pipe is not None:
+            self._supervisor_pipe.close()
+            self._supervisor_pipe = None
 
         # After the servers, so requests they were still finishing can drain through it. It gets its
         # own, longer grace period (`sidecar.shutdown_grace`).

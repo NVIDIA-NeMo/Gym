@@ -24,6 +24,7 @@ import socket
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import itsdangerous
@@ -55,6 +56,7 @@ from nemo_gym.config.global_config import (
     scoped_global_config_dict,
 )
 from nemo_gym.core.run_token import RUN_TOKEN_ENV
+from nemo_gym.server_runtime import supervisor_pipe
 from nemo_gym.server_runtime.base_resources_server import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
@@ -77,6 +79,7 @@ from nemo_gym.server_runtime.request_handling.errors import (
     _validation_body_shape,
     _validation_exception_handler,
 )
+from nemo_gym.server_runtime.supervisor_pipe import SUPERVISOR_PIPE_ENV
 from nemo_gym.utils.server_process import IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME
 
 
@@ -1722,6 +1725,22 @@ class TestRunWebserverProxyKwargs:
             pool.submit(launch_from_a_ray_worker_thread).result()
 
         assert not {signal.SIGINT, signal.SIGTERM} & self.blocked_signals_at_run
+
+    def test_server_stops_when_its_supervisor_is_gone(self, monkeypatch: MonkeyPatch) -> None:
+        read_fd, write_fd = os.pipe()
+        monkeypatch.setenv(SUPERVISOR_PIPE_ENV, f"{read_fd} 1.0")
+        stopping = Event()
+        monkeypatch.setattr(supervisor_pipe, "_wait_and_stop", lambda fd, _: os.read(fd, 1) or stopping.set())
+        try:
+            self._capture_uvicorn_kwargs(monkeypatch, {}, num_workers=1)
+            assert not stopping.is_set()
+        finally:
+            os.close(write_fd)
+
+        assert stopping.wait(timeout=5)
+        # A process this server starts must not wait on a descriptor number that means something else to it.
+        assert SUPERVISOR_PIPE_ENV not in os.environ
+        os.close(read_fd)
 
     def test_server_without_a_reason_runs_several_workers(self, monkeypatch: MonkeyPatch) -> None:
         kwargs = self._capture_uvicorn_kwargs(monkeypatch, {}, num_workers=2)
