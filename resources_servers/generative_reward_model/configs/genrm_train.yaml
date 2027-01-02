@@ -53,5 +53,6 @@ generative_reward_model_environment_server:
       agent_server:
         type: responses_api_agents
         name: generative_reward_model_simple_agent
+      # Training keeps this grant: without it, a made-up tool call is a retryable failure that stops synchronous GRPO.
       resources_tool_transports:
       - direct_http

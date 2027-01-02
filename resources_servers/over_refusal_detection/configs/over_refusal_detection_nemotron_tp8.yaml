@@ -162,6 +162,7 @@ over_refusal_detection_environment_server:
       agent_server:
         type: responses_api_agents
         name: over_refusal_detection_simple_agent
+      # Training keeps this grant: without it, a made-up tool call is a retryable failure that stops synchronous GRPO.
       resources_tool_transports:
       - direct_http
 
@@ -175,5 +176,6 @@ xstest_eval_environment_server:
       agent_server:
         type: responses_api_agents
         name: xstest_eval_agent
+      # Training keeps this grant: without it, a made-up tool call is a retryable failure that stops synchronous GRPO.
       resources_tool_transports:
       - direct_http
