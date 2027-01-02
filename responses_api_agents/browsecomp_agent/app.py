@@ -20,7 +20,7 @@ import os
 import re
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, List, Literal, Optional
 from uuid import uuid4
@@ -85,7 +85,7 @@ from nemo_gym.server_runtime import (
     DirectHTTPToolAccess,
     MCPToolAccess,
 )
-from nemo_gym.trajectory import AgentObservationBundle, ObservationGap
+from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ModelCallRef, ObservationGap
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.browsecomp_agent.sandbox import (
     _ERROR_DETAIL_CHARS,
@@ -314,12 +314,81 @@ def _is_infrastructure_failure(exc: BaseException) -> bool:
     return isinstance(exc, (aiohttp.ClientConnectionError, TimeoutError))
 
 
+# A session runs one activation, so its loop is the episode's only invocation.
+_INVOCATION_ID = "root"
+
+
 @dataclass
 class BrowsecompAgentSessionState(AgentSessionState):
     """An Environment Server episode: its grant to the resources server and the cookie jar its tool calls carry."""
 
     tool_access: DirectHTTPToolAccess | None
     resources_cookies: dict[str, str]
+    # The model calls whose output and usage the loop's reply carries, one per turn.
+    model_calls: list[ModelCallRef] = field(default_factory=list)
+    # Whether the loop also made a model call that its reply leaves out, or that has no response ID.
+    has_unreferenced_model_calls: bool = False
+
+    def record_turn(self, model_ref: ModelServerRef, response_id: str | None) -> None:
+        if response_id:
+            self.model_calls.append(ModelCallRef(model_ref=model_ref, response_id=response_id))
+        else:
+            self.has_unreferenced_model_calls = True
+
+    def observations(
+        self, reply: NeMoGymResponse | None = None, *, error_type: str | None = None
+    ) -> AgentObservationBundle:
+        """What the loop did: rollout collection builds one turn from each model call referenced here.
+
+        Without a ``reply`` the loop failed with ``error_type``, or was interrupted when that is not set either.
+        """
+        stop_reason = getattr(reply, "stop_reason", None)
+        if error_type is not None or (reply is not None and reply.status == "failed"):
+            status = "failed"
+        else:
+            status = "completed" if stop_reason == "answered" else "incomplete"
+        gaps = [
+            ObservationGap(
+                code="tool_timing_unavailable",
+                invocation_id=_INVOCATION_ID,
+                detail="Tool calls and their outputs are in the response; when each one ran is not recorded.",
+            )
+        ]
+        if self.has_unreferenced_model_calls:
+            gaps.append(
+                ObservationGap(
+                    code="turn_model_call_scope_incomplete",
+                    invocation_id=_INVOCATION_ID,
+                    detail="The response leaves out model calls that a context reset or an empty-answer retry dropped, "
+                    "or a model call has no response ID.",
+                )
+            )
+        return AgentObservationBundle(
+            source="browsecomp",
+            records=[
+                AgentInvocation(
+                    invocation_id=_INVOCATION_ID,
+                    in_session=True,
+                    status=status,
+                    stop_reason="max_iterations" if stop_reason == "max_steps" else stop_reason,
+                    error_type=error_type,
+                    model_calls=self.model_calls,
+                )
+            ],
+            gaps=gaps,
+        )
+
+
+def _receipt_observations(receipt: dict[str, JsonValue] | None) -> AgentObservationBundle:
+    """The observations in the sandbox runner's receipt, or a gap that says why there are none."""
+    try:
+        return AgentObservationBundle.model_validate((receipt or {})["agent_observations"])
+    except (KeyError, ValidationError) as error:
+        # Missing evidence must not fail the close of a rollout that has an answer to grade.
+        return AgentObservationBundle(
+            source="browsecomp",
+            gaps=[ObservationGap(code="observation_capture_failed", detail=type(error).__name__)],
+        )
 
 
 def _cookie_values(cookies: Any) -> dict[str, str]:
@@ -542,15 +611,7 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             resources_cookies=state.resources_cookies,
-            agent_observations=AgentObservationBundle(
-                source="browsecomp",
-                gaps=[
-                    ObservationGap(
-                        code="native_turn_evidence_unavailable" if artifacts else "observation_capture_failed",
-                        detail="Evaluation capability: model captures and raw output are retained; native invocation/turn records are not emitted.",
-                    )
-                ],
-            ),
+            agent_observations=_receipt_observations(artifacts),
         )
 
     async def _session_token_count(
@@ -647,6 +708,9 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
                 f"reason=empty_output_after_think_strip",
                 flush=True,
             )
+            # The next attempt's reply carries only its own output and usage.
+            state.model_calls.clear()
+            state.has_unreferenced_model_calls = True
 
     def _model_request_failure(
         self, body: NeMoGymResponseCreateParamsNonStreaming, error: aiohttp.ClientResponseError
@@ -930,6 +994,8 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
                         new_outputs = self._extract_last_rounds(new_outputs)
                     else:
                         new_outputs = []
+                    if session is not None:
+                        session.has_unreferenced_model_calls = True
                     continue
                 # else: the warned board-save turn is in flight — the armed reset
                 # fires at the end of this iteration, once its tool calls have run.
@@ -939,6 +1005,8 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
             full_trajectory.extend(output)
 
             usage = accumulate_response_usage(usage, model_response.usage)
+            if session is not None:
+                session.record_turn(self.config.model_server, model_response.id)
 
             if model_response.incomplete_details and model_response.incomplete_details.reason == "max_output_tokens":
                 # The cut is the model's own when it used the whole requested output budget. Otherwise the context

@@ -33,7 +33,11 @@ from nemo_gym.core import (
     TaskId,
 )
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
-from responses_api_agents.browsecomp_agent.app import BrowsecompAgent, BrowsecompAgentConfig
+from responses_api_agents.browsecomp_agent.app import (
+    BrowsecompAgent,
+    BrowsecompAgentConfig,
+    BrowsecompAgentSessionState,
+)
 from responses_api_agents.browsecomp_agent.sandbox import BrowsecompSandboxSession
 
 
@@ -74,9 +78,9 @@ def _tool_call(keystrokes: str) -> NeMoGymResponseFunctionToolCall:
     )
 
 
-def _model_response(*output) -> dict:
+def _model_response(*output, response_id: str = "resp") -> dict:
     return NeMoGymResponse(
-        id="resp",
+        id=response_id,
         created_at=0.0,
         model="policy",
         object="response",
@@ -144,7 +148,16 @@ def _agent(model_replies: list, monkeypatch: pytest.MonkeyPatch, **config) -> tu
     async def execute_loop(self, request, body, state):
         from fastapi import Response
 
-        return await self._run_session_loop(request, Response(), body, state)
+        loop_state = BrowsecompAgentSessionState(
+            request=state.request, tool_access=state.tool_access, resources_cookies=state.resources_cookies
+        )
+        reply = await self._run_session_loop(request, Response(), body, loop_state)
+        state.resources_cookies = loop_state.resources_cookies
+        state.session.artifacts = {
+            "agent_observations": loop_state.observations(reply).model_dump(mode="json"),
+            "resources_cookies": loop_state.resources_cookies,
+        }
+        return reply
 
     monkeypatch.setattr(BrowsecompAgent, "_sandbox_responses", execute_loop)
     agent = BrowsecompAgent(
