@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from nemo_gym.core import AGENT_ROUTE_FAILED, FailureHeader
 from nemo_gym.server_runtime import MCPToolAccess
 from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import close_body, seed, setup  # noqa: F401
 
@@ -99,6 +100,7 @@ def test_mcp_grants_are_configured_and_checked(setup, scenario):  # noqa: F811
             "required": ["task_tools"],
             "optional": ["extra"],
         }
+        report = FailureHeader.decode(result.headers)
         if scenario == "required-failed":
             assert result.status_code == 502
             assert result.json()["detail"] == (
@@ -111,6 +113,18 @@ def test_mcp_grants_are_configured_and_checked(setup, scenario):  # noqa: F811
         else:
             assert result.status_code == 200, result.text
             assert result.json()["status"] == "completed"
+            # A run whose required tools connected reports no failure, an optional one that did not included.
+            assert report is None
+        if result.status_code == 502:
+            # The reply names the harness operation that failed, so this 502 is not just another gateway error.
+            failure = report.events[report.failure_id]
+            assert (failure.boundary, failure.failure_kind, failure.stage, failure.operation) == (
+                "harness",
+                AGENT_ROUTE_FAILED,
+                "agent",
+                "opencode.mcp_connect",
+            )
+            assert result.json()["detail"].startswith(failure.failure_reason)
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
         assert closed.status_code == 200, closed.text
     skipped = [gap for gap in closed.json()["agent_observations"]["gaps"] if gap["code"] == "mcp_server_skipped"]

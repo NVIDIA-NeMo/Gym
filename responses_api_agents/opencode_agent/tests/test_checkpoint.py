@@ -54,7 +54,7 @@ from nemo_gym.core import (
     TaskId,
 )
 from nemo_gym.sandbox import SandboxExecResult
-from nemo_gym.server_runtime import RestoredAgentSession
+from nemo_gym.server_runtime import MCPStreamableHTTPConnection, MCPToolAccess, RestoredAgentSession
 from nemo_gym.trajectory import (
     AgentObservationBundle,
     ContextCompactionObservation,
@@ -1300,6 +1300,31 @@ async def test_a_re_bind_that_fails_releases_its_sandbox_connection(monkeypatch:
     # The seed that re-binds is retried: each attempt must not leave a connection behind.
     sandbox.disconnect.assert_awaited_once()
     assert state.session is None and state.restored == {"session": {}}
+
+
+async def test_a_re_bind_refuses_a_new_grant_that_collides_with_a_task_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = OpenCodeFixture(tmp_path, monkeypatch)
+    agent = _agent(fixture)
+    state = _open_session(agent)
+    state.task_context = {"mcp_servers": [{"name": "company_files", "url": "http://files:8080/sse"}]}
+    restored = _agent(fixture)
+    state = await _restore(restored, await _checkpoint(agent))
+    body = _borrowed_seed(attempt=2)
+    participant = MagicMock()
+    participant.restored_episode.return_value = body.episode_id
+    restored._checkpoint_participant = participant
+    body.tool_accesses.append(
+        MCPToolAccess(
+            name="company", required=True, connection=MCPStreamableHTTPConnection(url="http://company:8080/mcp")
+        )
+    )
+
+    # Both servers can register company_files_list. A replacement seed must refuse the same collision as the first.
+    with pytest.raises(AgentSeedRejectedError, match="'company' and 'company_files'"):
+        await restored.seed_agent_session(_activation(state), body)
+    assert state.session is None
 
 
 @pytest.mark.parametrize(
