@@ -328,6 +328,34 @@ class TestActionComparator:
         assert find_maximum_matching([[], []]) == {}
         assert find_maximum_matching([[0], [0]]) == {0: 0}
 
+    @mark.parametrize(
+        ("expected_json", "actual_json", "expected_outcome"),
+        [
+            # The expected call writes a whole number as a float and the model writes it as an integer.
+            ('{"threshold": 3.0, "amount": 20.0}', '{"threshold": 3, "amount": 20}', (1.0, None)),
+            ('{"threshold": 3, "amount": 20}', '{"threshold": 3.0, "amount": 20.0}', (1.0, None)),
+            ('{"items": [{"price": 5.0}, {"price": 7}]}', '{"items": [{"price": 5}, {"price": 7.0}]}', (1.0, None)),
+            # A different amount is still wrong, whichever way it is written.
+            ('{"amount": 20.0}', '{"amount": 21}', (0.0, StepRewardCategory.ARGUMENT_VALUE_DIFFERENT)),
+            ('{"amount": 20}', '{"amount": 20.5}', (0.0, StepRewardCategory.ARGUMENT_VALUE_DIFFERENT)),
+            # Strings and booleans are not numbers.
+            ('{"amount": 20.0}', '{"amount": "20"}', (0.0, StepRewardCategory.ARGUMENT_VALUE_TYPE_DIFFERENT)),
+            ('{"amount": 1.0}', '{"amount": true}', (0.0, StepRewardCategory.ARGUMENT_VALUE_TYPE_DIFFERENT)),
+            ('{"notify": true}', '{"notify": 1}', (0.0, StepRewardCategory.ARGUMENT_VALUE_TYPE_DIFFERENT)),
+        ],
+    )
+    def test_integer_and_float_spellings_of_a_number_are_equal(
+        self,
+        action_comparator: ActionComparator,
+        expected_json: str,
+        actual_json: str,
+        expected_outcome: tuple[float, StepRewardCategory | None],
+    ) -> None:
+        assert (
+            action_comparator.compare_tool_call_arguments(json.loads(expected_json), json.loads(actual_json))
+            == expected_outcome
+        )
+
     def test_compare_tool_call_arguments(self, action_comparator: ActionComparator) -> None:
         assert action_comparator.compare_tool_call_arguments(None, "None") == (
             False,
