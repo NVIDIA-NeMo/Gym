@@ -1,0 +1,8 @@
+regllm_resources_server:
+  resources_servers:
+    regllm:
+      entrypoint: app.py
+      domain: knowledge
+      verified: false
+      description: Financial-regulation questions built by regllm from regulation text, rewarded for the right Yes/No verdict, naming the cited provision and grounding the answer in its text
+      value: Improve cited, source-grounded answers to compliance questions
