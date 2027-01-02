@@ -642,11 +642,19 @@ def summary_lines(result: ComparisonResult, written: Sequence[Path]) -> Tuple[st
             for source in (run.sources or [run])
         ),
         f"{agent_label}: {', '.join(sorted({c.baseline_agent for c in result.comparisons}))}",
+        *(f"Warning: {warning}" for warning in result.warnings),
+        # Use result.notes directly once #7617 adds run-level notes to ComparisonResult.
+        *(f"Note: {note}" for note in getattr(result, "notes", ())),
         *_selection_lines(result),
     ]
     for comparison in result.comparisons:
-        if comparison.candidate_index is not None and comparison.flips:
+        if comparison.candidate_index is not None and (comparison.flips or comparison.notes):
             lines.append(_pair_title(result, comparison.candidate_index))
+        agents = comparison.baseline_agent
+        if comparison.candidate_agents != [comparison.baseline_agent]:
+            candidates = ", ".join(comparison.candidate_agents)
+            agents = f"candidate agent {candidates!r}, baseline agent {comparison.baseline_agent!r}"
+        lines.extend(f"Note ({agents}): {note}" for note in comparison.notes)
         for summary in comparison.flips:
             if summary.mode == "binary":
                 lines.append(

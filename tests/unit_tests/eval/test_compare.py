@@ -38,7 +38,7 @@ from nemo_gym.eval.comparison.loading import (
 )
 from nemo_gym.eval.comparison.report import render_key_metrics_tables, render_markdown, summary_lines, write_reports
 from nemo_gym.eval.comparison.runner import build_comparison_result, resolve_output_dir
-from nemo_gym.eval.comparison.schema import ComparisonConfig
+from nemo_gym.eval.comparison.schema import ComparisonConfig, ComparisonResult
 from nemo_gym.utils.path_utils import aggregate_metrics_path_for
 
 
@@ -1817,6 +1817,18 @@ class TestReportEdgeCases:
         assert "## Agent: `a`" in markdown
         assert "## Agent: `b`" in markdown
 
+    def test_summary_shows_a_run_note_once_after_warnings(self, tmp_path: Path) -> None:
+        class ResultWithRunNotes(ComparisonResult):
+            notes: list[str]
+
+        result = self._result(tmp_path, _entry(), _entry())
+        result.warnings.append("Skipped an agent.")
+        note = "Could not check the judge model."
+        with_notes = ResultWithRunNotes.model_validate({**result.model_dump(), "notes": [note]})
+        expected = list(summary_lines(result, []))
+        expected.insert(expected.index("Warning: Skipped an agent.") + 1, f"Note: {note}")
+        assert summary_lines(with_notes, []) == tuple(expected)
+
     def test_warnings_section_lists_skipped_agents(self, tmp_path):
         baseline = _write_run(
             tmp_path / "warn",
@@ -1835,6 +1847,41 @@ class TestReportEdgeCases:
         markdown = render_markdown(result)
         assert "## Warnings" in markdown
         assert "extra" in markdown
+
+
+def test_compare_cli_shows_skipped_agents_and_scopes_notes_to_the_affected_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from nemo_gym.cli.main import main
+
+    shared = _entry(agent="b", groups=[_group(0, [1.0, 0.0])])
+    baseline = _write_run(
+        tmp_path,
+        "baseline",
+        [_entry(agent="a", groups=[_group(0, [1.0, 0.0, 1.0])]), shared, _entry(agent="extra")],
+    )
+    candidate = _write_run(tmp_path, "candidate", [_entry(agent="a", groups=[_group(0, [1.0, 0.0])]), shared])
+    output = tmp_path / "report"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "gym",
+            "eval",
+            "compare",
+            "--baseline",
+            str(baseline),
+            "--candidates",
+            str(candidate),
+            "--output-dir",
+            str(output),
+        ],
+    )
+    main()
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines.count("Warning: Agent(s) extra are present only in baseline and were not compared.") == 1
+    (repeat_note,) = [line for line in lines if "Repeat counts differ" in line]
+    assert repeat_note.startswith("Note (a): Repeat counts differ (baseline 3, candidate 2)")
 
 
 @pytest.mark.parametrize("legacy_alias_sidecars", [False, True])
@@ -2268,7 +2315,7 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
     from nemo_gym.cli.main import main
 
     def run(name: str, scores: tuple[float, ...], *, extra_metric: bool = False) -> str:
-        entry = _selection_entry(name, scores)
+        entry = _selection_entry(f"policy_{name}", scores)
         entry["key_metrics"] = {"score": mean(scores)}
         if extra_metric:
             entry["agent_metrics"]["steps"] = 4
@@ -2301,7 +2348,7 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
     report = orjson.loads((output / "compare_report.json").read_bytes())
     assert [pair["candidate_index"] for pair in report["comparisons"]] == [0, 1]
     assert [item["rollouts_jsonl_fpath"] for item in report["candidates"]] == [low, high]
-    assert "Baseline agent: baseline" in terminal.splitlines()
+    assert "Baseline agent: policy_baseline" in terminal.splitlines()
     first_title = "Candidate 1 (short) vs baseline"
     second_title = "Candidate 2 (long) vs baseline" + (" (selected)" if rank else "")
     first_table, second_table = terminal.split(f"{first_title} — Key metrics")[1].split(
@@ -2309,6 +2356,12 @@ def test_all_candidates_cli_displays_each_delta_under_its_checkpoint(
     )
     assert "-1.0000 (-50.0%)" in first_table
     assert "+3.0000 (+150.0%)" in second_table
+    note = (
+        "Note (candidate agent 'policy_long', baseline agent 'policy_baseline'): "
+        "1 metric(s) were reported by only one of the runs."
+    )
+    assert terminal.count(note) == 1
+    assert terminal.rindex(second_title) < terminal.index(note)
     first, second = markdown.split(f"## {first_title}\n")[1].split(f"## {second_title}\n")
     for section, name, delta in [(first, "short", "-1.0000"), (second, "long", "+3.0000")]:
         assert f"| Run | `baseline` | `{name}` |" in section
