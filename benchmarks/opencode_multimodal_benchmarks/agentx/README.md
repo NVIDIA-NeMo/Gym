@@ -103,6 +103,47 @@ Bash and Python retain the sandbox's existing network access as well. Denying a
 web tool prevents its use; it does not change sandbox egress. Record
 both the network policy and tool settings with the score.
 
+### Optional Exa search and fetch cache
+
+Add [`search_cache.yaml`](search_cache.yaml) **after** `config.yaml` or
+`training.yaml` in your run's `config_paths`. Set `AGENTX_EXA_CACHE_ROOT` to a
+persistent directory on the Gym server and optionally set `EXA_API_KEY` there.
+Omitting the key uses Exa's rate-limited keyless service. The existing plugin receives
+the key in the sandbox and forwards it through the proxy.
+
+```yaml
+config_paths:
+- benchmarks/opencode_multimodal_benchmarks/agentx/config.yaml
+- benchmarks/opencode_multimodal_benchmarks/agentx/search_cache.yaml
+- /path/to/opencode-web-plugin.yaml
+# Supply the policy model and sandbox provider as for an ordinary Agent-X run.
+```
+
+Generate `opencode-web-plugin.yaml` from the existing plugin as shown in the
+[reusable cache instructions](../../../resources_servers/opencode_search/README.md#reusable-exa-cache-for-other-opencode-graders).
+This reuses the unmodified `opencode_search` service and OpenCode Exa plugin.
+Both `websearch` and `webfetch` go through Exa and use its shared server-side
+cache. **WebFetch changes from native sandbox fetching to Exa-extracted Markdown.**
+It does not return native image attachments, download files, or access sandbox-local
+URLs. Bash/Python retrieval remains available and uncached. Record this retrieval
+protocol with results; it is not equivalent to the default native WebFetch pairing.
+
+The Agent-X filter still runs on tool inputs and outputs, including cache hits.
+The reused plugin's BrowseComp-specific filter and Bash replacement are disabled;
+the Agent-X filter remains responsible for its own policy. The verifier, reward
+settings and dataset are unchanged. The existing plugin's failure responses are retained; no new error-handling mode is added.
+
+The cache service must advertise an address reachable from the sandbox; override
+`web_cache.resources_servers.opencode_search.host` if automatic selection is wrong.
+Existing explicit verifier/head/agent/environment hosts remain intact. Search and
+fetch results can be reused across rollouts because Exa retrieves them externally;
+sandboxes cannot upload cache entries. The proxy retains its existing query/URL cache keys and matching settings.
+Use a fresh root when fresh results are needed.
+
+See [`opencode_search`'s reusable cache profile](../../../resources_servers/opencode_search/README.md#reusable-exa-cache-for-other-opencode-graders)
+for training wiring and the existing cache/failure behavior. No default changes apply
+without this overlay.
+
 The pairing also loads the benchmark-local
 [`web_filter.yaml`](web_filter.yaml)
 overlay. Its JavaScript and JSON policy are staged with the existing
