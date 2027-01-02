@@ -25,7 +25,7 @@ from threading import Lock
 from time import monotonic, time, time_ns
 from typing import Any, Awaitable, Callable, ClassVar, Dict, List, Literal, Optional, Union, get_args
 
-from aiohttp.client_exceptions import ClientConnectionError, ClientResponseError
+from aiohttp.client_exceptions import ClientConnectionError, ClientPayloadError, ClientResponseError
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from multidict import CIMultiDict
@@ -580,10 +580,10 @@ def _append_transport_io(event: Dict[str, Any]) -> None:
 class _EndpointHealth:
     """What the server has observed of one engine endpoint.
 
-    ``consecutive_failures`` counts 5xx and connection-error answers since the last good
-    answer. ``failed_at`` is the monotonic time the endpoint stopped receiving sessions, or
-    None while it serves; it is refreshed whenever a trial call is claimed or fails, so the
-    retry interval always runs from the latest attempt.
+    ``consecutive_failures`` counts calls answered with a 5xx, a connection error or a reply
+    body that breaks off, since the last good answer. ``failed_at`` is the monotonic time the
+    endpoint stopped receiving sessions, or None while it serves; it is refreshed whenever a
+    trial call is claimed or fails, so the retry interval always runs from the latest attempt.
     """
 
     consecutive_failures: int = 0
@@ -966,7 +966,12 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
 
     # Total time limit for each HTTP attempt to the engine, not for the whole call; None means no limit.
     # A timed-out attempt is retried like any other transport error, so the call's attempt count is unchanged.
+    # With stream_upstream a timeout lands after the engine has answered 200, so it ends the call instead,
+    # and the limit must cover the whole generation.
     request_timeout_seconds: Optional[PositiveFloat] = None
+    # Stream each /v1/chat/completions call from the engine and assemble the reply, so a gateway that cuts a
+    # request sending nothing for minutes lets a long generation finish. Plain chat completions only.
+    stream_upstream: bool = False
     # Wall-clock cap on connection-error retries per model call, on every client including
     # rebuilt endpoint clients. None waits without limit so a training run can ride out an engine restart.
     endpoint_connection_retry_timeout_s: Optional[float] = Field(default=None, gt=0)
@@ -983,10 +988,11 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # Move sessions off an engine endpoint that keeps failing. Off, a session stays on the
     # endpoint its id hashes to for the whole run, so an endpoint whose engine has died
     # answers every call of every session pinned to it with a 5xx until the run ends. On, an
-    # endpoint that has answered `endpoint_failure_threshold` consecutive calls with a 5xx or
-    # a connection error stops receiving sessions, and the sessions pinned to it move to a
-    # serving endpoint on their next call. Once per `endpoint_retry_after_s` one call is tried
-    # on the failed endpoint; when it succeeds the endpoint serves sessions again.
+    # endpoint that has answered `endpoint_failure_threshold` consecutive calls with a 5xx, a
+    # connection error or a reply body that breaks off (with stream_upstream, also a stream
+    # that reports an error or ends early) stops receiving sessions, and the sessions pinned to
+    # it move to a serving endpoint on their next call. Once per `endpoint_retry_after_s` one
+    # call is tried on the failed endpoint; when it succeeds the endpoint serves sessions again.
     route_around_failing_endpoints: bool = False
     endpoint_failure_threshold: int = Field(default=3, ge=1)
     endpoint_retry_after_s: float = Field(default=60.0, gt=0)
@@ -1014,6 +1020,23 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
 
     @model_validator(mode="after")
     def _validate_chat_conversion_options(self) -> "VLLMModelConfig":
+        if self.stream_upstream:
+            # These read token fields or structured message parts the stream does not carry, or do not call /v1/chat/completions.
+            for option in (
+                "return_token_id_information",
+                "request_prompt_and_generation_token_ids",
+                "dynamo_frontend",
+                "use_completions_api",
+                "is_responses_native",
+                "preserve_thinking_blocks",
+            ):
+                if getattr(self, option):
+                    raise ValueError(f"stream_upstream assembles plain chat completions and requires {option}=false")
+            for key in ("extra_body", "sampling_overrides"):
+                if (getattr(self, key) or {}).get("logprobs"):
+                    raise ValueError(
+                        f"stream_upstream cannot return complete logprobs and requires {key} without logprobs"
+                    )
         if self.is_responses_native:
             # stream_keepalive_s is also refused by setup_webserver, but only after a local engine has started.
             for option in (
@@ -1524,8 +1547,11 @@ class VLLMModel(SimpleResponsesAPIModel):
                 if self.config.continue_final_assistant_message:
                     raise ValueError("Framework context requires continue_final_assistant_message=false")
                 validate_framework_context_options(overrides)
-            if overrides.get("stream"):
-                raise ValueError("external staging requires non-streaming backend requests")
+            if overrides.get("stream") or self.config.stream_upstream:
+                raise ValueError(
+                    "external staging requires non-streaming backend requests: set stream_upstream=false "
+                    "and drop stream from extra_body and sampling_overrides"
+                )
             if self.config.use_completions_api:
                 raise ValueError("token_id_capture.external_staging does not support use_completions_api=true")
             if self.config.is_responses_native:
@@ -1983,6 +2009,14 @@ class VLLMModel(SimpleResponsesAPIModel):
                 detail="Top-k token capture does not support logprob_token_ids; omit it to collect the sampler's top-k.",
             )
 
+        if self.config.stream_upstream and body_dict.get("logprobs"):
+            # With a reasoning or tool parser, vLLM skips a stream's chunks for held-back tokens, so the
+            # assembled logprobs silently miss entries that a non-streamed reply has.
+            raise HTTPException(
+                status_code=400,
+                detail="stream_upstream cannot return complete logprobs: set stream_upstream=false or drop logprobs from the request.",
+            )
+
         # Normalize after all request overrides and capture controls. vLLM treats
         # null as no logprobs; zero explicitly requests the chosen token only.
         if body_dict.get("top_logprobs") is None:
@@ -2320,6 +2354,8 @@ class VLLMModel(SimpleResponsesAPIModel):
             transport_options["_headers"] = {MODEL_SAMPLING_HEADER: MODEL_SAMPLING_NULL}
         if extra_headers:
             transport_options["_headers"] = {**transport_options.get("_headers", {}), **extra_headers}
+        if self.config.stream_upstream:
+            transport_options["_stream"] = True
         try:
             try:
                 chat_completion_dict = await self._engine_chat_completion(
@@ -3362,8 +3398,10 @@ class VLLMModel(SimpleResponsesAPIModel):
     async def _call_endpoint(self, client: NeMoGymAsyncOpenAI, call: Awaitable[Dict[str, Any]]) -> Dict[str, Any]:
         """Await one engine call and record how the endpoint answered.
 
-        A 5xx or a connection error counts against the endpoint. Any other answer, a 4xx
-        included, shows the engine alive and resets its count.
+        A 5xx, a connection error, or a reply body that breaks off after the status
+        (``ClientPayloadError``, which a stream that reports an error or ends early also raises)
+        counts against the endpoint. Any other answer, a 4xx included, shows the engine alive and
+        resets its count.
         """
         try:
             result = await call
@@ -3373,7 +3411,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             else:
                 self._note_endpoint_success(client)
             raise
-        except ClientConnectionError:
+        except (ClientConnectionError, ClientPayloadError):
             self._note_endpoint_failure(client)
             raise
         self._note_endpoint_success(client)
