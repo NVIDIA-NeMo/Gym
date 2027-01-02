@@ -92,6 +92,18 @@ class TestEffectiveExports:
         assert effective_exports(config, "gpqa") == {}
         assert list(effective_exports(config, "other")) == ["evalrdl"]
 
+    def test_an_export_that_writes_into_the_benchmarks_directory_runs_before_the_uploads(self) -> None:
+        exports = {"evalrdl": {}, "wandb": {"wandb_project": "p"}, "atif": {"agent_version": "1"}}
+
+        assert list(effective_exports(_submit(job_exports=exports), "gpqa")) == ["atif", "evalrdl", "wandb"]
+
+    def test_a_benchmarks_own_local_export_also_runs_before_an_inherited_upload(self) -> None:
+        config = _submit(
+            job_exports={"evalrdl": {}}, benchmarks={"gpqa": {"export": {"atif": {"agent_version": "1"}}}}
+        )
+
+        assert list(effective_exports(config, "gpqa")) == ["atif", "evalrdl"]
+
     def test_a_benchmark_can_add_an_export_the_job_does_not_have(self) -> None:
         config = _submit(benchmarks={"gpqa": {"export": {"evalrdl": {"label": "x"}}}, "other": {}})
 
@@ -197,9 +209,9 @@ class TestValidation:
         with pytest.raises(ValidationError, match=r"invalid settings \(parallel"):
             _submit(job_exports={"evalrdl": {"parallel": 0}})
 
-    def test_atif_needs_an_agent_version(self) -> None:
-        with pytest.raises(ValidationError, match=r"export 'atif': invalid settings \(agent_version"):
-            _submit(job_exports={"atif": {}})
+    def test_atif_resolves_the_deployed_version_at_export_time(self) -> None:
+        config = _submit(job_exports={"atif": {"profile": "diagnostic"}})
+        assert effective_exports(config, "gpqa")["atif"]["profile"] == "diagnostic"
 
     def test_mlflow_needs_a_tracking_uri_and_experiment(self) -> None:
         with pytest.raises(ValidationError, match=r"export 'mlflow': the settings are incomplete"):
@@ -352,9 +364,13 @@ def tail_env(tmp_path: Path) -> dict[str, Any]:
 
 
 def _run_tail(
-    tail_env: dict[str, Any], exports: list[tuple[str, list[str]]], **env: str
+    tail_env: dict[str, Any],
+    exports: list[tuple[str, list[str]]],
+    *,
+    telemetry_flush_timeout: int | None = None,
+    **env: str,
 ) -> subprocess.CompletedProcess:
-    tail = render_export_tail(tail_env["bench"], exports)
+    tail = render_export_tail(tail_env["bench"], exports, telemetry_flush_timeout=telemetry_flush_timeout)
     return subprocess.run(
         ["bash", "-c", f"set -euo pipefail\n{tail}", "--", str(tail_env["run"])],
         env={**tail_env["env"], **env},
@@ -463,6 +479,18 @@ class TestExportTail:
 
         assert completed.returncode == 0
         assert _calls(tail_env)[-1] == f"{STEP_ARGS} evalrdl +label=a b"
+
+    @pytest.mark.parametrize("base", ["telemetry.flush.1", "missing-directory/telemetry.flush.1"])
+    def test_a_collector_that_never_answers_delays_the_exports_but_does_not_stop_them(
+        self, tail_env: dict[str, Any], base: str
+    ) -> None:
+        flush = {"GYM_TELEMETRY_FLUSH": str(tail_env["bench"] / base)}
+
+        completed = _run_tail(tail_env, [("evalrdl", [])], telemetry_flush_timeout=1, **flush)
+
+        assert completed.returncode == 0
+        assert _calls(tail_env) == ["run", f"{STEP_ARGS} evalrdl"]
+        assert "the exports may miss telemetry" in completed.stderr
 
     def test_term_reaches_the_run_which_decides_the_exit_code_and_nothing_is_exported(
         self, tail_env: dict[str, Any]

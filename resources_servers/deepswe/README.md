@@ -211,10 +211,10 @@ Select a harness with its preset (`--benchmark deepswe/<harness>`), not with `--
 These harnesses are session agents, which run only where a config binds them, and the preset also sets the harness's
 runtime, budget and concurrency for DeepSWE.
 
-To run `deepswe/opencode` in the same batch as another preset, add `++environment_routing_mode=agent`, or run the
-presets separately. `deepswe/opencode` sets `environment_routing_mode: taskset`, which refuses the other presets'
-rows: they carry no taskset and reach their Environment Server through their agent. With `agent`, the OpenCode rows
-still follow their taskset route and the other rows follow their agents.
+To run `deepswe/opencode` and `deepswe/hermes` in one batch, add `++environment_routing_mode=agent`.
+OpenCode rows follow the `deepswe` taskset route. Hermes uses the same tasks under `deepswe:hermes`, so its
+flat rows reach the environment server through the Hermes agent. Run the other presets separately from OpenCode
+because they share its `deepswe` taskset name.
 
 The agent sandbox cannot download a harness runtime, so each config gets one in without network:
 

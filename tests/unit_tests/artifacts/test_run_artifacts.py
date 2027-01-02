@@ -38,3 +38,43 @@ def test_run_artifacts_derives_paths_without_requiring_files_to_exist(tmp_path: 
 
     assert not artifacts.aggregate_metrics_json_fpath.exists()
     assert artifacts.aggregate_metrics_json_fpath.parent == tmp_path
+
+
+def test_a_submitted_jobs_directories_are_found_from_its_rollouts(tmp_path: Path) -> None:
+    bench_dir = tmp_path / "gym-job-x" / "gpqa"
+    (bench_dir / "artifacts").mkdir(parents=True)
+    (bench_dir.parent / "gym-job.json").write_text("{}")
+
+    artifacts = RunArtifacts(bench_dir / "artifacts" / "rollouts.jsonl")
+
+    assert artifacts.bench_dir == bench_dir
+    assert artifacts.artifacts_dir == bench_dir / "artifacts"
+    assert artifacts.otel_dir == bench_dir / "otel"
+    assert artifacts.model_calls_dir == bench_dir / "model-calls"
+    assert artifacts.exports_dir == bench_dir / "exports"
+
+
+def test_a_submitted_jobs_directory_is_found_where_its_manifest_is_not_mounted(tmp_path: Path) -> None:
+    # The driver's container mounts the benchmark's directory, not the one above it that holds the manifest.
+    bench_dir = tmp_path / "gpqa"
+    (bench_dir / "artifacts").mkdir(parents=True)
+    artifacts = RunArtifacts(bench_dir / "artifacts" / "rollouts.jsonl")
+    (bench_dir / "job.sh").write_text("#!/bin/bash")
+    assert artifacts.bench_dir is None
+
+    (bench_dir / "logs").mkdir()
+    (bench_dir / "job.sh").write_text("#!/bin/bash\n#SBATCH --job-name=answer\n")
+    assert artifacts.bench_dir is None
+
+    (bench_dir / "job.sh").write_text(
+        "#!/bin/bash\n#SBATCH --job-name=gym-gpqa\n#SBATCH --account=test\n#SBATCH --chdir=/run/gpqa\n"
+    )
+
+    assert artifacts.bench_dir == bench_dir
+
+
+def test_a_run_outside_a_submitted_job_has_only_its_own_directory(tmp_path: Path) -> None:
+    artifacts = RunArtifacts(tmp_path / "artifacts" / "rollouts.jsonl")
+
+    assert artifacts.artifacts_dir == tmp_path / "artifacts"
+    assert (artifacts.bench_dir, artifacts.otel_dir, artifacts.model_calls_dir, artifacts.exports_dir) == (None,) * 4

@@ -6,18 +6,18 @@ aci_bench_resources_server:
       # ratings. A config that uses this server defines these model servers.
       judges:
       - type: responses_api_models
-        name: aci_bench_judge_gpt
+        name: aci_bench_judge_1
       - type: responses_api_models
-        name: aci_bench_judge_llama
+        name: aci_bench_judge_2
       - type: responses_api_models
-        name: aci_bench_judge_claude
+        name: aci_bench_judge_3
       judge_chat_completion_params:
         messages: []
         temperature: 0.0
-        max_tokens: 4096
+        max_tokens: 16384
       judge_endpoint_max_concurrency: 64
       judge_max_attempts: 3
-      judge_timeout_seconds: 300
+      judge_timeout_seconds: 600
       datasets:
       - name: example
         type: example

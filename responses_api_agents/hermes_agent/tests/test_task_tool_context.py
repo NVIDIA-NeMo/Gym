@@ -340,11 +340,35 @@ def url_server(name: str) -> dict:
 @pytest.mark.parametrize(
     "granted, declared, refused",
     [
+        ([], ["all"], "all"),
+        ([], ["*"], r"\*"),
+        ([], ["sample", "mcp-sample"], "mcp-sample"),
+        (["sample"], ["mcp-sample"], "mcp-sample"),
+        (["mcp-sample"], ["sample"], "mcp-sample"),
+    ],
+)
+async def test_task_toolset_aliases_must_select_their_own_server(  # noqa: F811
+    agent, monkeypatch, granted, declared, refused
+):
+    monkeypatch.setattr(hermes_app, "builtin_toolsets", lambda: {"terminal", "skills"})
+    accesses = [grant(name, required=True) for name in granted]
+    monkeypatch.setattr(agent.__class__, "effective_tool_accesses", lambda self, request: accesses)
+    servers = [
+        HarborMCPServer(name=name, transport="stdio", command="sidecar").model_dump(mode="json") for name in declared
+    ]
+    with pytest.raises(AgentSeedRejectedError, match=f"collide with Hermes toolsets: {refused}$"):
+        await agent._check_task_tools(SimpleNamespace(), {"mcp_servers": servers})
+
+
+@pytest.mark.parametrize(
+    "granted, declared, refused",
+    [
         ([], ["foo-bar", "foo_bar"], "foo-bar and foo_bar"),
         (["foo-bar"], ["foo_bar"], "foo-bar and foo_bar"),
         (["a.b"], ["a b", "docs"], "a b and a.b"),
+        (["store"], ["store--sales"], "store and store--sales"),
     ],
-    ids=["task-task", "grant-task", "grant-task-other-characters"],
+    ids=["task-task", "grant-task", "grant-task-other-characters", "delimiter-in-name"],
 )
 async def test_servers_hermes_names_with_one_prefix_refuse_the_seed(agent, monkeypatch, granted, declared, refused):  # noqa: F811
     """Hermes writes `foo-bar` and `foo_bar` as `mcp__foo_bar__`, so a call could be saved under the wrong server."""
@@ -362,7 +386,7 @@ async def test_one_name_for_a_grant_and_a_task_server_is_one_server(agent, monke
     monkeypatch.setattr(hermes_app, "builtin_toolsets", lambda: {"terminal", "skills"})
     accesses = [grant("foo-bar", required=False)]
     monkeypatch.setattr(agent.__class__, "effective_tool_accesses", lambda self, request: accesses)
-    context = {"mcp_servers": [url_server("foo-bar"), url_server("docs-v2")]}
+    context = {"mcp_servers": [url_server("foo-bar"), url_server("docs-v2"), url_server("mcp-sample")]}
 
     await agent._check_task_tools(SimpleNamespace(), context)
 
@@ -375,7 +399,7 @@ async def test_one_name_for_a_grant_and_a_task_server_is_one_server(agent, monke
         mcp_accesses=accesses,
         task_context=context,
     )
-    assert payload["mcp_servers"] == ["foo-bar", "docs-v2"]
+    assert payload["mcp_servers"] == ["foo-bar", "docs-v2", "mcp-sample"]
     assert hermes_app._gym_mcp_tool_name("mcp__foo_bar__read", payload["mcp_servers"]) == "mcp__foo-bar__read"
     assert hermes_app._gym_mcp_tool_name("mcp__docs_v2__read", payload["mcp_servers"]) == "mcp__docs-v2__read"
 
@@ -385,13 +409,14 @@ async def test_one_name_for_a_grant_and_a_task_server_is_one_server(agent, monke
     [
         (["skills"], {"skills_dir": "/app/skills"}, "skills"),
         (["skills_tools"], {"skills_dir": "/app/skills"}, "skills_tools"),
+        (["skills_tools"], {"mcp_servers": [url_server("skills_tools")]}, "skills_tools"),
         (["docs", "web"], {"mcp_servers": [url_server("docs")]}, "docs"),
         (["mcp-docs", "web"], {"mcp_servers": [url_server("docs")]}, "mcp-docs"),
         (["skills", "docs"], {"mcp_servers": [url_server("docs")], "skills_dir": "/app/skills"}, "docs, skills"),
         (["*"], {"skills_dir": "/app/skills"}, r"\*"),
         (["all"], {"mcp_servers": [url_server("docs")]}, "all"),
     ],
-    ids=["skills", "skills-older-name", "mcp-server", "mcp-server-canonical-name", "both", "wildcard", "all"],
+    ids=["skills", "skills-older-name", "server-named-skills_tools", "server", "canonical", "both", "wildcard", "all"],
 )
 async def test_a_task_whose_tools_the_configuration_disables_refuses_the_seed(  # noqa: F811
     agent, monkeypatch, disabled, context, withheld
@@ -429,6 +454,13 @@ every = model_tools._select_tool_names(None, None, True)
 removed = {}
 for entry in sorted({*TOOLSETS, *model_tools._LEGACY_TOOLSET_MAP, "all", "*", "sample", "mcp-sample"}):
     removed[entry] = sorted(every - model_tools._select_tool_names(None, [entry], True))
+
+# A server alias takes precedence over Hermes' older name for skills.
+name = "mcp__skills_tools__value"
+registry.register(name=name, toolset="mcp-skills_tools", schema={**schema, "name": name}, handler=lambda *a, **k: "")
+registry.register_toolset_alias("skills_tools", "mcp-skills_tools")
+assert name in model_tools._select_tool_names(["skills_tools"], None, True)
+assert name not in model_tools._select_tool_names(["skills_tools"], ["skills_tools"], True)
 print(json.dumps({"every": sorted(every), "removed": removed}))
 """
     with tempfile.TemporaryDirectory() as hermes_home:

@@ -19,9 +19,12 @@ A lineage scope is the calls of one agent instance on one model server
 """
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
+from nemo_gym.agents import base_responses_api_agent as base_agent
+from nemo_gym.core.correlation import parse_path
 from nemo_gym.models.token_capture.consumer import (
     AGENT_INSTANCE_BUILDS_KEY,
     trajectories_for_rollout,
@@ -847,3 +850,35 @@ async def test_a_failure_naming_only_its_model_server_inherits_the_intent_s_agen
     [failure] = RolloutManifest.model_validate(await ledger.manifest("r1")).failures
 
     assert failure.agent_instance == "judge" and failure.model_ref == MODEL_SERVER_A
+
+
+# --- agent sessions ---
+
+
+def test_an_agent_s_later_session_stays_in_its_training_sample(tmp_path, monkeypatch):
+    # A multi-step episode may open a fresh session of the same agent for each step.
+    monkeypatch.setattr(base_agent, "get_first_server_config_dict", lambda _config, _name: {})
+    agent = SimpleNamespace(
+        server_client=SimpleNamespace(global_config_dict={}, _build_server_base_url=lambda _config: ""),
+        _token_id_capture_enabled=lambda: True,
+    )
+
+    def identity(session_id: str) -> CallIdentity:
+        kind = base_agent.SimpleResponsesAPIAgent
+        instance = kind.session_agent_instance("hermes", session_id)
+        url = kind.resolve_model_base_url(agent, "policy", ROLLOUT, agent_instance=instance)
+        context, _ = parse_path(url)
+        assert context.token_capture is True
+        return CallIdentity(agent_instance=context.agent_instance, model_ref=MODEL_SERVER_A)
+
+    first = _entry("s1", identity("session-1"), [USER], "step one done", prompt=[1, 2], generation=[10])
+    second = _entry("s2", identity("session-2"), [USER], "the answer is 4", prompt=[3, 4], generation=[11])
+    _store_with(tmp_path, [first, second])
+
+    built = trajectories_for_rollout(
+        ROLLOUT, [tmp_path], verified_response={"id": "resp_s2", "output": [{"type": "message", **ANSWER}]}
+    )
+
+    assert built["mask_sample"] is False
+    assert _generation_tokens(built) == [[11]]
+    assert AGENT_INSTANCE_BUILDS_KEY not in built

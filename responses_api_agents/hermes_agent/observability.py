@@ -9,6 +9,7 @@ import json
 from collections.abc import Iterable
 from typing import Any
 
+from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
@@ -19,9 +20,64 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     NeMoGymSummary,
 )
+from nemo_gym.trajectory import (
+    ModelCallRef,
+    ObservationGap,
+    ToolCallObservation,
+    normalize_operation_timing,
+    tool_attempt_id,
+)
 
 
 _SOURCE = "hermes"
+
+
+def hermes_tool_observations(
+    raw: dict[str, Any], model: ModelServerRef, agent_instance: str | None, gaps: list[ObservationGap]
+) -> list[ToolCallObservation]:
+    """Project the worker's measured intervals and the attempt that spawned each child."""
+    tools = raw.get("tools") or []
+    producer = agent_instance or _SOURCE
+    spans = {
+        tool["attempt"]: tool_attempt_id(
+            producer_id=producer, invocation_id=tool["invocation_id"], operation_key=str(tool["attempt"])
+        )
+        for tool in tools
+        if "attempt" in tool
+    }
+    parents = {inv["invocation_id"]: spans.get(inv.get("parent_attempt")) for inv in raw.get("invocations") or []}
+    records = []
+    for raw_tool in tools:
+        item = dict(raw_tool)
+        span_id = spans.get(item.pop("attempt", None))
+        response_id = item.pop("response_id", None)
+        source = item.pop("timing_source", None)
+        owner = item["invocation_id"]
+        timing, codes = normalize_operation_timing(
+            boundary="executor" if source == "executor" else "lifecycle",
+            timing_source="hermes.invoke_tool" if source == "executor" else "hermes.tool_callback",
+            clock_domain=f"{producer}:wall" if agent_instance else None,
+            started_at=item.pop("started_at", None),
+            completed_at=item.pop("completed_at", None),
+            duration_ms=item.pop("duration_ms", None),
+            duration_source="monotonic",
+        )
+        gaps.extend(
+            ObservationGap(code=code, invocation_id=owner, agent_instance=agent_instance, span_id=span_id)
+            for code in codes
+        )
+        records.append(
+            ToolCallObservation(
+                **item,
+                producer_id=producer,
+                agent_instance=agent_instance,
+                span_id=span_id,
+                parent_span_id=parents.get(owner),
+                model_call_ref=ModelCallRef(model_ref=model, response_id=response_id) if response_id else None,
+                timings=[timing] if timing else [],
+            )
+        )
+    return records
 
 
 def _text(content: Any) -> str:

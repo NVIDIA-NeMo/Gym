@@ -130,8 +130,8 @@ Each field resolves from the provider's `attribution` config, then `NEMO_GYM_TEA
 `NEMO_GYM_USER` / `NEMO_GYM_WORKLOAD`, then the Slurm job variables (`SLURM_JOB_ACCOUNT` /
 `SLURM_JOB_USER` / `SLURM_JOB_NAME`). `user` falls back to the OS login name (`root` is
 ignored) and `workload` to the gym CLI's `NEMO_GYM_CONFIG_PATH`. Unresolved fields are
-omitted. `run` is `NEMO_GYM_RUN_ID`, else an id generated per process; the resolved metadata
-is logged once at the first create. Explicit `SandboxSpec.metadata` and `default_metadata`
+omitted. `run` defaults to `NEMO_GYM_RUN_ID`, then `SLURM_JOB_ID`, then a generated ID per process.
+The first create logs the resolved metadata. Explicit `SandboxSpec.metadata` and `default_metadata`
 keys win over attribution keys. Set `attribution.enabled: false` to send only explicit
 metadata.
 

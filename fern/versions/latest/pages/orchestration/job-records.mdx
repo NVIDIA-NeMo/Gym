@@ -24,7 +24,9 @@ In `resolved-config.yaml`, `host:VAR` values are written back as `host:VAR`, nev
 
 ### Write order and failures
 
-The local index is written first, because it cannot fail the submit: a failure to write it is reported on stderr and ignored. The resolved config and manifest are then written to the run directory. By that point the jobs are already queued, so if either write fails the command raises an error that names every queued job (`<benchmark>=<slurm job id>`). Record those IDs by hand before collecting results.
+The Slurm executor writes both copies of the record before it runs `sbatch`, without job IDs, and replaces them once Slurm has answered. If the run directory cannot be written to, the command fails and nothing is queued. If the answer is lost, because the connection dropped or the command was killed, the submission can still be found with `gym job status` and stopped with `gym job cancel`.
+
+After Slurm answers, the local index is written first, because it cannot fail the submit: a failure to write it is reported on stderr and ignored. The manifest in the run directory is then replaced. By that point the jobs are already queued, so if that write fails the command raises an error that names every queued job (`<benchmark>=<slurm job id>`). Record those IDs by hand before collecting results.
 
 ### Restoring a lost index entry
 
@@ -57,9 +59,11 @@ Each entry in `benchmarks`:
 | --- | --- |
 | `benchmark` | The benchmark's name. |
 | `job_dir` | The benchmark's directory inside the run directory. |
-| `job_id` | The Slurm job ID. `null` exactly when the executor failed to queue this benchmark. |
-| `error` | Why it failed, when `job_id` is `null`. |
+| `job_id` | The Slurm job ID. `null` when the executor failed to queue this benchmark, or when Slurm's answer never arrived. |
+| `resubmitted_after` | Earlier job IDs known at resubmission, including the last job that started and the last accepted ID saved on the cluster. These identify earlier jobs even if Slurm reuses lower IDs and the cluster cannot save the latest answer. |
+| `error` | Why it failed. `null` together with `job_id` means the answer never arrived, so the job may be queued or running. |
 | `log_sources` | The logs the job was set up to write, planned at submit time by the same code that renders the job script's log flags. Each entry has a `name`, a `kind` (`driver` or `service`), an `instance` (`null` for a log that is not split by instance), and a `location`. For Slurm the location is a path relative to `job_dir` with a `{job_id}` placeholder, because the job id is not known at submit time and changes when a job is resumed; replace it with the id of the job you want. A planned log is not proof that the file exists, for example when a service never started. Empty for a record written before this field existed. |
+| `bench_dir`, `artifacts_dir`, `otel_dir`, `model_calls_dir`, `exports_dir` | Where the job was set up to write: the benchmark's directory (the same as `job_dir`), and its rollouts, telemetry, captured model calls and exports. Absolute paths on the cluster. A planned directory is not proof that it holds files. `null` when the job writes no such directory, for an executor that does not record them, and in a record written before these fields existed. |
 
 A submission with at least one entry whose `job_id` is `null` makes the command exit 1, but the record is still written for the benchmarks that were queued.
 

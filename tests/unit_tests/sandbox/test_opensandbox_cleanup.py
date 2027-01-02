@@ -5,11 +5,13 @@ import asyncio
 import os
 import shlex
 import signal
+import ssl
 import subprocess
 from pathlib import Path
 from typing import Any
 
 import aiohttp
+import certifi
 import pytest
 
 from nemo_gym.sandbox.providers.opensandbox import cleanup_sandboxes
@@ -97,12 +99,12 @@ def page(items: list[object], *, has_next_page: bool = False) -> Response:
 
 def install_session(
     monkeypatch: pytest.MonkeyPatch, session: Session
-) -> tuple[list[dict[str, int]], list[dict[str, object]], object]:
-    connector_calls: list[dict[str, int]] = []
+) -> tuple[list[dict[str, object]], list[dict[str, object]], object]:
+    connector_calls: list[dict[str, object]] = []
     session_calls: list[dict[str, object]] = []
     connector = object()
 
-    def make_connector(**kwargs: int) -> object:
+    def make_connector(**kwargs: object) -> object:
         connector_calls.append(kwargs)
         return connector
 
@@ -1086,3 +1088,24 @@ def test_tls_verify_keeps_certificate_verification(monkeypatch: pytest.MonkeyPat
     assert run_cleanup(domain="https://sandbox.example", protocol="https", tls_verify=True) == 0
 
     assert "ssl" not in connector_calls[0]
+
+
+def test_cleanup_uses_configured_ca_bundle_or_fails_before_connecting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connector_calls, _, _ = install_session(monkeypatch, Session(page([]), page([])))
+    path = tmp_path / "connection.yaml"
+    args = ["--connection-config", str(path), "--run-id", "job-7", "--user", "alice"]
+    config = (
+        "sandbox:\n  opensandbox:\n    connection:\n      domain: https://sandbox.example\n"
+        f"      api_key: {TEST_ACCESS_KEY}\n      tls_verify: false\n      ca_bundle_path: "
+    )
+    path.write_text(config + certifi.where())
+    assert cleanup_sandboxes.main(args) == 0
+    context = connector_calls[0]["ssl"]
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+
+    path.write_text(config + str(tmp_path / "missing.pem"))
+    assert cleanup_sandboxes.main(args) == 1
+    assert len(connector_calls) == 1

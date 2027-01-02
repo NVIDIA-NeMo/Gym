@@ -167,6 +167,8 @@ class PreparedTaskset:
     # the separate verifiers' (declared or built from tests/Dockerfile, the steps' own included) and the Compose
     # services' as recorded.
     images: tuple[str, ...] = ()
+    # The image each task starts in each role (``run_image_pins``), which a resume compares.
+    image_pins: dict[str, dict[str, str]] = field(default_factory=dict)
     # The dataset's identity (``manifest.toml``'s ``[dataset].digest``) and the digest of its
     # ``dataset.toml``, recorded in every row and in the run config.
     dataset_digest: str | None = None
@@ -454,7 +456,8 @@ def prepare_target(
     print(f"Dataset digest {identity.digest} ({identity.source})")
     # Every distinct image a run starts, for pre-pulling onto the sandbox hosts before it: the task images, the
     # Compose sidecars' (as recorded, the pinned reference the sandbox gets) and the separate verifiers'.
-    distinct = run_images(tasks, read_image_configs(tasks[0].path.parent), overlay=compose_overlay)
+    pins = run_image_pins(tasks, read_image_configs(dataset_root), overlay=compose_overlay)
+    distinct = tuple(sorted({image for roles in pins.values() for image in roles.values()}))
     (output_dir / IMAGES_FILE).write_text(json.dumps(list(distinct), indent=2) + "\n")
     if distinct:
         print(f"Images: {len(distinct)} distinct, listed in {output_dir / IMAGES_FILE}")
@@ -468,6 +471,7 @@ def prepare_target(
         output_dir=output_dir,
         skipped={task_id: str(error) for task_id, error in errors.items()},
         images=distinct,
+        image_pins=pins,
         dataset_digest=identity.digest,
         dataset_toml_digest=identity.dataset_toml_digest,
         dataset=dataset or GymDatasetConfig(),
@@ -771,41 +775,57 @@ def refuse_disallowed_agent(dataset: GymDatasetConfig, agent: str) -> None:
 def run_images(
     tasks: list[HarborTask], image_configs: Mapping[str, Any], *, overlay: HarborComposeOverlay | None = None
 ) -> tuple[str, ...]:
-    """Every distinct image a run of ``tasks`` starts, sorted: each task's image, the image of a separate
-    verifier (``[verifier.environment].docker_image``), the image of each step's separate verifier
-    (:attr:`HarborTurn.verifier_image`) and every Compose service image (the job-level ``overlay``'s services
-    included), the last as the recorded configuration pins it (``compose-images.json``, what ``resolve_compose``
-    hands the sandbox), else as written when it has no record."""
-    images: set[str] = set()
+    """Every distinct image a run of ``tasks`` starts, sorted (the images of ``run_image_pins``)."""
+    pins = run_image_pins(tasks, image_configs, overlay=overlay)
+    return tuple(sorted({image for roles in pins.values() for image in roles.values()}))
+
+
+def run_image_pins(
+    tasks: list[HarborTask], image_configs: Mapping[str, Any], *, overlay: HarborComposeOverlay | None = None
+) -> dict[str, dict[str, str]]:
+    """The image each task starts, by task id and role: the task's image (``task``), its separate verifier's
+    (``verifier``, ``[verifier.environment].docker_image`` as ``verifier.environment``), each step's separate
+    verifier's (``steps.<name>.verifier``) and every Compose service's (``services.<name>``, the job-level
+    ``overlay``'s services included), the last as the recorded configuration pins it (``compose-images.json``, what
+    ``resolve_compose`` hands the sandbox), else as written when it has no record."""
+    pins: dict[str, dict[str, str]] = {}
     for task in tasks:
+        roles: dict[str, str] = {}
         if task.image:
-            images.add(task.image)
+            roles["task"] = task.image
         if task.verifier_image:
             # The separate verifier's sandbox starts this image: the one prepare built from tests/Dockerfile
             # (recorded under the tests/ digest, never a Compose service, so nothing below would name it) or the
             # declared one, which the check below names too (HarborTask.verifier_image covers both).
-            images.add(task.verifier_image)
+            roles["verifier"] = task.verifier_image
         for turn in task.turns:
             # A step that verifies separately starts its own verifier image (the server runs the turn with it in
             # place of the task's, `_turn_task`): a declared [steps.verifier.environment].docker_image, the task's
             # declared one, or the tests/ build the task's own shared verifier never asked for. A shared step, or a
             # separate one that inherits the task image, has none.
             if turn.verifier_image:
-                images.add(turn.verifier_image)
+                roles[f"steps.{turn.name}.verifier"] = turn.verifier_image
         verifier_environment = task.config.verifier.environment
         if (
             not task.config.is_shared_verifier
             and verifier_environment is not None
             and verifier_environment.docker_image
         ):
-            images.add(verifier_environment.docker_image)
+            roles["verifier.environment"] = verifier_environment.docker_image
         document = load_compose_document(task, overlay=overlay)
-        for service in ((document or {}).get("services") or {}).values():
+        services = dict((document or {}).get("services") or {})
+        if document is not None:
+            # A `main` that names no image starts the task's, pinned like any service (resolve_compose).
+            services["main"] = {"image": task.image, **(services.get("main") or {})}
+        for name, service in services.items():
             reference = (service or {}).get("image")
             if reference:
                 record = image_configs.get(reference)
-                images.add(str(record.get("image") or reference) if isinstance(record, dict) else reference)
-    return tuple(sorted(images))
+                roles[f"services.{name}"] = (
+                    str(record.get("image") or reference) if isinstance(record, dict) else reference
+                )
+        pins[task.task_id] = roles
+    return pins
 
 
 def _listed(reasons: Mapping[str, object]) -> str:
@@ -1283,6 +1303,7 @@ def write_run_configs(
         dataset_digest=prepared.dataset_digest,
         dataset_toml_digest=prepared.dataset_toml_digest,
         dataset=dataset,
+        image_pins=prepared.image_pins,
     )
     # Defaults belong below explicit config files and command-line overrides.
     config["output_jsonl_fpath"] = str(prepared.output_dir / "rollouts.jsonl")

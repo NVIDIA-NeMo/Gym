@@ -32,8 +32,8 @@ class TestSelectReferences:
     def test_all_when_num_models_none(self) -> None:
         assert select_references(self.ELOS, 1234.0, None) == ["a", "b", "c", "d"]
 
-    def test_all_when_eval_elo_none(self) -> None:
-        assert select_references(self.ELOS, None, 2) == ["a", "b", "c", "d"]
+    def test_cap_around_median_before_first_estimate(self) -> None:
+        assert select_references(self.ELOS, None, 2) == ["b", "c"]
 
     def test_all_when_num_models_exceeds_available(self) -> None:
         assert select_references(self.ELOS, 1234.0, 10) == ["a", "b", "c", "d"]

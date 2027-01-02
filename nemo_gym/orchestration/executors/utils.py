@@ -20,17 +20,15 @@ from typing import Any
 
 from nemo_gym.config.global_config import ABSOLUTE_IP_ROUTE_FALLBACK_KEY_NAME, FORWARD_CONFIGURATION_REFUSALS_KEY_NAME
 from nemo_gym.data.tasks.harbor.prepare import HARBOR_OUTPUT_ROOT_KEY
+from nemo_gym.orchestration.api import iter_run_overrides
 from nemo_gym.utils.text import hydra_literal
 
 
 def flatten_run_args(run: dict[str, Any], prefix: str = "") -> list[str]:
-    """Flatten a nested run config dict into shell-quoted ++key.path=value Hydra override tokens."""
+    """Flatten a nested run config dict into shell-quoted +key.path=value Hydra override tokens."""
     args = []
-    for key, value in run.items():
-        full_key = f"{prefix}.{key}" if prefix else key
-        if isinstance(value, dict):
-            args.extend(flatten_run_args(value, full_key))
-        elif isinstance(value, list) and any(isinstance(v, (dict, list, tuple)) for v in value):
+    for full_key, value in iter_run_overrides(run, prefix):
+        if isinstance(value, list) and any(isinstance(v, (dict, list, tuple)) for v in value):
             try:
                 text = hydra_literal(value)
             except ValueError as error:

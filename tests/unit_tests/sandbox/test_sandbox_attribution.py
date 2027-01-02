@@ -109,7 +109,8 @@ def test_run_id_explicit_wins_over_env() -> None:
 
 
 def test_run_id_env_fallback() -> None:
-    assert resolve_run_id(environ={"NEMO_GYM_RUN_ID": "env-run"}) == "env-run"
+    assert resolve_run_id(environ={"SLURM_JOB_ID": "42"}) == "42"
+    assert resolve_run_id(environ={"NEMO_GYM_RUN_ID": "env-run", "SLURM_JOB_ID": "42"}) == "env-run"
 
 
 def test_run_id_generated_once_per_process(monkeypatch: pytest.MonkeyPatch) -> None:

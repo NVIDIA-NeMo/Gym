@@ -81,6 +81,7 @@ if TYPE_CHECKING:
         resolve_server_dir,
         taskset_environment_server_name,
     )
+    from nemo_gym.config.harness_version import HarnessBuild
     from nemo_gym.config.server_metadata import ServerMetadata, visit_agent_server, visit_resources_server
 
 
@@ -108,6 +109,7 @@ _PUBLIC_API = {
     "GlobalConfigDictParserConfig": "global_config",
     "FORWARD_CONFIGURATION_REFUSALS_KEY_NAME": "global_config",
     "HF_TOKEN_KEY_NAME": "global_config",
+    "HarnessBuild": "harness_version",
     "MODEL_CALL_SAMPLING_BLOCK": "global_config",
     "MODEL_SAMPLING_KEY_NAME": "global_config",
     "ModelCallSamplingConfig": "global_config",

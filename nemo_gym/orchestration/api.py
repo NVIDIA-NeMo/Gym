@@ -16,7 +16,9 @@
 import copy
 import os
 import re
+import shlex
 import warnings
+from collections.abc import Iterator, Mapping
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -192,10 +194,25 @@ class VllmServiceConfig(BaseModelServiceConfig):
     trust_remote_code: bool = False
     number_of_instances: int = 1
     use_ray_serve: bool = False
+    reasoning_parser: str | None = Field(default=None, min_length=1)
+    tool_call_parser: str | None = Field(default=None, min_length=1)
+    enable_auto_tool_choice: bool | None = None
+    max_model_len: int | None = Field(default=None, gt=0)
+    chat_template: str | None = Field(default=None, min_length=1)
     # Raw extra flags appended verbatim to `vllm serve` (e.g. "--max-model-len 8192").
     extra_args: str = ""
     # Port the data-parallel ranks of a multi-node service coordinate on.
     data_parallel_rpc_port: int = 13345
+
+    def serving_args(self) -> list[str]:
+        """Render the typed arguments exactly once for each deployment backend."""
+        args = []
+        for name in ("reasoning_parser", "tool_call_parser", "max_model_len", "chat_template"):
+            if (value := getattr(self, name)) is not None:
+                args.extend(["--" + name.replace("_", "-"), str(value)])
+        if self.enable_auto_tool_choice:
+            args.append("--enable-auto-tool-choice")
+        return args
 
     @field_validator("number_of_instances")
     @classmethod
@@ -209,9 +226,33 @@ class VllmServiceConfig(BaseModelServiceConfig):
         # vLLM always exposes /health on its serving port; set it automatically
         # so the sbatch script gets a health check without the user having to repeat the port.
         if self.health_check is None:
-            self.health_check = HealthCheckConfig(port=self.port)
-        elif self.health_check.port is None:
-            self.health_check.port = self.port
+            self.health_check = HealthCheckConfig(port=self.port, timeout_seconds=1800)
+        else:
+            if self.health_check.port is None:
+                self.health_check.port = self.port
+            if "timeout_seconds" not in self.health_check.model_fields_set:
+                self.health_check.timeout_seconds = 1800
+        return self
+
+    @model_validator(mode="after")
+    def _validate_serving_args(self) -> "VllmServiceConfig":
+        if self.serving_args() or self.enable_auto_tool_choice is not None:
+            flags = {arg.partition("=")[0].replace("_", "-") for arg in shlex.split(self.extra_args)}
+            for name in (
+                "reasoning_parser",
+                "tool_call_parser",
+                "enable_auto_tool_choice",
+                "max_model_len",
+                "chat_template",
+            ):
+                flag = "--" + name.replace("_", "-")
+                if name == "enable_auto_tool_choice" and self.enable_auto_tool_choice is not None:
+                    if "--no-enable-auto-tool-choice" in flags:
+                        raise ValueError("Remove --no-enable-auto-tool-choice from extra_args.")
+                if getattr(self, name) is not None and flag in flags:
+                    raise ValueError(f"Set {name} only once. Remove {flag} from extra_args.")
+            if self.enable_auto_tool_choice and not self.tool_call_parser and "--tool-call-parser" not in flags:
+                raise ValueError("enable_auto_tool_choice requires tool_call_parser")
         return self
 
 
@@ -558,6 +599,16 @@ class ReverifyStepConfig(_StrictModel):
     overrides: dict[str, Any] = {}
 
 
+def iter_run_overrides(run: Mapping[str, object], prefix: str = "") -> Iterator[tuple[str, object]]:
+    """Yield every override as a dotted path and raw value, including repeated paths."""
+    for key, value in run.items():
+        full_key = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            yield from iter_run_overrides(value, full_key)
+        else:
+            yield full_key, value
+
+
 class BenchmarkRunConfig(_StrictModel):
     # Hydra overrides forwarded to `gym eval prepare`. Flattened to +key=value tokens.
     prepare: dict[str, Any] = {}
@@ -682,12 +733,21 @@ class GymInstallConfig(_StrictModel):
     ref: str  # Git tag or commit hash.
 
 
+class RemoteEndpointConfig(_StrictModel):
+    """A hosted policy. The API key is read only by the running driver."""
+
+    base_url: str = Field(pattern=r"^https?://[^\s@?#]+$")
+    model: str = Field(min_length=1)
+    api_key_env: str = Field(pattern=r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+
+
 class DriverConfig(_HostEnvRefs, _StrictModel):
     container: str = "python:3.12"
     gym_install: GymInstallConfig | None = None
     # Name of a service in `services:` to use as the policy model. When set, injects
     # policy_base_url/policy_model_name/policy_api_key into each benchmark's run config.
     policy_model: str | None = None
+    remote_endpoint: RemoteEndpointConfig | None = None
     # Host in the injected policy_base_url. localhost suits clients on the driver's
     # node; an agent in a remote sandbox needs an address it can route to, e.g.
     # "${oc.env:HEAD_NODE_IP}", resolved when the driver runs.
@@ -934,15 +994,40 @@ class SubmitConfig(_StrictModel):
         # A saved command may keep only the keys the policy block below derived at submit, from a model service.
         saved_config = bool(info.context and info.context.get(SAVED_CONFIG))
         policy_service = self.services.get(self.driver.policy_model or "")
+        endpoint = self.driver.remote_endpoint
+        if endpoint is not None and self.driver.policy_model is not None:
+            raise ValueError("Choose either driver.remote_endpoint or driver.policy_model")
+        if isinstance(policy_service, VllmServiceConfig) and policy_service.reasoning_parser:
+            if "policy_model_type" not in self.driver.model_fields_set:
+                self.driver.policy_model_type = "vllm_model"
+            parser_key = "policy_model.responses_api_models.vllm_model.uses_reasoning_parser"
+            false_values = {"false", "0", "no", "off", "f", "n"}
+            for name, bench in self.driver.benchmarks.items():
+                # A leading + produces Hydra's ++ override. Quoted strings reach the model's bool field too.
+                if any(
+                    key.removeprefix("+") == parser_key
+                    and (value == 0 or str(value).strip().strip("'\"").lower() in false_values)
+                    for key, value in iter_run_overrides(bench.run)
+                ):
+                    raise ValueError(
+                        f"Benchmark {name!r} disables uses_reasoning_parser but the service sets reasoning_parser"
+                    )
         derived_policy_keys = (
             {"policy_base_url", "policy_model_name", "policy_api_key"}
-            if saved_config and isinstance(policy_service, BaseModelServiceConfig)
+            if saved_config and (isinstance(policy_service, BaseModelServiceConfig) or endpoint is not None)
             else set()
         )
         for bench_name, benchmark in self.driver.benchmarks.items():
             if benchmark.command is not None and benchmark.run.keys() - derived_policy_keys:
                 raise ValueError(f"Benchmark '{bench_name}' {_COMMAND_AND_RUN}")
 
+        policy_run = None
+        if endpoint is not None:
+            policy_run = {
+                "policy_base_url": endpoint.base_url,
+                "policy_model_name": endpoint.model,
+                "policy_api_key": "${oc.env:" + endpoint.api_key_env + "}",
+            }
         if self.driver.policy_model is not None:
             if self.driver.policy_model not in self.services:
                 raise ValueError(
@@ -961,22 +1046,27 @@ class SubmitConfig(_StrictModel):
                     # vLLM doesn't require auth; dummy key satisfies clients that require the header.
                     "policy_api_key": "dummy",  # pragma: allowlist secret
                 }
-                # A config that went through this block once (a saved config, or a resolved one submitted again)
-                # holds the keys it wrote; a key with the value it would write again is accepted as it is, and only
-                # a value that differs conflicts.
-                for bench_name, benchmark in self.driver.benchmarks.items():
-                    conflicts = [k for k, v in policy_run.items() if k in benchmark.run and benchmark.run[k] != v]
-                    if conflicts:
-                        differing = "; ".join(
-                            f"{k}={_shown_policy_value(k, benchmark.run[k])} in the run, "
-                            f"{_shown_policy_value(k, policy_run[k])} from driver.policy_model"
-                            for k in conflicts
-                        )
-                        raise ValueError(
-                            f"Benchmark '{bench_name}' run config already sets {conflicts} "
-                            f"but driver.policy_model is also set ({differing}). Remove one."
-                        )
-                    benchmark.run.update(copy.deepcopy(policy_run))
+        if policy_run is not None:
+            owner = "driver.remote_endpoint" if endpoint is not None else "driver.policy_model"
+            # A config that went through this block once (a saved config, or a resolved one submitted again)
+            # holds the keys it wrote; a key with the value it would write again is accepted as it is, and only
+            # a value that differs conflicts.
+            for bench_name, benchmark in self.driver.benchmarks.items():
+                conflicts = [k for k, v in policy_run.items() if k in benchmark.run and benchmark.run[k] != v]
+                if conflicts:
+                    differing = "; ".join(
+                        f"{k}={_shown_policy_value(k, benchmark.run[k])} in the run, "
+                        f"{_shown_policy_value(k, policy_run[k])} from {owner}"
+                        for k in conflicts
+                    )
+                    raise ValueError(
+                        f"Benchmark '{bench_name}' run config already sets {conflicts} "
+                        f"but {owner} is also set ({differing}). Remove one."
+                    )
+                # Custom commands have no Hydra resolver. The driver shell reads the key in its container.
+                benchmark.run.update(copy.deepcopy(policy_run))
+                if endpoint is not None and benchmark.command is not None:
+                    benchmark.run.pop("policy_api_key")
 
         return self
 

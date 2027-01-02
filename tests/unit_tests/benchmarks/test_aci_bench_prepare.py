@@ -178,3 +178,58 @@ def test_manifest_and_config_state_the_same_protocol_as_the_script():
     assert all(re.fullmatch(r"[0-9a-f]{64}", sha256) for _, sha256 in TEST_SETS.values())
     assert manifest["prompt_source"] == "template"
     assert manifest["primary_metric"] == "mean/jury_score"
+
+
+def test_benchmark_config_defaults_to_jury_b_and_supports_all_seat_overrides():
+    from omegaconf import OmegaConf
+
+    raw = OmegaConf.load(BENCHMARK_DIR / "config.yaml")
+
+    def resolved_models(overrides=None):
+        cfg = OmegaConf.merge(raw, overrides or {})
+        return [
+            OmegaConf.to_container(
+                cfg[f"aci_bench_judge_{seat}"]["responses_api_models"]["openai_model"], resolve=True
+            )["openai_model"]
+            for seat in (1, 2, 3)
+        ]
+
+    assert resolved_models() == [
+        "openai/openai/gpt-6.2-sol",
+        "nvidia/deepseek-ai/deepseek-v4.1-flash-1017",
+        "nvidia/zai-org/glm-5.3",
+    ]
+    assert resolved_models(
+        {
+            "judge_1_model_name": "openai/gpt-6.2-sol",
+            "judge_2_model_name": "deepseek/deepseek-v4.1-flash-1017",
+            "judge_3_model_name": "z-ai/glm-5.3",
+        }
+    ) == [
+        "openai/gpt-6.2-sol",
+        "deepseek/deepseek-v4.1-flash-1017",
+        "z-ai/glm-5.3",
+    ]
+    assert resolved_models(
+        {
+            "judge_gpt_model_name": "openai/gpt-6.2-sol",
+            "judge_deepseek_model_name": "deepseek/deepseek-v4.1-flash-1017",
+            "judge_glm_model_name": "z-ai/glm-5.3",
+        }
+    ) == [
+        "openai/gpt-6.2-sol",
+        "deepseek/deepseek-v4.1-flash-1017",
+        "z-ai/glm-5.3",
+    ]
+    # Backwards-compatible MedHELM-proxy override keys still select all three seats.
+    assert resolved_models(
+        {
+            "judge_gpt_model_name": "azure/openai/gpt-4.1",
+            "judge_llama_model_name": "nvidia/meta/llama-3.3-70b-instruct",
+            "judge_claude_model_name": "azure/anthropic/claude-sonnet-4-6",
+        }
+    ) == [
+        "azure/openai/gpt-4.1",
+        "nvidia/meta/llama-3.3-70b-instruct",
+        "azure/anthropic/claude-sonnet-4-6",
+    ]

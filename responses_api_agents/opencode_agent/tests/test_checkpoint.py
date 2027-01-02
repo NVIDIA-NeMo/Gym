@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import shutil
 import sqlite3
 import subprocess
@@ -27,7 +28,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
@@ -44,7 +45,7 @@ from nemo_gym.agents import (
     check_harness_checkpointing,
 )
 from nemo_gym.client import ServerClient
-from nemo_gym.config import ModelServerRef
+from nemo_gym.config import HarnessBuild, ModelServerRef
 from nemo_gym.core import (
     EpisodeId,
     NeMoGymResponse,
@@ -1455,6 +1456,84 @@ async def _restore(agent: OpenCodeAgent, saved: dict, *, attempt: int = 2) -> Op
     episode_id = EpisodeId(rollout_id="r", attempt=attempt)
     await agent.restore_agent_sessions([RestoredAgentSession(session_key="s", episode_id=episode_id, session=saved)])
     return agent._session_records["s"].state
+
+
+@pytest.fixture
+def source_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> OpenCodeFixture:
+    if platform.machine() != "x86_64" or platform.libc_ver()[0] != "glibc":
+        pytest.skip("OpenCode source build target")
+    return OpenCodeFixture(tmp_path, monkeypatch)
+
+
+def _source_agent(fixture: OpenCodeFixture, revision: str) -> OpenCodeAgent:
+    """The builds report the same version but answer the task differently."""
+    binary = fixture.tmp_path / f"build-{revision}"
+    binary.write_text(_fake_opencode(fixture.control).replace('"done"', f'"done-{revision}"'))
+    build = HarnessBuild(
+        repo="https://github.com/example/opencode",
+        commit=revision * 40,
+        version=OPENCODE_VERSION,
+        path=str(binary),
+        sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+    )
+    agent = fixture.make_agent({})
+    agent.config = OpenCodeAgentConfig.model_validate(
+        agent.config.model_dump(exclude={"sandbox_executable_path", "sandbox_executable_sha256"})
+        | {"opencode_repo": build.repo, "opencode_version": build.commit, "harness_build": build}
+    )
+    return agent
+
+
+async def test_same_version_commits_run_their_own_executables_in_one_sandbox(source_fixture: OpenCodeFixture) -> None:
+    source_fixture.finish()
+    body = AgentSeedSessionRequest.model_validate(source_fixture.seed("s", 1))
+    close = AgentCloseSessionRequest(agent_session_id="s", episode_id=body.episode_id)
+    for index, revision in enumerate(("a", "b", "a")):
+        agent = _source_agent(source_fixture, revision)
+        if index == 2:
+            # A warm sandbox can serve the checked executable without another upload.
+            Path(agent.config.harness_build.path).unlink()
+        request = Request(
+            {"type": "http", "session": {}, "headers": [], "path_params": {"rollout_id": body.episode_id.capture_key}}
+        )
+        await agent.seed_agent_session(request, body)
+        try:
+            reply = await agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task"))
+            assert reply.output[-1].content[0].text == f"done-{revision}"
+            assert reply.metadata["harness_commit"] == revision * 40
+            assert reply.metadata["harness_sha256"] == agent.config.harness_build.sha256
+        finally:
+            await agent.close_agent_session(request, close)
+
+
+async def test_seed_and_restore_refuse_a_swapped_same_version_executable(source_fixture: OpenCodeFixture) -> None:
+    agent = _source_agent(source_fixture, "a")
+    agent._checkpoint_participant = _Participant()
+    body = AgentSeedSessionRequest.model_validate(source_fixture.seed("s", 1))
+    state = await agent._seed_agent_session_state(body)
+    try:
+        agent._install_restored_session("s", state)
+        saved = await _checkpoint(agent)
+        other = _source_agent(source_fixture, "b")
+        with pytest.raises(AgentSeedRejectedError, match="different build"):
+            await _restore(other, saved)
+        shutil.copyfile(other.config.harness_build.path, Path(state.runtime) / "opencode")
+        restored = _source_agent(source_fixture, "a")
+        rebound = await _restore(restored, saved)
+        with pytest.raises(AgentSeedRejectedError, match="digest mismatch"):
+            await restored._rebind_restored_agent_session_state(rebound, rebound.request)
+        with pytest.raises(AgentSeedRejectedError, match="digest mismatch"):
+            await agent._seed_agent_session_state(body)
+    finally:
+        await state.close(30)
+
+
+async def test_commit_never_runs_a_local_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = _source_agent(OpenCodeFixture(tmp_path, monkeypatch), "a")
+    request = Request({"type": "http", "session": {}, "headers": []})
+    with pytest.raises(HTTPException, match="requires a sandbox agent session") as error:
+        await agent.responses(request, _body())
+    assert error.value.status_code == 422
 
 
 async def _check_the_reply_is_given_again_to_its_request_only(

@@ -49,6 +49,29 @@ def test_pinchbench_tavily_key_is_derived_from_environment() -> None:
     assert agent["pinchbench_agent"]["responses_api_agents"]["pinchbench"]["tavily_api_key"] == ("${tavily_api_key}")
 
 
+def test_deepswe_opencode_and_hermes_resolve_distinct_routes() -> None:
+    from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
+    from nemo_gym.environment.benchmark_preparation import datasets_to_prepare
+
+    initial = OmegaConf.merge(
+        GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT,
+        {
+            "config_paths": ["benchmarks/deepswe/opencode.yaml", "benchmarks/deepswe/hermes.yaml"],
+            "environment_routing_mode": "agent",
+        },
+    )
+    config = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=initial, skip_load_from_cli=True, skip_load_from_dotenv=True, offline=True
+        )
+    )
+    # OpenCode uses the explicit taskset route. Hermes flat rows route through the declaring agent.
+    assert {(d.agent_name, d.environment_server) for d in datasets_to_prepare(config)} == {
+        ("deepswe_opencode_agent", "deepswe_environment_server"),
+        ("deepswe_hermes_agent", None),
+    }
+
+
 @pytest.fixture(autouse=True)
 def _mock_port_allocation(monkeypatch):
     """Keep benchmark-discovery tests independent of socket availability."""

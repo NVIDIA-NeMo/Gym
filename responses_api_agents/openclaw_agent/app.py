@@ -60,7 +60,7 @@ from nemo_gym.agents import (
     shell_assignments,
 )
 from nemo_gym.client import get_response_json, raise_for_status
-from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
+from nemo_gym.config import HarnessBuild, ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_ROUTE_FAILED,
@@ -112,6 +112,7 @@ from nemo_gym.trajectory import (
     AgentEpisode,
     AgentObservationBundle,
     ObservationGap,
+    SandboxObservation,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.openclaw_agent.observability import (
@@ -863,6 +864,8 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
     )
     # required: every config must pin an explicit version so runs are reproducible and cannot silently drift
     openclaw_version: str
+    openclaw_repo: str | None = None
+    harness_build: HarnessBuild | None = None
     sandbox_provider: str | None = None
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
     network_access: SandboxNetworkAccess = Field(
@@ -886,7 +889,8 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
         default=False,
         description=(
             "Prepare the runtime on the agent server host for the sandbox's platform and upload it, instead of "
-            "downloading it inside the sandbox. Installing then needs only `bash`, `tar` and `gzip` in the sandbox: "
+            "downloading it inside the sandbox. Source builds always use upload and require `sha256sum`. "
+            "Installing a release needs only `bash`, `tar` and `gzip` in the sandbox: "
             "no network, no root and no package manager. The image must hold the shared libraries the official "
             "Node.js build links to, such as `libstdc++.so.6`. Cannot be combined with `sandbox_runtime_dir`."
         ),
@@ -898,6 +902,11 @@ class OpenClawAgentConfig(BaseResponsesAPIAgentConfig):
 
     @model_validator(mode="after")
     def _one_sandbox_runtime_source(self) -> "OpenClawAgentConfig":
+        if version := HarnessBuild.runtime_version(
+            name="openclaw", repo=self.openclaw_repo, version=self.openclaw_version, build=self.harness_build
+        ):
+            self.openclaw_version = version
+            self.sandbox_runtime_upload = True
         if self.sandbox_runtime_upload and self.sandbox_runtime_dir:
             raise ValueError(
                 "sandbox_runtime_upload uploads a runtime and sandbox_runtime_dir names one already in the sandbox; "
@@ -1077,7 +1086,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         if self.config.sandbox_runtime_dir:
             runtime = self.config.sandbox_runtime_dir
         elif self.config.sandbox_runtime_upload:
-            runtime = uploaded_runtime_dir(self.config.openclaw_version)
+            runtime = uploaded_runtime_dir(self.config.openclaw_version, harness_build=self.config.harness_build)
         else:
             runtime = f"/tmp/nemo-gym-openclaw-node-{DEFAULT_NODE_VERSION}-{self.config.openclaw_version}"
         state = OpenClawSandboxSession(
@@ -1115,6 +1124,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                         runtime_dir=runtime,
                         openclaw_version=self.config.openclaw_version,
                         timeout_s=self.config.sandbox_install_timeout_seconds,
+                        harness_build=self.config.harness_build,
                     )
                 except ExecToolUnavailableError as error:
                     # The installer found the same as the check below does for a published runtime.
@@ -1302,7 +1312,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     ) -> NeMoGymResponse:
         # The pinned CLI reads configuration directly; onboarding would create
         # workspace bootstrap files and unrelated provider/channel state.
-        session_config = self._build_openclaw_config({}, state.request.episode_id.capture_key)
+        session_config = self._build_openclaw_config(
+            {},
+            model_base_url=self._resolve_model_base_url(
+                state.request.episode_id.capture_key, agent_instance=state.agent_instance
+            ),
+        )
         session_id = state.session.session_dir.rsplit("/", 1)[-1]
         provider = session_config["models"]["providers"]["nemo"]
         model = provider["models"][0]
@@ -1850,6 +1865,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 "harness_execution": "sandbox",
                 **({"harness_hostname": runtime.hostname, "harness_pid": str(runtime.pid)} if runtime else {}),
                 "openclaw_version": self.config.openclaw_version,
+                **(self.config.harness_build.response_metadata if self.config.harness_build else {}),
             },
         )
         input_items = [NeMoGymEasyInputMessage(role="system", content=system)] if system else []
@@ -1863,6 +1879,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 prefer_openclaw_session_id=False,
                 capture_correlated=capture_correlated,
                 model_ref=self.config.model_server,
+                agent_instance=state.agent_instance,
                 runtime_log=artifacts.get("stderr.log", ""),
             )
             # Sandbox sessions disable child agents, so there is exactly one invocation.
@@ -1893,6 +1910,21 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             except Exception:
                 LOG.warning("Could not reconcile OpenClaw captured calls", exc_info=True)
                 state.observations.gaps.append(ObservationGap(code="model_call_reconciliation_failed"))
+        if result and (result["timed_out"] or result["error"] or result["return_code"] is not None):
+            error_type = None
+            if not result["timed_out"] and (result["error"] or result["return_code"]):
+                error_type = "server_error" if result["error"] else "process_exit"
+            state.observations.records.append(
+                SandboxObservation(
+                    role="agent",
+                    stage="agent",
+                    provider=state.session.sandbox.provider_name,
+                    sandbox_id=state.session.sandbox.sandbox_id,
+                    outcome="timeout" if result["timed_out"] else "failed" if error_type else "completed",
+                    error_type=error_type,
+                    exit_code=None if result["timed_out"] else result["return_code"],
+                )
+            )
         if context_error:
             return self.report_outcome(response, context_error)
         if (
@@ -1950,7 +1982,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         merged = list(dict.fromkeys([item for item in deny if isinstance(item, str)] + list(self._HEADLESS_TOOL_DENY)))
         tools["deny"] = merged
 
-    def _build_openclaw_config(self, base: dict[str, Any], rollout_id: Optional[str] = None) -> dict[str, Any]:
+    def _build_openclaw_config(self, base: dict[str, Any], *, model_base_url: str | None = None) -> dict[str, Any]:
         cfg = copy.deepcopy(base)
         # OpenClaw 2026.11.5 enables tool search by default: it hides MCP and other non-coding tools behind
         # tool_search/tool_describe/dispatch_action. Keep the tool list 2026.6.11 exposed; 2026.6.11 accepts the key.
@@ -1987,7 +2019,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             nemo.update(
                 {
                     "api": "openai-completions",
-                    "baseUrl": self._resolve_model_base_url(rollout_id),
+                    "baseUrl": model_base_url or self._resolve_model_base_url(),
                     "apiKey": "EMPTY",  # pragma: allowlist secret
                     "models": [model_entry],
                 }
@@ -1999,10 +2031,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         self._merge_headless_tool_denies(cfg)
         return cfg
 
-    def _resolve_model_base_url(self, rollout_id: Optional[str] = None) -> str:
+    def _resolve_model_base_url(self, rollout_id: Optional[str] = None, *, agent_instance: str | None = None) -> str:
         if self.config.model_server is None:
             return ""
-        return self.resolve_model_base_url(self.config.model_server.name, rollout_id)
+        return self.resolve_model_base_url(self.config.model_server.name, rollout_id, agent_instance=agent_instance)
 
     def _effective_model(self) -> str:
         return f"nemo/{self.config.model}" if self.config.model_server else self.config.model
@@ -2157,15 +2189,17 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         self,
         instruction: str,
         system_prompt: Optional[str],
-        rollout_id: Optional[str] = None,
         observation_collector: Optional[
             Callable[[str, list[dict[str, Any]], OpenClawSessionTree, list[ObservationGap]], None]
         ] = None,
         *,
         terminal_id_collector: Optional[Callable[[str], None]] = None,
+        model_base_url: str | None = None,
         timeout: float | None = None,
     ) -> tuple[list[Any], dict[str, int], str]:
         """setup and run agent. returns (output_items, usage, model_name)."""
+        if self.config.harness_build or re.fullmatch(r"[0-9a-fA-F]{40}", self.config.openclaw_version):
+            raise HTTPException(422, "OpenClaw source builds require a sandbox session")
         timeout = self.config.timeout if timeout is None else timeout
         self._check_max_effort(local=True)
         # Local callers still get automatic installation. Sandbox sessions never
@@ -2224,7 +2258,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             if not config_path.is_file():
                 raise RuntimeError(f"openclaw onboard did not produce a config at {config_path}: {stderr}")
             base_cfg = json.loads(config_path.read_text())
-            config_path.write_text(json.dumps(self._build_openclaw_config(base_cfg, rollout_id), indent=2) + "\n")
+            config = self._build_openclaw_config(base_cfg, model_base_url=model_base_url)
+            config_path.write_text(json.dumps(config, indent=2) + "\n")
 
             # A known session id lets the SQLite export find a stopped run's history without an envelope.
             local_session_id = _explicit_session_id(self.config.extra_args) or uuid4().hex
@@ -2357,7 +2392,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     async def _create_response(
         self,
         body: NeMoGymResponseCreateParamsNonStreaming,
-        rollout_id: Optional[str] = None,
+        *,
+        model_base_url: str | None = None,
         observation_collector: Optional[
             Callable[[str, list[dict[str, Any]], OpenClawSessionTree, list[ObservationGap]], None]
         ] = None,
@@ -2383,7 +2419,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             output_items, usage, model_name = await self._run_openclaw(
                 user_message,
                 system_prompt,
-                rollout_id=rollout_id,
+                model_base_url=model_base_url,
                 observation_collector=observation_collector,
                 terminal_id_collector=terminal_ids.append,
                 timeout=timeout,
@@ -2505,9 +2541,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         def collect_output(value: list[Any]) -> None:
             observed_output.extend(value)
 
+        agent_instance = f"openclaw.{uuid4().hex}"
         response = await self._create_response(
             body,
-            rollout_id=rollout_id,
+            model_base_url=self._resolve_model_base_url(rollout_id, agent_instance=agent_instance),
             observation_collector=collect,
             output_collector=collect_output,
         )
@@ -2524,6 +2561,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 observations = build_openclaw_observation_tree(
                     tree_inputs,
                     model_ref=self.config.model_server,
+                    agent_instance=agent_instance,
                 )
                 observations.gaps.extend(tree_gaps)
             else:
@@ -2538,6 +2576,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     session_events,
                     transcript_available=transcript_available,
                     model_ref=self.config.model_server,
+                    agent_instance=agent_instance,
                 )
                 if any(gap.code == "subagent_hierarchy_unavailable" for gap in tree_gaps):
                     observations.gaps = [
@@ -2564,6 +2603,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "Direct OpenClaw /run requires resources_server; use EnvironmentServer /run for sandbox sessions"
             )
+        if self.config.harness_build or re.fullmatch(r"[0-9a-fA-F]{40}", self.config.openclaw_version):
+            raise HTTPException(422, "OpenClaw source builds require a sandbox session")
         self._check_max_effort(local=True)
         self._check_compaction_version(local=True)
         async with self.sem:

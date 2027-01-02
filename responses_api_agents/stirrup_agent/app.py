@@ -350,8 +350,8 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         "code_exec. It needs the session's working directory: without one, the run stops before it starts. Stirrup "
         "sends the image in a user message after the tool's answer, as a PNG of at most one "
         "megapixel, and the trajectory keeps it as an input_image part. For vision models; a text-only model refuses "
-        "the image. Gym's ATIF converter takes text only, so where the transcript goes to ATIF (Harbor task folders, "
-        "the reward-hacking judge) a run with an image is masked, not graded.",
+        "the image. Harbor and gym eval export atif save viewed images alongside the trajectory. The reward-hacking "
+        "judge masks its verdict when the transcript contains an inline image.",
     )
     view_image_roots: List[str] = Field(
         default_factory=list,
