@@ -15,6 +15,7 @@
 """The `gym eval resubmit` command flow that the recovery decisions of tests/unit_tests/eval/recovery/test_masked_infrastructure_recovery.py feed."""
 
 from tests.unit_tests.eval.recovery.test_masked_infrastructure_recovery import _masked, _run
+from tests.unit_tests.orchestration.test_eval_resubmit import _local_index as _local_index
 from tests.unit_tests.orchestration.test_eval_resubmit import slurm_bin as slurm_bin
 
 
