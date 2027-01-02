@@ -34,7 +34,7 @@ from nemo_gym.sandbox.api import Sandbox
 from nemo_gym.sandbox.providers import SandboxSpec
 
 spec = SandboxSpec(
-    image="docker://ubuntu:22.04",   # or "/path/to/image.sif"
+    image="docker://ubuntu:22.04",  # or "/path/to/image.sif"
     workdir="/sandbox",
     env={"GREETING": "hello"},
     files={"/sandbox/input.txt": "some seed content"},
@@ -57,6 +57,7 @@ with Sandbox({"apptainer": {}}, spec) as sandbox:
 ```python
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.providers import SandboxSpec
+
 
 async def run():
     spec = SandboxSpec(image="docker://ubuntu:22.04", workdir="/sandbox")
@@ -197,6 +198,16 @@ channel:
 - **Fallback** — for arbitrary in-container paths, the provider stages the bytes in the
   shared folder and runs an in-container `cp` (as root) to move them to/from the target.
 
+For both direct uploads and fallback staging, the provider writes to the shared folder
+without following symbolic links below the mount. A symlinked parent or an existing
+directory at the destination raises `RuntimeError`. A worker thread copies the data in
+chunks to a temporary file, then atomically renames it into place, replacing any symlink
+or FIFO at that name.
+
+These guarantees apply only to the write in the shared folder. For destinations outside
+the mount, the final in-container `cp` can copy into an existing directory or follow a
+destination symlink. It does not guarantee atomic replacement.
+
 ### Running as a specific user
 
 The neutral `user` argument to `exec` maps onto Apptainer like this:
@@ -316,6 +327,7 @@ binaries (`echo`, `cat`, `sleep`), each guarded so they skip where the binary is
 
 ```python
 import shutil, pytest
+
 
 @pytest.mark.skipif(shutil.which("apptainer") is None, reason="apptainer not installed")
 def test_real_apptainer(): ...
