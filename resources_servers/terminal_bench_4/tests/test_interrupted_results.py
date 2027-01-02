@@ -88,7 +88,7 @@ async def test_a_preparation_cancelled_by_shutdown_is_marked_interrupted(monkeyp
     monkeypatch.setattr(lifecycle, "prepare_session", cancelled)
     monkeypatch.setattr(lifecycle, "cleanup", AsyncMock())
     session = _session(
-        session_id="session-1", started=asyncio.Event(), request=SimpleNamespace(capture_rollout_id=None)
+        session_id="session-1", started=asyncio.Event(), request=SimpleNamespace(capture_rollout_id=None), row=None
     )
 
     await TerminalBench4ResourcesServer._prepare_session(SimpleNamespace(_loader=None), session)

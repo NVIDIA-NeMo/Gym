@@ -35,10 +35,17 @@ rather than taste:
 the model writes its fence and then hallucinates the next turn, and the harness
 cannot extract a single clean action. Note the OpenAI spec caps `stop` at FOUR
 entries and some servers enforce it, so the default list is trimmable.
+
+The `fence` wire is the Terminal-Bench one: function-calling traces shown
+tool-free, each captured call as a ```bash fence, the reply's first fence
+returned as a `bash` tool call. `stream` reads the completion as it is
+generated and closes it at the first stop string, for servers that ignore
+`stop`.
 """
 
 import asyncio
 import json
+import re
 from collections.abc import Collection, Iterator
 from contextlib import nullcontext
 from time import time
@@ -106,6 +113,24 @@ TOOL_CALL_PRIMER = "\nAssistant (tool call): "
 # Pre-opens the tool-call array, so the model continues a call rather than prose.
 TOOL_CALL_PREFILL = '[{"'
 
+# Fence wire (Terminal-Bench prefix pass@K): the trace is mini-swe-agent's
+# function-calling mode, but the base model reads it tool-free -- every captured
+# `bash` call is shown as a ```bash fence inside its assistant turn, so the
+# command appears verbatim, no tool schema is shown, the continuation is
+# prefilled with an open fence, and the action is the FIRST fenced block of the
+# reply, returned to the agent as a `bash` tool call. This is the rendering the
+# Terminal-Bench reference runs used. The steer is task-neutral: Terminal-Bench
+# tasks are not bug fixes and have no fixed repo root.
+FENCE_STEER = (
+    "\nSystem: Continue the task from here. Reply with exactly one bash command "
+    "inside a ```bash fence, and nothing after it."
+)
+FENCE_PREFILL = "```bash\n"
+# The reference's stop list: all four role markers plus the tool-call marker.
+# Servers that cap `stop` at four entries need `server_stop_limit: 4`.
+FENCE_STOP = DEFAULT_STOP + ["\nAssistant (tool call):"]
+FENCE_ACTION = re.compile(r"```bash\n(.*?)\n```", re.DOTALL)
+
 # Per-wire defaults. THE STOP LIST INVERTS between them: in backticks mode the
 # role markers are what END a turn, but a tool call is JSON, and JSON strings
 # routinely contain "\nUser:"-like text -- so on the function-calling wire the
@@ -122,6 +147,12 @@ WIRE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "primer": TOOL_CALL_PRIMER,
         "prefill": TOOL_CALL_PREFILL,
         "stop": [],
+    },
+    "fence": {
+        "steer": FENCE_STEER,
+        "primer": DEFAULT_PRIMER,
+        "prefill": FENCE_PREFILL,
+        "stop": FENCE_STOP,
     },
 }
 
@@ -168,7 +199,33 @@ def litellm_tool_call(call: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def render_transcript(messages: List[Dict[str, Any]], assistant_text: bool = False) -> str:
+def bash_command_of(arguments: Any) -> Optional[str]:
+    """The `command` of a `bash` call's arguments (a JSON string, possibly encoded twice, or a dict).
+
+    Strict JSON, as the harness parsed the call it ran: arguments it could not
+    parse never executed, and render as an empty fence.
+    """
+    try:
+        args = json.loads(arguments) if isinstance(arguments, str) else arguments
+        if isinstance(args, str):
+            args = json.loads(args)
+    except json.JSONDecodeError:
+        return None
+    return args.get("command") if isinstance(args, dict) else None
+
+
+def fence_assistant_text(message: Dict[str, Any]) -> str:
+    """An assistant turn with tool calls as the fence wire shows it: its prose, then
+    one ```bash fence per call, separated by blank lines."""
+    blocks = [
+        FENCE_PREFILL + (bash_command_of((call.get("function") or {}).get("arguments")) or "") + "\n```"
+        for call in message["tool_calls"]
+    ]
+    prose = message_text(message.get("content")).strip()
+    return (prose + "\n\n" if prose else "") + "\n\n".join(blocks)
+
+
+def render_transcript(messages: List[Dict[str, Any]], assistant_text: bool = False, *, fence: bool = False) -> str:
     """Flatten a conversation to a `Role: content` transcript.
 
     One newline precedes each role marker and no blank lines separate turns,
@@ -177,11 +234,16 @@ def render_transcript(messages: List[Dict[str, Any]], assistant_text: bool = Fal
     An assistant turn with tool calls renders as its calls only, which is what
     the reference bridge showed the model. With `assistant_text`, text the turn
     carried alongside its calls renders first, as its own "Assistant:" line.
+    With `fence`, the turn is one plain "Assistant:" line: its text, then each
+    call as a ```bash fence.
     """
     blocks = []
     for message in messages:
         role = message.get("role")
         if message.get("tool_calls"):
+            if fence:
+                blocks.append(f"\nAssistant: {fence_assistant_text(message)}")
+                continue
             text = message_text(message.get("content")).strip() if assistant_text else ""
             if text:
                 blocks.append(f"\nAssistant: {text}")
@@ -394,7 +456,7 @@ class BaseModelServerConfig(BaseResponsesAPIModelConfig):
     # TRACE WAS SHAPED, not which benchmark it is: cross them and every forward
     # produces a well-formed action the agent cannot execute. Sets the defaults
     # for the four fields below; any of them can still be set explicitly.
-    wire: Literal["backticks", "function_calling"] = "backticks"
+    wire: Literal["backticks", "function_calling", "fence"] = "backticks"
 
     # Appended after the transcript, before the primer. Names the action format
     # and the repo root; override per benchmark.
@@ -406,6 +468,9 @@ class BaseModelServerConfig(BaseResponsesAPIModelConfig):
     prefill: Optional[str] = None
     # None = the wire's default; [] = send no stop list at all.
     stop: Optional[List[str]] = None
+    # Send only the first N stop strings to the server (4, the OpenAI cap, which vLLM >= 0.31 enforces by
+    # rejecting the request). The completion is still cut client-side at every stop string, so the text is unchanged.
+    server_stop_limit: Optional[PositiveInt] = None
 
     # The tool schema exactly as the trace's requests carried it, as a JSON
     # string. Rendered verbatim as the transcript's "Tool definitions:" header;
@@ -435,6 +500,15 @@ class BaseModelServerConfig(BaseResponsesAPIModelConfig):
 
     max_concurrent_requests: Optional[int] = None
     extra_body: Dict[str, Any] = Field(default_factory=dict)
+
+    # Read the completion as a stream and close it at the first stop string.
+    # For servers that ignore `stop` (Megatron inference servers): without it
+    # every turn decodes to max_tokens -- minutes per turn at 8192 tokens -- and
+    # that delay gives work a replayed prefix left running in the background
+    # extra time before grading, which moves Terminal-Bench scores. Tokens are
+    # sampled one at a time, so the text before the stop has the same
+    # distribution either way. Off by default: vLLM honours `stop` itself.
+    stream: bool = False
 
     debug: bool = False
 
@@ -466,6 +540,11 @@ class BaseModelServer(SimpleResponsesAPIModel):
         return super().model_post_init(context)
 
     def _parse_calls(self, text: str, truncated: bool = False) -> List[Dict[str, Any]]:
+        if self.config.wire == "fence":
+            # The first fenced block, as the reference took it; text after it is ignored.
+            match = FENCE_ACTION.search(text or "")
+            command = match.group(1) if match else None
+            return [{"name": "bash", "arguments": {"command": command}}] if command and command.strip() else []
         if self.config.wire != "function_calling":
             return []
         if self.config.tool_names is not None:
@@ -478,11 +557,48 @@ class BaseModelServer(SimpleResponsesAPIModel):
             header = f"\nTool definitions:\n{self.config.tool_definitions_json}\n\n"
         return (
             header
-            + render_transcript(messages, self.config.render_assistant_text)
+            + render_transcript(messages, self.config.render_assistant_text, fence=self.config.wire == "fence")
             + self._steer
             + self._primer
             + self._prefill
         )
+
+    async def _stream_completion(self, kwargs: Dict[str, Any]) -> tuple[str, Dict[str, Any], Optional[str]]:
+        """POST /completions with stream=true; stop reading at the first stop string.
+
+        Closing the connection makes a Megatron server abort the request, so it
+        stops decoding text that would be thrown away. Returns (generated text,
+        usage, finish_reason) like the non-streaming call; usage counts chunks.
+        """
+        request_kwargs = dict(url=f"{self._client.base_url}/completions", json=kwargs | {"stream": True})
+        response = await self._client._request(method="POST", **request_kwargs)
+        await self._client._raise_for_status(response, request_kwargs)
+        text, finish_reason, chunks, done = "", None, 0, False
+        try:
+            async for raw in response.content:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[len("data:") :].strip()
+                if data == "[DONE]":
+                    done = True
+                    break
+                choices = json.loads(data).get("choices") or []
+                if not choices:
+                    continue  # a usage-only chunk
+                text += choices[0].get("text") or ""
+                chunks += 1
+                finish_reason = choices[0].get("finish_reason") or finish_reason
+                cut = min((i for i in (text.find(s) for s in self._stop if s) if i >= 0), default=-1)
+                if cut >= 0:
+                    text, finish_reason, done = text[:cut], "stop", True
+                    break
+        finally:
+            response.close()
+        if not done and finish_reason is None:
+            # Ended with no [DONE], finish reason or stop string: the endpoint failed, not the model.
+            raise ConnectionError("completion stream ended early")
+        return text, {"completion_tokens": chunks}, finish_reason
 
     async def _complete(
         self, messages: List[Dict[str, Any]], body_dict: Dict[str, Any]
@@ -504,17 +620,21 @@ class BaseModelServer(SimpleResponsesAPIModel):
             ),
         )
         if self._stop:
-            kwargs["stop"] = self._stop
+            limit = self.config.server_stop_limit
+            kwargs["stop"] = self._stop if limit is None else self._stop[:limit]
         top_p = body_dict.get("top_p") if body_dict.get("top_p") is not None else self.config.top_p
         if top_p is not None:
             kwargs["top_p"] = top_p
 
         async with self._semaphore:
-            completion = await self._client.create_completion(**kwargs)
-
-        choices = completion.get("choices") or [{}]
-        generated = choices[0].get("text") or ""
-        finish_reason = choices[0].get("finish_reason")
+            if self.config.stream:
+                generated, usage, finish_reason = await self._stream_completion(kwargs)
+                completion: Dict[str, Any] = {"usage": usage}
+            else:
+                completion = await self._client.create_completion(**kwargs)
+                choices = completion.get("choices") or [{}]
+                generated = choices[0].get("text") or ""
+                finish_reason = choices[0].get("finish_reason")
         # Enforce the stop list here too. Some servers match stop strings on token
         # boundaries and miss one whose newline shares a token with the text before
         # it ("```\nUser:"), so the model runs on into turns it invents -- each with
@@ -605,7 +725,9 @@ class BaseModelServer(SimpleResponsesAPIModel):
         if calls:
             message = {
                 "role": "assistant",
-                "content": None,
+                # The fence wire's call was parsed out of free text: return that
+                # text too, for an agent that keeps it (keep_candidate_text).
+                "content": text if self.config.wire == "fence" else None,
                 "tool_calls": [
                     {
                         "id": f"call_{uuid4().hex[:12]}",

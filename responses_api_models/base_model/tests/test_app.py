@@ -314,25 +314,47 @@ class TestCloseJsonPrefix:
 class TestClientSideStop:
     """A server that misses a stop string must not hand the harness invented turns."""
 
-    def _complete(self, wire, text, finish_reason):
+    def _complete(self, wire, text, finish_reason, server_stop_limit=None, sent=None):
         defaults = BM.WIRE_DEFAULTS[wire]
         server = BM.BaseModelServer.__new__(BM.BaseModelServer)
         cfg = dict(
-            wire=wire, tool_definitions_json=None, extra_body={}, openai_model="m", max_tokens=1024, temperature=0.6
+            wire=wire,
+            tool_definitions_json=None,
+            extra_body={},
+            openai_model="m",
+            max_tokens=1024,
+            temperature=0.6,
+            server_stop_limit=server_stop_limit,
         )
         object.__setattr__(
-            server, "config", type("C", (), cfg | dict(top_p=None, debug=False, render_assistant_text=False))()
+            server,
+            "config",
+            type("C", (), cfg | dict(top_p=None, stream=False, debug=False, render_assistant_text=False))(),
         )
         server._steer, server._primer, server._prefill = defaults["steer"], defaults["primer"], defaults["prefill"]
         server._stop = list(defaults["stop"])
         server._semaphore = asyncio.Semaphore(1)
 
         async def create_completion(**kwargs):
+            if sent is not None:
+                sent.update(kwargs)
             return {"choices": [{"text": text, "finish_reason": finish_reason}], "usage": {}}
 
         server._client = SimpleNamespace(create_completion=create_completion)
         generated, _usage, finish = asyncio.run(server._complete([{"role": "user", "content": "task"}], {}))
         return generated.removeprefix(defaults["prefill"]), finish
+
+    def test_server_stop_limit_sends_fewer_but_cuts_on_all(self):
+        # vLLM >= 0.31 rejects more than four stop strings: the fifth fence marker is only cut client-side.
+        sent = {}
+        text = "ls\n```\nAssistant (tool call): [{...}]"
+        assert self._complete("fence", text, "length", server_stop_limit=4, sent=sent) == ("ls\n```", "stop")
+        assert sent["stop"] == BM.DEFAULT_STOP and len(BM.FENCE_STOP) == 5
+
+    def test_without_a_limit_the_whole_stop_list_is_sent(self):
+        sent = {}
+        self._complete("fence", "ls\n```", "stop", sent=sent)
+        assert sent["stop"] == BM.FENCE_STOP
 
     def test_leaked_role_marker_ends_the_turn(self):
         # Seen from a server that ignored "\nUser:" after a fence: a whole invented exchange.
@@ -625,3 +647,139 @@ def test_forwarding_the_effort_of_a_messages_request_is_refused(configured_serve
     # /v1/completions has no reasoning_effort, so the forwarded effort would be dropped silently.
     with pytest.raises(ValueError, match="forward_anthropic_reasoning_effort is not supported: .*/v1/completions"):
         configured_server(forward_anthropic_reasoning_effort=True)
+
+
+class TestFenceWire:
+    """Terminal-Bench: function-calling traces read tool-free, each call shown as a ```bash fence."""
+
+    def _server(self, **overrides):
+        cfg = (
+            dict(
+                wire="fence",
+                tool_definitions_json=None,
+                max_tool_calls_per_turn=3,
+                tool_names=None,
+                render_assistant_text=False,
+                stream=False,
+                openai_model="m",
+            )
+            | overrides
+        )
+        defaults = BM.WIRE_DEFAULTS[cfg["wire"]]
+        server = BM.BaseModelServer.__new__(BM.BaseModelServer)
+        object.__setattr__(server, "config", type("C", (), cfg)())
+        server._steer, server._primer, server._prefill = defaults["steer"], defaults["primer"], defaults["prefill"]
+        server._stop = list(defaults["stop"])
+        return server
+
+    @staticmethod
+    def _call(arguments):
+        return {"id": "c", "type": "function", "function": {"name": "bash", "arguments": arguments}}
+
+    def test_tool_calls_render_as_fences_after_the_prose(self):
+        message = {
+            "role": "assistant",
+            "content": "Checking first.\n",
+            "tool_calls": [self._call('{"command": "ls -la"}'), self._call('{"command": "pwd"}')],
+        }
+        assert BM.render_transcript([message], fence=True) == (
+            "\nAssistant: Checking first.\n\n```bash\nls -la\n```\n\n```bash\npwd\n```"
+        )
+
+    def test_a_call_without_prose_is_the_fence_alone(self):
+        rendered = BM.render_transcript(
+            [{"role": "assistant", "content": "", "tool_calls": [self._call('{"command": "ls"}')]}], fence=True
+        )
+        assert rendered == "\nAssistant: ```bash\nls\n```"
+
+    def test_twice_encoded_arguments_still_render_the_command(self):
+        twice = '"{\\"command\\": \\"ls\\"}"'
+        assert BM.bash_command_of(twice) == "ls"
+
+    def test_arguments_the_harness_could_not_parse_render_an_empty_fence(self):
+        # Strict JSON, as the harness parsed the call: a raw newline inside a string never ran.
+        assert BM.bash_command_of('{"command": "a\nb"}') is None
+        rendered = BM.render_transcript(
+            [{"role": "assistant", "content": None, "tool_calls": [self._call('{"command": "a\nb"}')]}], fence=True
+        )
+        assert rendered == "\nAssistant: ```bash\n\n```"
+
+    def test_prompt_is_transcript_steer_primer_prefill_with_no_tool_block(self):
+        prompt = self._server().build_prompt([{"role": "user", "content": "task"}])
+        assert prompt == "\nUser: task" + BM.FENCE_STEER + "\nAssistant: " + "```bash\n"
+
+    def test_stop_list_is_the_reference_five(self):
+        assert BM.WIRE_DEFAULTS["fence"]["stop"] == BM.DEFAULT_STOP + ["\nAssistant (tool call):"]
+
+    def test_the_first_fence_is_the_action(self):
+        calls = self._server()._parse_calls("```bash\necho one\n```\nand then\n```bash\necho two\n```")
+        assert calls == [{"name": "bash", "arguments": {"command": "echo one"}}]
+
+    def test_no_fence_or_an_empty_command_is_no_action(self):
+        server = self._server()
+        assert server._parse_calls("```bash\nls") == []
+        assert server._parse_calls("```bash\n  \n```") == []
+
+    def test_chat_reply_keeps_the_text_beside_the_call(self):
+        server = self._server()
+
+        async def complete(messages, body):
+            return "```bash\nls\n```\nDone.", {}, "stop"
+
+        object.__setattr__(server, "_complete", complete)
+        reply = asyncio.run(
+            server.chat_completions(
+                BM.NeMoGymChatCompletionCreateParamsNonStreaming(
+                    model="m", messages=[{"role": "user", "content": "t"}]
+                )
+            )
+        )
+        message = reply.choices[0].message
+        assert message.content == "```bash\nls\n```\nDone."
+        assert message.tool_calls[0].function.arguments == '{"command": "ls"}'
+
+
+class TestStreamedCompletion:
+    """`stream`: read the completion as it is generated and stop at the first stop string."""
+
+    def _server(self, lines):
+        server = TestFenceWire()._server(stream=True)
+        closed, sent = [], {}
+
+        async def content():
+            for line in lines:
+                yield line.encode()
+
+        response = SimpleNamespace(ok=True, status=200, content=content(), close=lambda: closed.append(True))
+
+        async def request(**kwargs):
+            sent.update(kwargs["json"])
+            return response
+
+        async def raise_for_status(response, request_kwargs):
+            return None
+
+        server._client = SimpleNamespace(_request=request, _raise_for_status=raise_for_status, base_url="http://x/v1")
+        return server, sent, closed
+
+    @staticmethod
+    def _chunk(text, finish=None):
+        return "data: " + json.dumps({"choices": [{"text": text, "finish_reason": finish}]}) + "\n"
+
+    def test_a_stop_string_split_across_chunks_ends_the_read(self):
+        server, sent, closed = self._server(
+            [self._chunk("ls\n```\nTool"), self._chunk(" Result: invented"), self._chunk("never read")]
+        )
+        text, usage, finish = asyncio.run(server._stream_completion({"prompt": "p"}))
+        assert (text, finish, usage["completion_tokens"]) == ("ls\n```", "stop", 2)
+        assert sent["stream"] is True and closed == [True]
+
+    def test_done_ends_a_completion_with_no_stop_string(self):
+        server, _, _ = self._server([self._chunk("ls\n```", "length"), "data: [DONE]\n"])
+        text, _, finish = asyncio.run(server._stream_completion({"prompt": "p"}))
+        assert (text, finish) == ("ls\n```", "length")
+
+    def test_a_stream_that_just_ends_is_an_endpoint_failure(self):
+        server, _, _ = self._server([self._chunk("ls")])
+        with pytest.raises(ConnectionError):
+            asyncio.run(server._stream_completion({"prompt": "p"}))

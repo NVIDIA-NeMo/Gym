@@ -81,6 +81,55 @@ class TaskIdentity(BaseModel):
     dataset_ref: str
 
 
+class SandboxLimits(BaseModel):
+    """One sandbox's resource limits, in place of the package's ``cpus``, ``memory_mb`` and ``storage_mb``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cpu: int = Field(gt=0)
+    memory_mib: int = Field(gt=0)
+    disk_gib: int = Field(gt=0)
+
+
+class TaskRowSettings(BaseModel):
+    """Optional settings a task row may carry beside its identity (prefix pass@K rows do).
+
+    A row without them runs as its package and the server's config declare. The sandbox settings replace the
+    package's for this row only; ``target_tests``, ``no_break_tests`` and ``task_level_reward`` decide the reward
+    when the server grades per test (``per_test_reward``).
+    """
+
+    # Images for the agent and the verifier sandbox, in place of the package's.
+    docker_image: str | None = None
+    verifier_docker_image: str | None = None
+    # The provider's egress policy for both sandboxes, e.g. OpenSandbox's
+    # {"defaultAction": "deny", "egress": [{"action": "allow", "target": "pypi.org"}]}.
+    # A role its package declares offline stays offline.
+    network_policy: dict[str, Any] | None = None
+    sandbox_resources: SandboxLimits | None = None
+    verifier_sandbox_resources: SandboxLimits | None = None
+    # Tests, by their name in the verifier's CTRF report, that must all pass: the ones the row's step makes pass,
+    # and the ones that passed before it and must not break.
+    target_tests: list[str] | None = None
+    no_break_tests: list[str] | None = None
+    # Grade this row by the official reward (it passes at 1) instead of per test: for a task whose verifier writes
+    # no per-test report.
+    task_level_reward: bool = False
+
+    def changes_sandboxes(self) -> bool:
+        """Whether the row replaces any sandbox setting of its package or the server's config."""
+        return any(
+            value is not None
+            for value in (
+                self.docker_image,
+                self.verifier_docker_image,
+                self.network_policy,
+                self.sandbox_resources,
+                self.verifier_sandbox_resources,
+            )
+        )
+
+
 class ResourcesSessionVerifyRequest(BaseVerifyRequest, TaskIdentity):
     """Episode session verification: the task row plus the agent's response.
 

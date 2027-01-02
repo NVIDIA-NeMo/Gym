@@ -312,6 +312,14 @@ class Environment:
             gpu=settings.gpus or None,
             gpu_type=settings.gpu_types[0] if settings.gpu_types and config.sandbox_request_gpu_type else None,
         )
+        requests = options.get("resource_requests")
+        if isinstance(requests, dict):
+            # Explicit scheduling requests apply to every task: none may exceed this sandbox's own limit.
+            limits = asdict(resources)
+            options["resource_requests"] = {
+                key: min(value, limits[key]) if limits.get(key) is not None else value
+                for key, value in requests.items()
+            }
         # A role without storage_mb has no disk limit, so there is nothing to raise.
         if resources.disk_gib is not None and resources.disk_gib < (config.sandbox_min_disk_gib or 0):
             if options.get("resource_requests") == "limits":

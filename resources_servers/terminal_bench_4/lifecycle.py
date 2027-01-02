@@ -61,6 +61,9 @@ class Session:
     resources_response: Any = None
     resources_error: tuple[int, str] | None = None
     resources_verify_body: Any = None
+    # The row's own settings (TaskRowSettings): sandbox settings in place of the package's, and what decides its
+    # reward under per-test grading.
+    row: Any = None
 
 
 def exception(session, error, error_type=None):
