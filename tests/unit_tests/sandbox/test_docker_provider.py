@@ -15,6 +15,8 @@
 
 import asyncio
 import shutil
+import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable
 
@@ -840,7 +842,7 @@ async def test_upload_builds_mkdir_and_cp(fake_binary: str, monkeypatch: pytest.
     cp_calls = [c for c in rec.calls if "cp" in c["argv"]]
     assert exec_calls and "mkdir -p /etc" in exec_calls[0]["argv"][-1]
     assert _contains_seq(exec_calls[0]["argv"], ["--user", "0"])  # mkdir runs as root
-    assert cp_calls[0]["argv"] == [FAKE_BINARY, "cp", str(src), "nemo-gym-x:/etc/app.conf"]
+    assert cp_calls[0]["argv"] == [FAKE_BINARY, "cp", "--follow-link", str(src), "nemo-gym-x:/etc/app.conf"]
 
 
 async def test_uploads_take_their_own_bound_not_the_exec_bound(
@@ -909,7 +911,7 @@ async def test_upload_no_parent_skips_mkdir(fake_binary: str, monkeypatch: pytes
     await provider.upload_file(_make_handle(), src, "out.txt")  # relative -> no parent dir
 
     assert not any("exec" in c["argv"] for c in rec.calls)
-    assert rec.calls[0]["argv"] == [FAKE_BINARY, "cp", str(src), "nemo-gym-x:out.txt"]
+    assert rec.calls[0]["argv"] == [FAKE_BINARY, "cp", "--follow-link", str(src), "nemo-gym-x:out.txt"]
 
 
 async def test_upload_mkdir_failure_raises(fake_binary: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1287,3 +1289,175 @@ def test_service_options_and_pull_policy_become_run_flags(fake_binary: str) -> N
     assert provider.pull_policy_options("always") == {"run_args": ["--pull", "always"]}
     with pytest.raises(ValueError, match="always, missing or never"):
         provider.pull_policy_options("Always")
+
+
+# The live upload tests need only a shell, `test`, `cat` and `sleep`.
+LIVE_DOCKER_IMAGE = "busybox:1.36"
+
+
+@pytest.fixture(scope="module")
+def live_docker_image() -> str:
+    """The image of the live upload tests, pulled once: a slow registry then costs one pull, not a container
+    start that times out in every test."""
+    if shutil.which("docker") is None:
+        pytest.skip("Docker CLI is not available")
+
+    info = subprocess.run(
+        ["docker", "info"],
+        capture_output=True,
+        timeout=30,
+    )
+
+    if info.returncode != 0:
+        pytest.skip("Docker daemon is not available")
+
+    try:
+        pulled = subprocess.run(
+            ["docker", "pull", LIVE_DOCKER_IMAGE],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.skip(f"docker pull {LIVE_DOCKER_IMAGE} did not finish in 600 s")
+
+    if pulled.returncode != 0:
+        pytest.skip(f"docker pull {LIVE_DOCKER_IMAGE} failed: {pulled.stderr.strip()[-500:]}")
+
+    return LIVE_DOCKER_IMAGE
+
+
+@pytest.fixture
+def live_docker_handle(live_docker_image: str) -> Iterator[SandboxHandle]:
+    result = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-d",
+            "--network",
+            "none",
+            live_docker_image,
+            "sleep",
+            "300",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+
+    container_id = result.stdout.strip()
+
+    try:
+        yield _make_handle(
+            name=container_id,
+            image=live_docker_image,
+        )
+    finally:
+        # A busy daemon can take as long to remove the container as to start it (30 s was not enough in CI).
+        subprocess.run(
+            ["docker", "rm", "-f", container_id],
+            capture_output=True,
+            timeout=180,
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "source_kind",
+    [
+        "regular",
+        "absolute",
+        "sibling_relative",
+        "parent_relative",
+    ],
+)
+async def test_upload_file_dereferences_source_symlinks(
+    tmp_path: Path,
+    live_docker_handle: SandboxHandle,
+    source_kind: str,
+) -> None:
+    provider = docker_provider.DockerProvider(
+        exec={"exec_shell": "sh"},
+    )
+
+    payload = "NVIDIA Gym regression test\n"
+
+    referent = tmp_path / "runner.txt"
+    referent.write_text(payload, encoding="utf-8")
+
+    source = referent
+
+    if source_kind == "absolute":
+        source = tmp_path / "runner-link.txt"
+        source.symlink_to(referent)
+
+    elif source_kind == "sibling_relative":
+        source = tmp_path / "runner-link.txt"
+        source.symlink_to("runner.txt")
+
+    elif source_kind == "parent_relative":
+        nested = tmp_path / "nested"
+        nested.mkdir()
+
+        source = nested / "runner-link.txt"
+        source.symlink_to("../runner.txt")
+
+    original_link = source.readlink() if source.is_symlink() else None
+
+    destination = "/tmp/uploaded-runner.txt"
+
+    await provider.upload_file(
+        live_docker_handle,
+        source,
+        destination,
+    )
+
+    result = await provider.exec(
+        live_docker_handle,
+        f"test -f {destination} && test ! -L {destination} && cat {destination}",
+    )
+
+    assert result.return_code == 0, result.stderr
+    assert result.stdout == payload
+
+    # The source file and symlink must remain unchanged.
+    assert referent.read_text(encoding="utf-8") == payload
+
+    if original_link is not None:
+        assert source.is_symlink()
+        assert source.readlink() == original_link
+
+
+@pytest.mark.integration
+async def test_upload_file_rejects_broken_symlink(
+    tmp_path: Path,
+    live_docker_handle: SandboxHandle,
+) -> None:
+    provider = docker_provider.DockerProvider(
+        exec={"exec_shell": "sh"},
+    )
+
+    source = tmp_path / "broken-link.txt"
+    source.symlink_to("missing-target.txt")
+
+    with pytest.raises(
+        RuntimeError,
+        match="docker cp upload",
+    ):
+        await provider.upload_file(
+            live_docker_handle,
+            source,
+            "/tmp/uploaded-runner.txt",
+        )
+
+    assert source.is_symlink()
+    assert source.readlink() == Path("missing-target.txt")
+
+    result = await provider.exec(
+        live_docker_handle,
+        "test ! -e /tmp/uploaded-runner.txt && test ! -L /tmp/uploaded-runner.txt",
+    )
+
+    assert result.return_code == 0
