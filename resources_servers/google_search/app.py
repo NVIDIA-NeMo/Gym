@@ -66,7 +66,7 @@ class GoogleSearchVerifyRequest(GoogleSearchRunRequest, BaseVerifyRequest):
 
 
 class GoogleSearchVerifyResponse(BaseVerifyResponse):
-    parsed_option: str
+    parsed_option: Optional[str] = None
 
 
 def box_parser(output_str: str) -> Optional[str]:
@@ -76,8 +76,9 @@ def box_parser(output_str: str) -> Optional[str]:
     if output_str is None:
         return None
     try:
-        match = re.search(r"\\boxed\{(.*?)\}", output_str)
-        parsed_option = match.group(1) if match else None
+        # The last box is the final answer: an earlier one may be a draft the model corrected
+        matches = re.findall(r"\\boxed\{(.*?)\}", output_str)
+        parsed_option = matches[-1].strip() if matches else None
         return parsed_option
     except Exception as e:
         print(f"Regex error: {e}")

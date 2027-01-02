@@ -29,6 +29,7 @@ from resources_servers.google_search.app import (
     BaseSearchQueryRequest,
     GoogleSearchResourcesServer,
     GoogleSearchResourcesServerConfig,
+    GoogleSearchVerifyRequest,
     box_parser,
 )
 
@@ -62,6 +63,43 @@ class TestApp:
         # Test with empty string
         result = box_parser("")
         assert result is None
+
+    @pytest.mark.parametrize(
+        ("text", "parsed_option", "reward"),
+        [
+            ("\\boxed{B}", "B", 1.0),
+            ("\\boxed{ B }", "B", 1.0),
+            ("First guess \\boxed{C}. Correcting: \\boxed{B}", "B", 1.0),
+            ("\\boxed{B} is wrong. Final: \\boxed{C}", "C", 0.0),
+            ("The answer is B.", None, 0.0),
+        ],
+    )
+    async def test_verify_scores_last_box(self, text: str, parsed_option: str | None, reward: float) -> None:
+        message = {
+            "id": "msg",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }
+        body = GoogleSearchVerifyRequest(
+            responses_create_params={"input": "question"},
+            response={
+                "id": "resp",
+                "created_at": 0,
+                "model": "model",
+                "object": "response",
+                "output": [message],
+                "parallel_tool_calls": False,
+                "tool_choice": "auto",
+                "tools": [],
+            },
+            expected_answer="B",
+            task_difficulty_qwen3_32b_avg_8=0.5,
+        )
+        result = await _make_server().verify(body)
+        assert result.parsed_option == parsed_option
+        assert result.reward == reward
 
 
 FAKE_KEY = "AIza-FAKE-CANARY-KEY"  # pragma: allowlist secret
