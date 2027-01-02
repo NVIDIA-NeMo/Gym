@@ -20,6 +20,8 @@ finance_agent_v2_resources_server:
       value: Run the official Vals FABv2 agent tools at scale in NeMo Gym
       # A null key registers that tool as unavailable rather than failing startup,
       # except sec_api_key in live mode, where startup fails.
+      # Optional Tavily Search request parameter. Up to 150 domain names.
+      tavily_exclude_domains: ${oc.select:tavily_exclude_domains,[]}
       tavily_api_key: ${oc.select:tavily_api_key,${oc.env:TAVILY_API_KEY,null}}                # web_search (Tavily)
       sec_api_key: ${oc.select:sec_api_key,${oc.env:SEC_API_KEY,null}}                         # edgar_search (sec-api.io)
       pricing_data_api_key: ${oc.select:pricing_data_api_key,${oc.env:TIINGO_API_KEY,null}}    # price_history (Tiingo)

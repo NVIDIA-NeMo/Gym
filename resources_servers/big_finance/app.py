@@ -33,6 +33,8 @@ import sys
 import tempfile
 from typing import Any, ClassVar, Literal, Optional
 
+import aiohttp
+import httpx
 from big_finance_harness.tools import (
     FinalAnswerTool,
     PythonExecTool,
@@ -40,12 +42,15 @@ from big_finance_harness.tools import (
     WebSearchTool,
 )
 from big_finance_harness.tools.python_exec import MAX_OUTPUT_CHARS as PYTHON_EXEC_MAX_OUTPUT_CHARS
+from big_finance_harness.tools.web_search import TAVILY_ENDPOINT
 from fastapi import Body, FastAPI
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from starlette.requests import Request
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from nemo_gym.client import SESSION_ID_KEY, get_response_json, raise_for_status
+from nemo_gym.client import request as gym_request
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     NeMoGymEasyInputMessage,
@@ -70,6 +75,56 @@ from resources_servers.big_finance.sec_cache import CachedEdgarSearchTool, Cache
 
 
 logger = logging.getLogger(__name__)
+
+
+class _TavilyBackend:
+    """The pinned harness accepts a search backend but does not expose Tavily request options."""
+
+    name = "tavily"
+
+    def __init__(self, api_key: str, timeout_s: float, exclude_domains: list[str]):
+        self.api_key = api_key
+        self.timeout_s = timeout_s
+        self.exclude_domains = exclude_domains
+
+    # Match the harness's three attempts (1s, then 2s). Use one budget for
+    # status, connection and body-read failures, including mixed failures.
+    @retry(
+        retry=retry_if_exception_type(httpx.HTTPError),
+        wait=wait_exponential(),
+        stop=stop_after_attempt(3),
+        reraise=True,
+    )
+    async def search(self, query: str, max_results: int) -> list[dict[str, str]]:
+        try:
+            response = await gym_request(
+                method="POST",
+                url=TAVILY_ENDPOINT,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={
+                    "query": query,
+                    "max_results": max_results,
+                    "search_depth": "basic",
+                    "include_answer": False,
+                    "include_raw_content": False,
+                    "exclude_domains": self.exclude_domains,
+                },
+                timeout=aiohttp.ClientTimeout(total=self.timeout_s),
+                allow_redirects=False,
+                _max_num_tries=1,
+            )
+            async with response:
+                # Only use HTTPX to reproduce the harness's status errors, never
+                # for network I/O. WebSearchTool renders the last HTTPError.
+                if not 200 <= response.status < 300:
+                    httpx.Response(response.status, request=httpx.Request("POST", TAVILY_ENDPOINT)).raise_for_status()
+                hits = (await response.json(content_type=None)).get("results") or []
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise httpx.TransportError(f"Tavily request failed ({type(exc).__name__})") from exc
+        return [
+            {"title": hit.get("title") or "", "url": hit.get("url") or "", "snippet": hit.get("content") or ""}
+            for hit in hits[:max_results]
+        ]
 
 
 class ScratchDirPythonExecTool(PythonExecTool):
@@ -142,6 +197,7 @@ class BigFinanceResourcesServerConfig(BaseResourcesServerConfig):
     # then come from `prepare.py --no-web-search`, which removes the tool and its mentions.
     web_search: bool = True
     serp_api_key: Optional[str] = None
+    tavily_exclude_domains: list[str] = Field(default_factory=list, max_length=150)
     tavily_api_key: Optional[str] = None
     sec_edgar_user_agent: Optional[str] = None
     use_cache: bool = False
@@ -501,10 +557,20 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
     config: BigFinanceResourcesServerConfig
     _tools: dict[str, Any]
 
-    def model_post_init(self, context: Any) -> None:
-        cache = SecHttpCache(cache_dir=self.config.cache_dir, use_cache=self.config.use_cache)
-        web_search = WebSearchTool(timeout_s=self.config.web_search_timeout_s) if self.config.web_search else None
-        if web_search is not None and (self.config.serp_api_key or self.config.tavily_api_key):
+    def _build_web_search(self) -> WebSearchTool | None:
+        if not self.config.web_search:
+            return None
+        timeout = self.config.web_search_timeout_s
+        if self.config.tavily_exclude_domains:
+            # SerpAPI normally wins when both keys exist. It cannot apply this Tavily option.
+            key = self.config.tavily_api_key or os.environ.get("TAVILY_API_KEY")
+            if not key:
+                raise ValueError("tavily_exclude_domains requires a Tavily API key when web_search is enabled")
+            backend = _TavilyBackend(key, timeout, self.config.tavily_exclude_domains)
+            return WebSearchTool(backend=backend, timeout_s=timeout)
+
+        web_search = WebSearchTool(timeout_s=timeout)
+        if self.config.serp_api_key or self.config.tavily_api_key:
             configured_keys = {
                 "SERP_API_KEY": self.config.serp_api_key,
                 "TAVILY_API_KEY": self.config.tavily_api_key,
@@ -526,6 +592,11 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
                     else:
                         os.environ[key] = value
 
+        return web_search
+
+    def model_post_init(self, context: Any) -> None:
+        cache = SecHttpCache(cache_dir=self.config.cache_dir, use_cache=self.config.use_cache)
+        web_search = self._build_web_search()
         self._as_of: dict[str, Any] = {}
         self._offline = self.config.sec_corpus_metadata_path is not None
         if self._offline:

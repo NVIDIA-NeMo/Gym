@@ -200,6 +200,7 @@ class FinanceAgentResourcesServerConfig(BaseResourcesServerConfig):
         default="Gym-SEC-Search/1.0 (research@nvidia.com)", description="User-Agent header for SEC.gov requests"
     )
     requests_per_second: int = Field(default=10, description="Rate limit for SEC.gov requests")
+    tavily_exclude_domains: list[str] = Field(default_factory=list, max_length=150)
     tavily_api_key: Optional[str] = Field(default=None, description="Tavily API key for web search")
     retrieval_model_server: Optional[ModelServerRef] = Field(
         default=None, description="Model server for retrieve_information LLM calls"
@@ -1703,6 +1704,8 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
                 return WebSearchResponse(results=json.dumps({"error": str(e)}))
             kwargs["start_date"] = start_date
 
+        if self.config.tavily_exclude_domains:
+            kwargs["exclude_domains"] = self.config.tavily_exclude_domains
         num_results = min(body.number_of_results or 10, 20)
 
         max_retries = 3

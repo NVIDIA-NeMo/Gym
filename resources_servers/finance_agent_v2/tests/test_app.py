@@ -1599,3 +1599,17 @@ class TestAggregateMetrics:
         # Dealbreakers explain most of the gap between weighted and gated scores.
         assert key["rubric/dealbreakers_failed"] == 4
         assert "rubric/parse_failures" not in key
+
+
+@pytest.mark.parametrize("domains", [[], ["excluded.example", "another.example"]])
+async def test_tavily_exclusions_reach_request(monkeypatch, domains):
+    server = _make_server(tavily_exclude_domains=domains)
+    response = MagicMock(status_code=200)
+    response.json.return_value = {"results": [{"url": "https://ok.example"}]}
+    post = AsyncMock(return_value=response)
+    monkeypatch.setattr(server._tools["web_search"].client._client, "post", post)
+    result = await server._run_tool("web_search", "session", {"search_query": "earnings", "exclude_domains": []})
+    payload = json.loads(post.await_args.kwargs["content"])
+    assert payload.get("exclude_domains") == (domains or None)
+    assert payload["include_usage"] is True
+    assert json.loads(result["results"]) == [{"url": "https://ok.example"}]

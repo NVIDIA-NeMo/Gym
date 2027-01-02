@@ -44,6 +44,7 @@ import logging
 import os
 import shutil
 import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar, Dict, List, Literal, NamedTuple, Optional, Sequence, Union
@@ -221,6 +222,7 @@ class FinanceAgentV2ResourcesServerConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
 
     # --- Tool API keys (external services the upstream tools call) -----------
+    tavily_exclude_domains: list[str] = Field(default_factory=list, max_length=150)
     tavily_api_key: Optional[str] = Field(default=None, description="Tavily API key for the web_search tool.")
     sec_api_key: Optional[str] = Field(default=None, description="sec-api.io API key for the edgar_search tool.")
 
@@ -678,6 +680,10 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         # The key still reaches it from the shell via the config's oc.env resolver.
         if self.config.tavily_api_key:
             tools["web_search"] = self._try_build("web_search", lambda: TavilyWebSearch(self.config.tavily_api_key))
+            if tools["web_search"] is not None and self.config.tavily_exclude_domains:
+                # Bind the provider option on this instance, preserving upstream dates, retries and usage reporting.
+                client = tools["web_search"].client
+                client.search = partial(client.search, exclude_domains=self.config.tavily_exclude_domains)
         else:
             logger.info("No tavily_api_key configured — web_search will be unavailable")
             tools["web_search"] = None
