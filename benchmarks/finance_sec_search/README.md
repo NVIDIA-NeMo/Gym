@@ -14,6 +14,18 @@ Uses LLM-as-judge with a financial grading rubric (0/1/2 scale).
 Only fully correct answers (`[[2]]`) receive reward 1.0. The judge
 prompt and rubric are defined in the resource server's `prompt_templates/`.
 
+## Metrics
+
+Vals AI's headline score is `mean/balanced_accuracy`: the share of fully correct
+answers within each of the 9 question types, averaged with equal weight. The
+types are uneven (3 to 9 of the 50 public questions), so it differs from
+`mean/reward`. Per-type accuracy is under `slices/question_type/<type>/`, and the
+spread across repeats under `*_across_repeats/mean/balanced_accuracy`.
+
+In `binary` / `scaled` mode, a rollout without a `judge_rating` (including the
+no-judge substring fallback) withholds its category's `mean/accuracy` and the
+overall `mean/balanced_accuracy`; its reward and category counts are unchanged.
+
 ## Tools
 
 | Tool | Description |
