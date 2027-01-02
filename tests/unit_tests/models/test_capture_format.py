@@ -15,7 +15,7 @@ from pathlib import Path
 import orjson
 import pytest
 
-from nemo_gym.models.capture_format import BLOB_MIN_CHARS, CAPTURE_FORMAT_KEY
+from nemo_gym.models.capture_format import BLOB_MIN_CHARS, CAPTURE_FORMAT_KEY, CaptureReader
 from nemo_gym.models.model_call_capture import CaptureStore, ModelCallCaptureConfig, make_capture_store
 
 
@@ -559,6 +559,64 @@ def test_reading_shares_history_items_so_memory_follows_unique_content(tmp_path:
     # The unshared parse holds ~80 x 40 x 4 kB = 13 MB; the shared reads hold the 320 kB history once.
     assert delta_peak * 8 < unshared_peak
     assert full_peak * 4 < unshared_peak
+
+
+def _kept_list_references(reader: CaptureReader) -> int:
+    """How many references the lists reachable from the reader's kept requests hold, each list counted once."""
+    seen: set[int] = set()
+    pending: list = [reader._requests]
+    references = 0
+    while pending:
+        value = pending.pop()
+        if id(value) in seen or isinstance(value, type):
+            continue
+        seen.add(id(value))
+        if isinstance(value, list):
+            references += len(value)
+        pending.extend(gc.get_referents(value))
+    return references
+
+
+@pytest.mark.parametrize("calls", [100, 200, 400])
+def test_a_delta_readers_kept_histories_grow_linearly_in_the_calls_read(tmp_path: Path, calls: int) -> None:
+    """A chain of N single-item delta lines keeps about N history references, not the N**2 / 2 of a list per call."""
+    store = CaptureStore(tmp_path, capture_format="delta")
+    history: list = [{"role": "user", "content": "task"}]
+    expected = []
+    for index in range(calls):
+        history = history + [{"type": "function_call_output", "call_id": f"c{index}", "output": f"o{index}"}]
+        exchange = {"model_call_id": f"c{index}", "request": {"model": "m", "input": list(history)}}
+        expected.append(orjson.loads(orjson.dumps(exchange)))
+        store.record("0-0", exchange)
+    lines = _stored_lines(store, "0-0")
+    assert all(line[CAPTURE_FORMAT_KEY].get("base_model_call_id") == f"c{i - 1}" for i, line in enumerate(lines) if i)
+
+    reader = CaptureReader(store.blob_dir_for("0-0"))
+    read = [reader.decode(line) for line in lines]
+
+    assert read == expected
+    assert [orjson.dumps(exchange) for exchange in read] == [orjson.dumps(item) for item in expected]
+    # About one reference per call (the first line keeps two items, every later one the item it added), where a
+    # rebuilt list per call would keep calls * (calls + 3) / 2.
+    assert _kept_list_references(reader) <= 2 * (calls + 1)
+
+
+def test_a_kept_history_rebuilds_a_prefix_across_compactions_and_branches(tmp_path: Path) -> None:
+    """A line may extend only part of its base's history, and a base that itself extends a shorter prefix."""
+    store = CaptureStore(tmp_path, capture_format="delta")
+    items = [{"role": "user", "content": f"item {index} " * 20} for index in range(8)]
+    exchanges = [
+        _responses_exchange("a", items[:4]),
+        _responses_exchange("b", items[:6]),
+        _responses_exchange("c", items[:2] + [{"role": "user", "content": "branch " * 20}]),
+        _responses_exchange("d", items[:7]),
+        _responses_exchange("e", items[:5] + [{"role": "user", "content": "late branch " * 20}]),
+    ]
+    expected = _write(store, "0-0", exchanges)
+    bases = [line[CAPTURE_FORMAT_KEY].get("base_model_call_id") for line in _stored_lines(store, "0-0")]
+    assert bases == [None, "a", "b", "b", "d"]
+
+    assert store.read("0-0") == expected
 
 
 def test_delete_removes_the_capture_its_markers_and_its_blobs(tmp_path: Path) -> None:

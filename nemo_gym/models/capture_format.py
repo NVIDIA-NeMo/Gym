@@ -255,19 +255,52 @@ def _line_starts_with_call(fd: int, call: _WrittenCall) -> bool:
     return head.startswith(b"{") and orjson.dumps(call.model_call_id) in head
 
 
+@dataclass(slots=True)
+class _KeptRequest:
+    """A delta line's request as a ``CaptureReader`` keeps it for later lines to extend.
+
+    Its history is the first ``shared`` items of ``base``'s history followed by ``own``; ``fields`` holds every other
+    request field. Each kept request holds only the items its own line added, so a chain of N calls keeps O(N)
+    references instead of the O(N**2) of a full history list per call.
+    """
+
+    fields: dict[str, Any]
+    history_key: str | None
+    base: "_KeptRequest | None"
+    shared: int
+    own: list[Any]
+    length: int
+
+    def history(self, count: int) -> list[Any]:
+        """A new list of the first ``count`` items of this request's history."""
+        parts: list[list[Any]] = []
+        kept: _KeptRequest | None = self
+        while count > 0 and kept is not None:
+            if count > kept.shared:
+                parts.append(kept.own[: count - kept.shared])
+                count = kept.shared
+            kept = kept.base
+        items: list[Any] = []
+        for part in reversed(parts):
+            items.extend(part)
+        return items
+
+
 class CaptureReader:
     """Rebuilds the exchanges of one rollout's capture file, line by line in file order.
 
-    With ``payloads`` the reader returns full exchanges. It keeps each delta line's rebuilt request so later lines
-    can extend it, shares the prefix items of a full-format line with the earlier call it continues, and reads each
-    blob once. Without ``payloads`` it returns metadata views: the request keeps only its small fields (no history,
-    tools or instructions) and ``request_raw`` is dropped, so nothing grows with the conversation.
+    With ``payloads`` the reader returns full exchanges. It keeps each delta line's request so later lines can extend
+    it, shares the prefix items of a full-format line with the earlier call it continues, and reads each blob once.
+    A kept request holds its history as the call it extends, the length of the prefix it shares with that call and
+    its own new items, so what the reader keeps grows with the calls it reads, not with the square of a chain.
+    Without ``payloads`` it returns metadata views: the request keeps only its small fields (no history, tools or
+    instructions) and ``request_raw`` is dropped, so nothing grows with the conversation.
     """
 
     def __init__(self, blob_dir: Path, *, payloads: bool = True) -> None:
         self._blob_dir = blob_dir
         self._payloads = payloads
-        self._requests: dict[str, dict[str, Any]] = {}
+        self._requests: dict[str, _KeptRequest] = {}
         self._blobs: dict[str, str] = {}
         self._recent_histories: deque[tuple[str, list[Any]]] = deque(maxlen=_RECENT_CALLS_PER_ROLLOUT)
 
@@ -301,25 +334,35 @@ class CaptureReader:
             _set_path(line, path, self._blob(digest))
         if not self._payloads:
             return _metadata_view(line, drop={key, *inherited})
+        kept_base: _KeptRequest | None = None
+        shared = 0
+        own: list[Any] | None = None
         if base_id is not None:
-            base = self._requests.get(base_id) if isinstance(base_id, str) else None
-            if base is None:
+            kept_base = self._requests.get(base_id) if isinstance(base_id, str) else None
+            if kept_base is None:
                 raise CaptureDecodeError(f"base call {base_id!r} is not an earlier readable line of this capture")
             shared = spec.get("shared_prefix")
-            base_items = base.get(key)
-            if not isinstance(base_items, list) or type(shared) is not int or not 0 <= shared <= len(base_items):
+            if kept_base.history_key != key or type(shared) is not int or not 0 <= shared <= kept_base.length:
                 raise CaptureDecodeError("shared_prefix does not fit the base call's history")
-            if not isinstance(request.get(key), list):
+            own = request.get(key)
+            if not isinstance(own, list):
                 raise CaptureDecodeError("a delta line's history must be a list")
-            request[key] = base_items[:shared] + request[key]
+            request[key] = kept_base.history(shared) + own
             for name in inherited:
-                if name not in base:
+                if name not in kept_base.fields:
                     raise CaptureDecodeError(f"inherited field {name!r} is not on the base call")
-                request[name] = base[name]
+                request[name] = kept_base.fields[name]
         model_call_id = line.get("model_call_id")
         if isinstance(request, dict) and isinstance(model_call_id, str):
-            # A copy, so a caller replacing a field of the returned request cannot change what later lines extend.
-            self._requests[model_call_id] = dict(request)
+            # Copies, so a caller changing the returned request cannot change what later lines extend.
+            history = request.get(key) if key is not None else None
+            if not isinstance(history, list):
+                self._requests[model_call_id] = _KeptRequest(dict(request), None, None, 0, [], 0)
+            else:
+                fields = {name: value for name, value in request.items() if name != key}
+                if kept_base is None or own is None:
+                    kept_base, shared, own = None, 0, list(history)
+                self._requests[model_call_id] = _KeptRequest(fields, key, kept_base, shared, own, len(history))
         return line
 
     def _full_line(self, line: dict[str, Any]) -> dict[str, Any]:
