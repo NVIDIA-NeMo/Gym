@@ -79,6 +79,13 @@ def test_terminal_bench_4_allows_every_admitted_task_to_start(
     assert config.num_samples_in_parallel == agent.concurrency == expected
 
 
+def test_terminal_bench_4_gets_missing_ripgrep_from_the_agent_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The Fedora task image has neither apt-get nor apk and cannot rely on downloading rg during a run.
+    config = _resolve_config("benchmarks/terminal_bench_4/opencode.yaml", monkeypatch)
+    settings = get_first_server_config_dict(config, "opencode_agent")
+    assert settings.sandbox_ripgrep_upload and not settings.sandbox_ripgrep_download
+
+
 @pytest.mark.parametrize("recipe", ["opencode", "opencode_server_tools"])
 def test_agentic_mme_sessions_turn_off_automatic_compaction(recipe: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(Path(__file__).resolve().parents[3])

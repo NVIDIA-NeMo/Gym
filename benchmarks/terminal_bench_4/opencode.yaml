@@ -16,9 +16,6 @@ opencode_agent:
       # Harbor's deadline is already running when the session starts. Let the collector limit concurrency
       # so admitted tasks do not wait for one of the worker's eight default slots.
       concurrency: ${num_samples_in_parallel}
-      # retro-console-soc runs on Fedora, where session setup cannot install ripgrep (it uses apt-get or apk), so
-      # OpenCode downloads it on first use there. The Debian and Ubuntu images still get it from their package index.
-      sandbox_ripgrep_download: true
       # Grade a killed OpenCode run if its sandbox still runs. Retry setup and transient endpoint failures.
       # Harbor applies agent_outcome_policy to rejected model requests, verifying 400, 413 and 422 by default.
       verify_after_agent_error: true
