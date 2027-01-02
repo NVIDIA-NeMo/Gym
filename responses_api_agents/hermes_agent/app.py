@@ -810,8 +810,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
         indistinguishable = _indistinguishable_mcp_servers(server_names)
         if indistinguishable:
             raise AgentSeedRejectedError(
-                "Hermes gives the tools of these MCP servers the same name prefix: "
-                + " and ".join(indistinguishable)
+                "Hermes gives the tools of these MCP servers the same name prefix: " + " and ".join(indistinguishable)
             )
         # The worker passes disabled_toolsets on, and Hermes applies it after the toolsets it enables.
         withheld = _withheld_task_toolsets(
