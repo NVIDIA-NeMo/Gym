@@ -332,6 +332,28 @@ async def test_bad_workdir_rejected_before_connect(monkeypatch, workdir):
     connector.assert_not_awaited()
 
 
+@pytest.mark.parametrize("value", ["/", "relative", "/tmp/../scratch", "/tmp/\x00"])
+def test_invalid_scratch_root(value):
+    with pytest.raises(ValueError, match="sandbox_scratch_root"):
+        agent(sandbox_scratch_root=value)
+
+
+@pytest.mark.asyncio
+async def test_custom_scratch_root(monkeypatch):
+    remote = SimpleNamespace(sandbox_id="sandbox-actual", exec=AsyncMock(return_value=result()), upload=AsyncMock())
+    monkeypatch.setattr(app.AsyncSandbox, "connect", AsyncMock(return_value=remote))
+    monkeypatch.setattr(app, "create_provider", lambda config: object())
+    instance = agent(
+        sandbox_scratch_root="/var/tmp/", sandbox_executable_path="/opt/claude", sandbox_executable_sha256="a" * 64
+    )
+    for workdir in ("/var/tmp", "/var/tmp/nemo-gym-claude-runtime-2.1.108", "/var/tmp/nemo-gym-claude-sessions/a"):
+        with pytest.raises(HTTPException, match="separate from runtime/session storage"):
+            await instance._seed_agent_session_state(seed(workdir=workdir))
+    state = await instance._seed_agent_session_state(seed())
+    assert state.runtime.startswith("/var/tmp/nemo-gym-claude-runtime-")
+    assert state.session.session_dir.startswith("/var/tmp/nemo-gym-claude-sessions/")
+
+
 @pytest.mark.asyncio
 async def test_seed_passes_trusted_binary_checksum_to_installer(monkeypatch):
     remote = SimpleNamespace(sandbox_id="sandbox-actual", exec=AsyncMock(return_value=result()), upload=AsyncMock())
