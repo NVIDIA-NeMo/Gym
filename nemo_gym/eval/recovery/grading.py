@@ -422,17 +422,27 @@ def _verifier_model_answered(row: Mapping[str, Any], verifiers: list[Any]) -> bo
     refs = [ref for verifier in verifiers for ref in verifier.get("model_calls") or [] if isinstance(ref, Mapping)]
     trajectory = row.get("ng_trajectory")
     calls = trajectory.get("model_calls") if isinstance(trajectory, Mapping) else None
+    if not isinstance(calls, list):
+        observed = row.get("ng_trial_observations")
+        calls = observed.get("model_calls") if isinstance(observed, Mapping) else None
     if not refs or not isinstance(calls, list):
         return False
     by_id, by_response = {}, {}
     for call in calls:
         if isinstance(call, Mapping):
             metadata = call.get("response_metadata")
-            by_id[call.get("model_call_id")] = call
+            call_id = call.get("model_call_id")
+            if isinstance(call_id, str) and call_id:
+                by_id[call_id] = call
             if isinstance(metadata, Mapping):
-                by_response[metadata.get("response_id")] = call
+                response_id = metadata.get("response_id")
+                if isinstance(response_id, str) and response_id:
+                    by_response[response_id] = call
     for ref in refs:
-        call = by_id.get(ref.get("model_call_id")) or by_response.get(ref.get("response_id"))
+        call_id, response_id = ref.get("model_call_id"), ref.get("response_id")
+        call = (by_id.get(call_id) if isinstance(call_id, str) and call_id else None) or (
+            by_response.get(response_id) if isinstance(response_id, str) and response_id else None
+        )
         metadata = call.get("response_metadata") if call is not None else None
         if not isinstance(metadata, Mapping):
             continue
