@@ -15,6 +15,7 @@
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 import yaml
 from app import MCQAResourcesServer, MCQAResourcesServerConfig, MCQAVerifyRequest
 
@@ -1091,6 +1092,31 @@ class TestStrictBoxedLatexExtraction:
         result = await server.verify(body)
         assert result.extracted_answer == "E"
         assert result.reward == 1.0
+
+    @pytest.mark.parametrize(
+        ("boxed", "letter"),
+        [
+            ("5", "A"),
+            ("25", "B"),
+            ("amino acid", "D"),
+            ("x = 25", "B"),
+            ("the amino acid.", None),
+            ("50", None),
+            ("1.5", None),
+            ("-5", None),
+            ("acidic", None),
+        ],
+    )
+    async def test_lenient_boxed_matches_whole_option_text(self, boxed: str, letter: str | None) -> None:
+        """An option that is part of a longer option or of another word or number is not the answer."""
+        server = self._make_server(grading_mode="lenient_boxed")
+        options = [{"A": "5"}, {"B": "25"}, {"C": "Acid"}, {"D": "Amino acid"}]
+        body = _make_verify_request_with_options(
+            rf"\boxed{{{boxed}}}", options, expected=letter or "A", grading_mode="lenient_boxed"
+        )
+        result = await server.verify(body)
+        assert result.extracted_answer == letter
+        assert result.reward == (1.0 if letter else 0.0)
 
     async def test_unbalanced_box_is_no_answer(self) -> None:
         """A \\boxed{ with no matching closing brace yields no_answer, not a crash."""

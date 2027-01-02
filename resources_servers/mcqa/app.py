@@ -237,7 +237,8 @@ def _match_option_text(text: str, options: list[dict[str, str]], allowed_letters
 
     - Looks ONLY inside the last \boxed{...} region; returns None if absent.
     - Normalizes (lowercase, collapse whitespace) both boxed content and option texts.
-    - Treats a match as substring containment of an option's text in the boxed content.
+    - An option whose text equals the boxed content wins, even if a shorter option is part of it (25 and 5).
+    - Otherwise an option matches if its text stands in the boxed content as whole words or numbers.
     - Returns the option letter only if EXACTLY ONE option matches; otherwise returns None.
     """
     # Only match within boxed content; if no boxed content, return None
@@ -256,11 +257,15 @@ def _match_option_text(text: str, options: list[dict[str, str]], allowed_letters
             if v is not None and isinstance(k, str) and len(k) == 1 and k.upper() in allowed_letters:
                 normalized_options.append((k.upper(), _normalize_for_match(v)))
 
-    matched_letters: set[str] = set()
-    for cand in normalized_candidates:
-        for letter, opt_norm in normalized_options:
-            if opt_norm and opt_norm in cand:
-                matched_letters.add(letter)
+    matched_letters = {
+        letter for letter, opt_norm in normalized_options if opt_norm and opt_norm in normalized_candidates
+    }
+    if not matched_letters:
+        for cand in normalized_candidates:
+            for letter, opt_norm in normalized_options:
+                # The boundaries keep "5" out of "50", "1.5" and "-5", and "base" out of "database"
+                if opt_norm and re.search(rf"(?<![\w.-]){re.escape(opt_norm)}(?!\w|[.-]\w)", cand):
+                    matched_letters.add(letter)
     if len(matched_letters) == 1:
         return next(iter(matched_letters))
     return None
