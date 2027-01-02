@@ -14,7 +14,8 @@
 # limitations under the License.
 from unittest.mock import MagicMock
 
-from app import GPQADiamondResourcesServer, GPQADiamondResourcesServerConfig
+import pytest
+from app import GPQADiamondResourcesServer, GPQADiamondResourcesServerConfig, extract_letter
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import NeMoGymResponse
@@ -186,3 +187,18 @@ class TestApp:
 
         assert result.reward == 0.0
         assert result.extracted_answer is None
+
+    @pytest.mark.parametrize(
+        ("text", "letter"),
+        [
+            ("Answer: C", "C"),
+            ("Answer: **C**", "C"),
+            ("**Answer:** **C**", "C"),
+            ("Answer: (C)", "C"),
+            ("Answer: `C`", "C"),
+            ("Answer: C\nWait, that is wrong.\nAnswer: **A**", "A"),
+            ("Answer: **Carbon**", None),
+        ],
+    )
+    def test_extract_letter_reads_formatted_answer(self, text: str, letter: str | None) -> None:
+        assert extract_letter(text) == letter
