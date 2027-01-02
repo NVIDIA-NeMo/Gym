@@ -56,7 +56,11 @@ if TYPE_CHECKING:
         run_builder,
     )
     from nemo_gym.models.token_capture.completion import completion_items
-    from nemo_gym.models.token_capture.config import TokenCaptureConfig, token_capture_config
+    from nemo_gym.models.token_capture.config import (
+        TokenCaptureConfig,
+        token_capture_config,
+        token_capture_enabled_for_agent,
+    )
     from nemo_gym.models.token_capture.conformance import ConformanceError, ConformanceWarning, run_conformance
     from nemo_gym.models.token_capture.consumer import (
         clear_token_captures_for_rollouts,
@@ -221,6 +225,7 @@ _PUBLIC_API = {
     "stamp_lineage": "records",
     "terminal_text_metadata": "terminal",
     "token_capture_config": "config",
+    "token_capture_enabled_for_agent": "config",
     "token_capture_dirs_from_config": "consumer",
     "trajectories_for_rollout": "consumer",
     "trajectories_from_source": "consumer",
