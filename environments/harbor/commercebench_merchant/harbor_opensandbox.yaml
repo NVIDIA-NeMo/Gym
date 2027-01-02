@@ -1,0 +1,26 @@
+# Deployment overlay for commercebench_merchant on the Harbor task shape (the generic `harbor` environment server).
+# Pass it after `--sandbox opensandbox`:
+#
+#   gym eval run commercebench_merchant --agent opencode_agent --sandbox opensandbox \
+#     --config environments/harbor/commercebench_merchant/harbor_opensandbox.yaml ...
+#
+# The tasks are Compose groups, which need OpenSandbox networking.
+sandbox:
+  opensandbox:
+    networking:
+      enabled: true
+      loopback_forwarding: true
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      # Fill the task's [verifier.env] for the verifier process only. REWARDKIT_JUDGE has no default, so the server
+      # does not start without a judge. Any OpenAI-compatible endpoint with tool calls works as
+      # `litellm_proxy/<model>` with LITELLM_PROXY_API_BASE/KEY, or a provider key.
+      secrets:
+        REWARDKIT_JUDGE: ${oc.env:REWARDKIT_JUDGE,null}
+        LITELLM_PROXY_API_BASE: ${oc.env:LITELLM_PROXY_API_BASE,""}
+        LITELLM_PROXY_API_KEY: ${oc.env:LITELLM_PROXY_API_KEY,""}
+        OPENAI_API_KEY: ${oc.env:OPENAI_API_KEY,""}
+        ANTHROPIC_API_KEY: ${oc.env:ANTHROPIC_API_KEY,""}
+        GEMINI_API_KEY: ${oc.env:GEMINI_API_KEY,""}
