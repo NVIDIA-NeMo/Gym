@@ -25,6 +25,7 @@ from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
+    AGENT_TIMEOUT,
     MODEL_REQUEST_ERROR,
     EpisodeId,
     NeMoGymResponse,
@@ -119,6 +120,7 @@ async def _run_episode(
     report=None,
     *,
     execute_error=None,
+    cleanup=None,
     artifacts=None,
     tool_access=_TOOL_ACCESS,
 ):
@@ -140,6 +142,7 @@ async def _run_episode(
             stop_request_path="/tmp/stop-requested",
             artifacts=artifacts,
             expired=False,
+            cleanup=cleanup,
             model_sidecar=None,
         ),
         tool_access=tool_access,
@@ -158,6 +161,20 @@ async def _runner_payload(config: StirrupAgentWrapperConfig, body: NeMoGymRespon
 
 
 class TestApp:
+    @pytest.mark.parametrize("receipt", [None, {"timed_out": False}, {"timed_out": True}])
+    async def test_wall_time_requires_a_confirmed_deadline(self, receipt):
+        report = _report(stop_reason="wall_time", observations={"status": "incomplete", "model_response_ids": ["m"]})
+        request = NeMoGymResponseCreateParamsNonStreaming(input="task", model="policy")
+        response, _, _ = await _run_episode(_make_config(), request, report, cleanup=receipt)
+
+        assert response.status == "incomplete"
+        assert response.metadata["stop_reason"] == "wall_time"
+        if receipt and receipt["timed_out"]:
+            outcome = AgentOutcome.model_validate_json(response.metadata[AGENT_OUTCOME_METADATA_KEY])
+            assert outcome.failure_kind == AGENT_TIMEOUT
+        else:
+            assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
+
     def test_sanity(self) -> None:
         """Config instantiation + wrapper construction should not raise."""
         config = _make_config()
@@ -581,6 +598,7 @@ class TestApp:
                 stop_request_path="/tmp/stop-requested",
                 artifacts=None,
                 expired=True,
+                cleanup={"timed_out": True},
                 expire_reason="task_ended",
                 expire_completed=completed,
                 model_sidecar=None,
@@ -598,6 +616,7 @@ class TestApp:
         marker = {"reason": "task_ended", **({"completed": True} if completed else {})}
         assert json.loads(response.metadata[ROLLOUT_STOP_METADATA_KEY]) == marker
         assert "stop_reason" not in response.metadata
+        assert AGENT_OUTCOME_METADATA_KEY not in response.metadata
         assert [item.type for item in response.output] == ["function_call"]
 
     @pytest.mark.parametrize(

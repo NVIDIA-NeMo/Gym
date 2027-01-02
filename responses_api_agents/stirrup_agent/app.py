@@ -40,6 +40,7 @@ from nemo_gym.agents import (
 from nemo_gym.config import ModelServerRef, get_global_config_dict
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
+    AGENT_TIMEOUT,
     MODEL_REQUEST_ERROR,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -521,6 +522,8 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
         if native_result.get("invalid_output"):
             # Output of the policy model the harness cannot use: graded as the model's result, never retried.
             return AgentOutcome(failure_kind=AGENT_INVALID_OUTPUT)
+        if native_result.get("deadline_reached"):
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
         return super().classify_outcome(native_result)
 
     async def _run_sandbox_episode(
@@ -646,6 +649,9 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
         )
         # A run a rollout stop ended keeps its incomplete status (a stop once the task has ended: completed) and
         # carries the stop's marker.
+        # The runner also reports wall_time on SIGTERM. Require confirmation from the supervisor.
+        if stop_reason == "wall_time" and state.session.cleanup and state.session.cleanup["timed_out"]:
+            output = {**output, "deadline_reached": True}
         return self.report_rollout_stop(self.report_outcome(response, output), state.session)
 
     # FastAPI injects the request carrying the session id in addition to the base agent's body.
