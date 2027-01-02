@@ -245,3 +245,98 @@ def test_the_osworld_transport_version_resolves_to_an_int_under_any_oc_env(
         OmegaConf.register_new_resolver("oc.env", oc_env, replace=True)
 
     assert value == expected and type(value) is int
+
+
+def test_injected_dummy_model_is_not_reported_as_unchecked(checkout, monkeypatch, capsys) -> None:
+    """When validate injects NO_MODEL_GLOBAL_CONFIG_DICT, policy_model.responses_api_models.dummy_model is skipped."""
+    model_app = """
+from pydantic import BaseModel
+
+
+class DemoModelConfig(BaseModel):
+    name: str
+    entrypoint: str
+    base_url: str
+
+
+class DemoModelServer(BaseModel):
+    config: DemoModelConfig
+
+
+if __name__ == "__main__":
+    DemoModelServer.run_webserver()
+"""
+    (checkout / "responses_api_models" / "demo_model").mkdir(parents=True)
+    (checkout / "responses_api_models" / "demo_model" / "requirements.txt").write_text("")
+    (checkout / "responses_api_models" / "demo_model" / "app.py").write_text(model_app)
+    run_args = _benchmark(checkout, max_turns=3, model_server={"type": "responses_api_models", "name": "policy_model"})
+
+    # No policy_model -> validate injects dummy_model, which must not appear as unchecked.
+    code, findings = _validate(monkeypatch, capsys, run_args, "--server-types", "responses_api_models", "--json")
+    assert (code, findings) == (0, [])
+
+    # A real configured judge model missing base_url is still caught without dummy_model noise.
+    monkeypatch.setattr(global_config, "_GLOBAL_CONFIG_DICT", None)
+    bad_judge = "++judge.responses_api_models.demo_model.entrypoint=app.py"
+    code, findings = _validate(
+        monkeypatch, capsys, run_args, bad_judge, "--server-types", "responses_api_models", "--json"
+    )
+    assert code == 1
+    assert [(f["kind"], f["path"]) for f in findings] == [
+        ("invalid", "judge.responses_api_models.demo_model.base_url"),
+    ]
+
+
+def test_strict_validates_non_environment_server_blocks_against_config_classes(checkout, monkeypatch, capsys) -> None:
+    """`gym env validate --strict` runs server config-class checks on resources, agents, and models too."""
+    (checkout / "resources_servers" / "demo_check" / "configs").mkdir(parents=True)
+    run_args = _benchmark(checkout, judge_only=False)
+    # Supply policy_model so strict mode reaches server config checking without failing composition.
+    valid_policy = [
+        "++policy_model.responses_api_models.test_model.entrypoint=app.py",
+        "++policy_model.responses_api_models.test_model.base_url=http://127.0.0.1:8000/v1",
+        "++policy_model.responses_api_models.test_model.api_key=test",
+        "++policy_model.responses_api_models.test_model.model=test",
+    ]
+    model_app = """
+from pydantic import BaseModel
+
+
+class PolicyModelConfig(BaseModel):
+    name: str
+    entrypoint: str
+    base_url: str
+    api_key: str
+    model: str
+
+
+class PolicyModelServer(BaseModel):
+    config: PolicyModelConfig
+
+
+if __name__ == "__main__":
+    PolicyModelServer.run_webserver()
+"""
+    (checkout / "responses_api_models" / "test_model").mkdir(parents=True)
+    (checkout / "responses_api_models" / "test_model" / "requirements.txt").write_text("")
+    (checkout / "responses_api_models" / "test_model" / "app.py").write_text(model_app)
+
+    # Plain `validate` still passes when an agent has an invalid field.
+    monkeypatch.setattr(sys, "argv", ["gym", "env", "validate", run_args, *valid_policy])
+    main()
+    assert "Config is valid." in capsys.readouterr().out
+
+    # `--strict` catches the invalid agent config field cleanly (exit 1).
+    monkeypatch.setattr(global_config, "_GLOBAL_CONFIG_DICT", None)
+    monkeypatch.setattr(sys, "argv", ["gym", "env", "validate", run_args, *valid_policy, "--strict"])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 1
+    assert "agent.responses_api_agents.demo_agent.judge_only" in capsys.readouterr().out
+
+    # Fixing the invalid field makes `--strict` pass.
+    monkeypatch.setattr(global_config, "_GLOBAL_CONFIG_DICT", None)
+    valid_args = _benchmark(checkout, max_turns=3)
+    monkeypatch.setattr(sys, "argv", ["gym", "env", "validate", valid_args, *valid_policy, "--strict"])
+    main()
+    assert "Config is valid." in capsys.readouterr().out

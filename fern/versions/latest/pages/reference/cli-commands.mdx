@@ -674,8 +674,11 @@ By default, values a run needs but the config leaves undefined (such as `policy_
 | `--kind environment\|benchmark` | Resolve an ambiguous catalog name. |
 | `--manifest PATH` | Validate a manifest directly instead of selecting by name. |
 | `--sync` | Atomically synchronize config-owned composition mirrors after all checks pass. |
-| `--strict` | Resolve the config exactly as a run would, with no placeholder model values. An undefined value fails instead of warning. |
-| `--json` | Output the manifest validation report as JSON. |
+| `--strict` | Resolve the config exactly as a run would, with no placeholder model values, and validate all configured server blocks (`resources_servers`, `responses_api_agents`, `responses_api_models`, `environment_servers`) against their config classes. |
+| `--json` | Output the manifest validation report (or `--server-types` findings) as JSON. |
+| `--server-types TYPE[,TYPE...]` | Check each configured block of the named server types (`resources_servers`, `responses_api_agents`, `responses_api_models`, `environment_servers`) against its server's config class without starting servers. Prints one finding per line (`invalid`, `unchecked`, or `uncomposed`) and exits `0` when no invalid finding exists, `1` when an invalid block is found, `2` when composition fails, or `3` on an internal error. |
+| `--allow-job-time-values` | With `--server-types`: treat unset `${oc.env:VAR}` values without defaults and unset `++key=<value>` overrides as job-time stand-ins, and suppress invalid-field findings whose input contains that stand-in. |
+| `--ignore-input-containing TEXT` | With `--server-types`: suppress invalid-field findings whose rejected input contains `TEXT` (repeatable). |
 | `--config PATH` | Config file to load. Repeatable. |
 | `--environment NAME` / `--benchmark NAME` | Validate a named environment / benchmark config. |
 | `--resources-server NAME` | Validate a named resources server config. |
@@ -694,8 +697,11 @@ gym env validate --benchmark gsm8k
 # or explicit config path(s)
 gym env validate --config resources_servers/example_single_tool_call/configs/example_single_tool_call.yaml
 
-# fail unless everything a run needs is defined, credentials included
+# fail unless everything a run needs is defined and all server blocks pass their config schemas
 gym env validate --resources-server example_single_tool_call --model-type openai_model --strict
+
+# inspect specific server types field by field (allowing job-time values)
+gym env validate --benchmark gsm8k --server-types resources_servers,responses_api_agents --allow-job-time-values --json
 ```
 
 ### `gym env packages`
