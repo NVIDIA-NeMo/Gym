@@ -1027,6 +1027,24 @@ class TrainDataProcessor(BaseModel):
 
             return conflicting_metrics_fpath
 
+    @staticmethod
+    def _report_metrics_conflicts(conflicts: List[Tuple[Path, Path]], overwritten: bool) -> None:
+        if not conflicts:
+            return
+
+        saved = "".join(f"\n- {path}" for path, _ in conflicts)
+        if overwritten:
+            print(f"Updated saved metrics:{saved}")
+            return
+
+        computed = "".join(f"\n- {path}" for _, path in conflicts)
+        raise ValueError(
+            f"Found conflicting aggregate metrics that need to be corrected:{computed}\n\n"
+            "The saved metrics may be outdated if you edited the dataset contents or changed how metrics are calculated. "
+            "Compare the files above with the saved metrics below. "
+            f"If the changes are expected, delete only the saved metrics files and rerun data preparation:{saved}"
+        )
+
     def validate_samples_and_aggregate_metrics(
         self,
         server_instance_configs: List[ServerInstanceConfig],
@@ -1034,7 +1052,7 @@ class TrainDataProcessor(BaseModel):
         *,
         routed_tasksets: Collection[str] = (),
     ) -> Dict[str, DatasetMetrics]:
-        conflicting_fpaths: List[str] = []
+        metrics_conflicts: List[Tuple[Path, Path]] = []
         dataset_type_to_aggregate_metrics: Dict[str, DatasetMetrics] = defaultdict(DatasetMetrics)
         for c in server_instance_configs:
             for d in c.datasets:
@@ -1061,7 +1079,7 @@ class TrainDataProcessor(BaseModel):
                     aggregate_metrics_dict, metrics_fpath, source_metrics=True
                 )
                 if maybe_conflicting_metrics_fpath is not None:
-                    conflicting_fpaths.append(str(maybe_conflicting_metrics_fpath))
+                    metrics_conflicts.append((metrics_fpath, maybe_conflicting_metrics_fpath))
 
                     if overwrite_metrics_conflicts:
                         pass
@@ -1084,21 +1102,7 @@ class TrainDataProcessor(BaseModel):
                 print(f"Aggregate metrics for {metrics_fpath}")
                 pprint(aggregate_metrics_dict)
 
-        if conflicting_fpaths:
-            conflicting_fpaths_str = "\n- ".join([""] + conflicting_fpaths)
-            target_fpaths_str = "\n- ".join(
-                [""] + [fp.replace("_conflict.json", ".json") for fp in conflicting_fpaths]
-            )
-            print_str = f"""
-Found conflicting aggregate metrics that need to be corrected:{conflicting_fpaths_str}
-
-This could be due to a change in how metrics are calculated, leading to outdated metrics. Try deleting the below file(s) and rerunning data preparation:{target_fpaths_str}
-"""
-
-            if overwrite_metrics_conflicts:
-                print(print_str)
-            else:
-                raise ValueError(print_str)
+        self._report_metrics_conflicts(metrics_conflicts, overwrite_metrics_conflicts)
 
         return dict(dataset_type_to_aggregate_metrics)
 
@@ -1435,7 +1439,7 @@ This could be due to a change in how metrics are calculated, leading to outdated
         dataset_type_to_aggregate_metrics: Dict[str, DatasetMetrics],
     ) -> None:
         final_fpaths: Dict[DatasetType, Path] = dict()
-        conflicting_fpaths: List[str] = []
+        metrics_conflicts: List[Tuple[Path, Path]] = []
         for type in config.in_scope_dataset_types:
             if type not in dataset_type_to_aggregate_metrics:
                 continue
@@ -1464,7 +1468,7 @@ This could be due to a change in how metrics are calculated, leading to outdated
                 metrics_fpath=metrics_fpath,
             )
             if maybe_conflicting_metrics_fpath is not None:
-                conflicting_fpaths.append(str(maybe_conflicting_metrics_fpath))
+                metrics_conflicts.append((metrics_fpath, maybe_conflicting_metrics_fpath))
 
                 if config.overwrite_metrics_conflicts:
                     pass
@@ -1493,20 +1497,7 @@ This could be due to a change in how metrics are calculated, leading to outdated
 
             final_fpaths[type] = collated_fpath
 
-        if conflicting_fpaths:
-            conflicting_fpaths_str = "\n- ".join([""] + conflicting_fpaths)
-            target_fpaths_str = "\n- ".join(
-                [""] + [fp.replace("_conflict.json", ".json") for fp in conflicting_fpaths]
-            )
-            print_str = f"""
-Found conflicting aggregate metrics that need to be corrected:{conflicting_fpaths_str}
-
-This could be due to a change in how metrics are calculated, leading to outdated metrics. Try deleting the below file(s) and rerunning data preparation:{target_fpaths_str}
-"""
-            if config.overwrite_metrics_conflicts:
-                print(print_str)
-            else:
-                raise ValueError(print_str)
+        self._report_metrics_conflicts(metrics_conflicts, config.overwrite_metrics_conflicts)
 
         final_fpaths_str = "\n- ".join([""] + [f"{type}: {fpath}" for type, fpath in final_fpaths.items()])
         print(f"View your final data!{final_fpaths_str}")
