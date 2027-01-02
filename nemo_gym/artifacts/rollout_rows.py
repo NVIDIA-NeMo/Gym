@@ -15,10 +15,14 @@
 """The rollout rows a run writes: the private keys that mark a row, and the row as it is exported."""
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
+import orjson
+
 from nemo_gym.trajectory.row_media import prune_row_media
+from nemo_gym.trajectory.row_selection import RowSelection
 from nemo_gym.trajectory.trajectory_record import (
     NG_TRAJECTORY_KEY,
     NG_VERIFIER_INVOCATIONS_KEY,
@@ -139,3 +143,26 @@ def _rollout_for_export(result: dict[str, Any]) -> dict[str, Any]:
     # A row written with ``row_media: reference`` lists its referenced images; keep the entries this view still has.
     prune_row_media(sanitized)
     return sanitized
+
+
+def read_exported_rollouts[T](rollouts_fpath: Path, project: Callable[[dict[str, Any]], T]) -> list[T]:
+    """``project`` of each row that an export of a finished run sends, in the order of the rollouts file.
+
+    An export sends the rows the run selected (``RowSelection``) and leaves the superseded ones out. Rows flagged as
+    drained stand for tasks the dispatch budget never started, so there is nothing to send. The file is read once, and
+    only the projections stay in memory.
+    """
+    selection = RowSelection.read(rollouts_fpath)
+    projections: dict[str | int, T] = {}
+    with rollouts_fpath.open("rb") as lines:
+        for line_no, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
+            row = orjson.loads(line)
+            key = selection.key(row, line_no)
+            if key is None or row.get(NG_DISPATCH_DRAINED_KEY):
+                continue
+            # Removed first, so the row that supersedes an earlier one keeps its own place in the file's order.
+            projections.pop(key, None)
+            projections[key] = project(row)
+    return list(projections.values())

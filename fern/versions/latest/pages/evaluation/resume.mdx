@@ -220,9 +220,9 @@ failures count as final.
 
 Health checks read the selected completed attempts directly from each run's original files, even when those files
 also contain superseded outcomes. An older success does not reappear after a newer failure or interrupted execution.
-Automatic checks, standalone checks and shard aggregation use the same selection. Failure budgets, final-failure
-counts and timeout history still come from the complete source history. Loose JSONL files and explicitly supplied
-failure sidecars retain their line-by-line diagnostic behavior.
+Automatic checks, standalone checks and shard aggregation use the same selection, and so does `gym eval export` with
+`atif`, `mlflow` or `wandb`. Failure budgets, final-failure counts and timeout history still come from the complete
+source history. Loose JSONL files and explicitly supplied failure sidecars retain their line-by-line diagnostic behavior.
 
 Known runtime connection references (for example `${policy_base_url}` and `${policy_api_key}` inside agent client
 settings) do not change experiment identity when their values change. Model names and task parameters still do.
@@ -254,8 +254,9 @@ Gym warns and reuses the **saved materialized tasks**. The manifest records that
 and coverage reports `identity_verified=false`. For a submitted run, `gym eval resubmit --recover --allow-unsafe-resume
 --unsafe-resume-reason "<why>"` sets the override on the queued job; the reason is required, and it is recorded with the
 user in the run directory's `unsafe-resume-journal.jsonl`. Future resumes continue to require the override. Existing legacy
-payloads are preserved; newly written payloads carry the run identifier. Gym still rejects corrupt or unsupported
-manifests and materialized inputs that no longer match their saved manifest.
+payloads are preserved; newly written payloads carry the run identifier. An export still sends an imported result whose
+newer attempt left no result. Gym still rejects corrupt or unsupported manifests and materialized inputs that no longer
+match their saved manifest.
 
 With `--no-serve`, Gym obtains the server configuration from the running head server, so a changed model or verifier
 still prevents verified resume. Missing required server configurations are errors.

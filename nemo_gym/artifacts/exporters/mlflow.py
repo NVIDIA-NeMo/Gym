@@ -399,15 +399,13 @@ class MLflowExporter(BaseExporter):
             if upload != _upload_intent(saved_config).upload_rollouts:
                 raise RuntimeError("Live upload setting differs from the final saved configuration.")
             if upload:
-                from nemo_gym.artifacts.rollout_rows import NG_DISPATCH_DRAINED_KEY, _rollout_for_export
+                from nemo_gym.artifacts.rollout_rows import _rollout_for_export, read_exported_rollouts
 
-                with artifacts.rollouts_jsonl_fpath.open("rb") as stream:
-                    rows = (orjson.loads(line) for line in stream if line.strip())
-                    expected = Counter(
-                        self._payload_digest(_rollout_for_export(row))
-                        for row in rows
-                        if not row.get(NG_DISPATCH_DRAINED_KEY)
+                expected = Counter(
+                    read_exported_rollouts(
+                        artifacts.rollouts_jsonl_fpath, lambda row: self._payload_digest(_rollout_for_export(row))
                     )
+                )
                 if not expected or self._delivered_rollouts != expected:
                     raise RuntimeError("Acknowledged rollout payloads do not match the final saved output.")
             run = client.get_run(run_id)

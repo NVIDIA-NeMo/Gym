@@ -88,6 +88,17 @@ def test_atif_exporter_reports_an_unusable_output_location_as_a_failed_result(tm
     assert not (tmp_path / "blocked" / "atif").exists()
 
 
+def test_atif_exporter_reports_an_unsupported_run_manifest_as_a_failed_result(tmp_path: Path) -> None:
+    rollouts = tmp_path / "rollouts.jsonl"
+    rollouts.write_text("{}\n")
+    (tmp_path / "rollouts_manifest.json").write_text("{}")
+
+    result = AtifExporter(_atif_config(tmp_path, tmp_path / "atif")).export(RunArtifacts(rollouts))
+
+    assert result.state is ExportState.FAILED
+    assert "rollouts_manifest.json is not a supported run manifest" in result.error
+
+
 def test_atif_exporter_reports_a_permission_error_as_failed_but_lets_a_bug_propagate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

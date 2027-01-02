@@ -34,6 +34,7 @@ from nemo_gym.artifacts.exporters.mlflow import MLflowExporter
 from nemo_gym.artifacts.exporters.wandb import WandbExporter
 from nemo_gym.artifacts.run_artifacts import RunArtifacts
 from nemo_gym.config.config_types import ConfigError
+from nemo_gym.rollouts.rollout_recovery import RunManifest, manifest_path_for
 
 
 AGGREGATE_ENTRIES = [
@@ -153,6 +154,29 @@ class TestExport:
             ]
         ]
         assert backend.events == ["setup", "teardown"]
+
+    def test_a_resumed_run_sends_one_row_per_rollout(self, tmp_path: Path) -> None:
+        artifacts = _make_run(tmp_path)
+        superseded, other, current = [
+            {"_ng_task_index": task, "_ng_rollout_index": 0, "_ng_attempt_index": attempt, "_ng_run_id": "run"}
+            | {"reward": reward}
+            for task, attempt, reward in ((0, 0, 0.0), (1, 0, 0.5), (0, 1, 1.0))
+        ]
+        rollouts = artifacts.rollouts_jsonl_fpath
+        rollouts.write_bytes(b"".join(orjson.dumps(row) + b"\n" for row in (superseded, other, current)))
+        RunManifest(
+            run_id="run",
+            source_digest="",
+            materialized_digest="",
+            config_digest="",
+            next_attempt={"0-0": 2, "1-0": 1},
+        ).write(manifest_path_for(rollouts))
+        backend = _backend(artifacts)
+
+        result = backend.export(artifacts)
+
+        assert result.state is ExportState.SUCCEEDED, result.error
+        assert backend.rollouts == [[other, current]]
 
     def test_marker_is_written_after_the_run_is_sent_not_when_the_backend_opens(self, tmp_path: Path) -> None:
         artifacts = _make_run(tmp_path)

@@ -14,6 +14,7 @@ from typing import Any, Literal
 import pytest
 
 from nemo_gym import __version__
+from nemo_gym.rollouts.rollout_recovery import RunManifest, manifest_path_for
 from nemo_gym.trajectory.atif_export import (
     AtifExportError,
     AtifImageFiles,
@@ -2007,6 +2008,76 @@ def test_export_rejects_duplicate_rollout_keys_before_publishing(tmp_path: Path)
         export_rollouts_to_atif(_export_config(source, output))
 
     assert not output.exists()
+
+
+def _write_run(source: Path, rows: list[dict[str, Any]], next_attempt: dict[str, int]) -> None:
+    """Write ``rows`` as a run's rollouts file, with the manifest that allocated ``next_attempt`` beside it."""
+    _write_jsonl(source, [row | {"_ng_run_id": "run"} for row in rows])
+    manifest = RunManifest(
+        run_id="run", source_digest="", materialized_digest="", config_digest="", next_attempt=next_attempt
+    )
+    manifest.write(manifest_path_for(source))
+
+
+@pytest.mark.parametrize("new_attempt", [0, 1], ids=["judged-again", "ran-again"])
+def test_strict_export_accepts_a_run_whose_unsupported_row_was_superseded(tmp_path: Path, new_attempt: int) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    # Neither its error nor its agent, a second one in the file, may reject the export.
+    unsupported = _canonical_rollout(agent_name="renamed-since") | {"_ng_attempt_index": 0}
+    unsupported["ng_trajectory"]["invocations"][0]["status"] = "incomplete"
+    current = _canonical_rollout() | {"_ng_attempt_index": new_attempt}
+    _write_run(source, [unsupported, current], {"3-7": new_attempt + 1})
+
+    result = export_rollouts_to_atif(_export_config(source, tmp_path / "atif"))
+
+    assert result.trajectory_count == 1
+    assert (result.output_dirpath / "3-7.json").is_file()
+
+
+def test_diagnostic_export_keeps_nothing_of_a_superseded_row_when_its_new_row_fails(tmp_path: Path) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    superseded = _with_image_rows(_canonical_rollout())
+    unreadable = {"_ng_task_index": 3, "_ng_rollout_index": 7}
+    _write_run(source, [superseded, _canonical_rollout(task_index=4), unreadable], {"3-7": 1, "4-7": 1})
+
+    result = export_rollouts_to_atif(_export_config(source, tmp_path / "atif", profile="diagnostic"))
+
+    entries = [json.loads(line) for line in result.manifest_fpath.read_text().splitlines()]
+    assert [(entry.get("trajectory_path"), entry["conversion"]["status"]) for entry in entries] == [
+        ("4-7.json", "complete"),
+        (None, "failed"),
+    ]
+    assert entries[1]["line"] == 3
+    assert (result.trajectory_count, result.image_count) == (1, 0)
+    assert sorted(path.name for path in result.output_dirpath.iterdir()) == ["4-7.json", "manifest.jsonl"]
+
+
+@pytest.mark.parametrize(
+    ("identity", "message"),
+    [
+        ({"_ng_rollout_id": "3/7"}, "line 2: _ng_rollout_id must be a string of letters"),
+        ({"_ng_attempt_index": "0"}, "line 2: _ng_attempt_index must be a non-negative integer; got '0'"),
+        ({"_ng_attempt_index": -1}, "line 2: _ng_attempt_index must be a non-negative integer; got -1"),
+        ({"_ng_task_index": None}, r"line 2\._ng_task_index: expected a non-negative integer"),
+    ],
+)
+def test_strict_export_names_the_line_of_a_missing_or_malformed_identity(
+    tmp_path: Path, identity: dict[str, Any], message: str
+) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    _write_run(source, [_canonical_rollout(task_index=4), _canonical_rollout() | identity], {"4-7": 1, "3-7": 1})
+
+    with pytest.raises(AtifExportError, match=message):
+        export_rollouts_to_atif(_export_config(source, tmp_path / "atif"))
+
+
+def test_export_rejects_two_rollouts_of_a_run_that_share_their_indices(tmp_path: Path) -> None:
+    source = tmp_path / "rollouts.jsonl"
+    rows = [_canonical_rollout() | {"_ng_rollout_id": rollout_id} for rollout_id in ("a", "b")]
+    _write_run(source, rows, {"a": 1, "b": 1})
+
+    with pytest.raises(AtifExportError, match=r"line 2: duplicate Gym rollout key \(3, 7\)"):
+        export_rollouts_to_atif(_export_config(source, tmp_path / "atif"))
 
 
 def test_export_rejects_a_batch_with_multiple_agent_identities(tmp_path: Path) -> None:

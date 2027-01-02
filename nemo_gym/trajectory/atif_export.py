@@ -76,6 +76,7 @@ from nemo_gym.trajectory.row_media import (
     restore_row_media,
     row_media_dirs,
 )
+from nemo_gym.trajectory.row_selection import RowSelection
 from nemo_gym.trajectory.trajectory_record import ModelCallRef, TrajectoryModelCall, TrajectoryRecord
 from nemo_gym.utils.path_utils import saved_rollout_config_path
 
@@ -160,6 +161,17 @@ class AtifImageFiles:
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
+
+
+@dataclass(frozen=True, slots=True)
+class _ExportedRow:
+    """What one rollouts row left in an export: its manifest line, or the error with which it rejects a strict export."""
+
+    manifest_line: str | None = None
+    error: str | None = None
+    trajectory_fpath: Path | None = None
+    agent_name: str | None = None
+    image_paths: tuple[str, ...] = ()
 
 
 @dataclass
@@ -1459,7 +1471,11 @@ def _diagnostic_trajectory(
 
 
 def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
-    """Validate a rollout JSONL completely, then atomically publish ATIF files and a manifest."""
+    """Validate a rollout JSONL completely, then atomically publish ATIF files and a manifest.
+
+    Only the rows the run selected are exported (``RowSelection``), so a resumed or repaired run has one trajectory per
+    rollout.
+    """
 
     source = config.rollouts_jsonl_fpath.expanduser().resolve()
     output = config.output_dirpath.expanduser().absolute()
@@ -1468,10 +1484,12 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
     if os.path.lexists(output):
         raise AtifExportError(f"Output path already exists: {output}")
 
+    try:
+        selection = RowSelection.read(source)
+    except ConfigError as exc:
+        raise AtifExportError(str(exc)) from exc
     versions = _deployed_versions(source) if config.agent_version == "auto" else {}
     diagnostic = config.profile == "diagnostic"
-    keys: set[tuple[int, int]] = set()
-    agent_names: set[str] = set()
     # The images of every row, written once under images/ beside the trajectory files that name them.
     images = AtifImageFiles()
     # Rows written with ``row_media: reference`` keep their images in the run's blob directories.
@@ -1479,10 +1497,10 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.tmp-", dir=output.parent))
     try:
-        manifest_lines: list[str] = []
-        row_errors: list[str] = []
+        exported: dict[str | int, _ExportedRow] = {}
         with source.open("rb") as handle:
             for line_no, line in enumerate(handle, 1):
+                key: str | int = line_no
                 try:
                     if not line.strip():
                         raise _path_error(f"line {line_no}", "blank JSONL records are not supported")
@@ -1492,6 +1510,17 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
                         raise _path_error(f"line {line_no}", "invalid JSON") from exc
                     if not isinstance(row, dict):
                         raise _path_error(f"line {line_no}", "expected a JSON object")
+                    try:
+                        selected_key = selection.key(row, line_no)
+                    except ValueError as exc:
+                        raise _path_error(f"line {line_no}", str(exc)) from exc
+                    if selected_key is None:
+                        continue
+                    key = selected_key
+                    # The earlier row of the same attempt gives way with everything it left in the export.
+                    superseded = exported.pop(key, None)
+                    if superseded is not None and superseded.trajectory_fpath is not None:
+                        superseded.trajectory_fpath.unlink()
                     if row.get(NG_ROW_MEDIA_KEY) is not None:
                         if media_capture_dirs is None:
                             media_capture_dirs = (
@@ -1511,12 +1540,12 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
                         ROLLOUT_INDEX_KEY_NAME,
                         path=f"line {line_no}.{ROLLOUT_INDEX_KEY_NAME}",
                     )
-                    key = (task_index, rollout_index)
-                    if key in keys:
-                        raise _path_error(f"line {line_no}", f"duplicate Gym rollout key {key}")
+                    trajectory_fpath = staging / f"{task_index}-{rollout_index}.json"
+                    if trajectory_fpath.exists():
+                        raise _path_error(
+                            f"line {line_no}", f"duplicate Gym rollout key {(task_index, rollout_index)}"
+                        )
                     label = rollout_agent_label(row)
-                    if isinstance(label, str):
-                        agent_names.add(label)
                     version = (
                         versions.get(label, "unknown") if config.agent_version == "auto" else config.agent_version
                     )
@@ -1539,43 +1568,54 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
                         )
                     encoded = _encoded_trajectory(trajectory)
                     digest = hashlib.sha256(encoded).hexdigest()
-                    filename = f"{task_index}-{rollout_index}.json"
                     manifest = {
-                        "trajectory_path": filename,
+                        "trajectory_path": trajectory_fpath.name,
                         TASK_INDEX_KEY_NAME: task_index,
                         ROLLOUT_INDEX_KEY_NAME: rollout_index,
                         "expected_sha256": digest,
                     }
                     if diagnostic:
                         manifest["conversion"] = trajectory.extra["nemo_gym"]["conversion"]
-                    keys.add(key)
-                    (staging / filename).write_bytes(encoded)
-                    manifest_lines.append(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
+                    trajectory_fpath.write_bytes(encoded)
                     images.files.update(row_images.files)
+                    exported[key] = _ExportedRow(
+                        manifest_line=json.dumps(manifest, sort_keys=True, separators=(",", ":")),
+                        trajectory_fpath=trajectory_fpath,
+                        agent_name=label if isinstance(label, str) else None,
+                        image_paths=tuple(row_images.files),
+                    )
                 except (AtifExportError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
                     if diagnostic:
                         reason = str(exc) if isinstance(exc, AtifExportError) else type(exc).__name__
-                        manifest_lines.append(
-                            json.dumps({"line": line_no, "conversion": {"status": "failed", "reasons": [reason]}})
+                        exported[key] = _ExportedRow(
+                            manifest_line=json.dumps(
+                                {"line": line_no, "conversion": {"status": "failed", "reasons": [reason]}}
+                            )
                         )
                         continue
                     if not isinstance(exc, AtifExportError):
                         raise
                     message = str(exc)
-                    row_errors.append(
-                        message if message.startswith(f"line {line_no}") else f"line {line_no}: {message}"
+                    exported[key] = _ExportedRow(
+                        error=message if message.startswith(f"line {line_no}") else f"line {line_no}: {message}"
                     )
 
+        row_errors = [row.error for row in exported.values() if row.error is not None]
         if row_errors:
             details = "\n".join(f"- {message}" for message in row_errors)
             raise AtifExportError(f"ATIF export rejected {len(row_errors)} row(s):\n{details}")
-        if not manifest_lines:
-            raise AtifExportError("Rollouts file contains no records")
+        if not exported:
+            raise AtifExportError("Rollouts file contains no records to export")
+        agent_names = {row.agent_name for row in exported.values() if row.agent_name is not None}
         if not diagnostic and len(agent_names) != 1:
             raise AtifExportError(
                 "Strict ATIF export requires one agent_ref.name per file because --agent-version is batch-scoped"
             )
+        manifest_lines = [row.manifest_line for row in exported.values() if row.manifest_line is not None]
         (staging / "manifest.jsonl").write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+        # An image that only a superseded row used is not part of the export.
+        image_paths = {path for row in exported.values() for path in row.image_paths}
+        images.files = {path: data for path, data in images.files.items() if path in image_paths}
         images.write(staging)
         if os.path.lexists(output):
             raise AtifExportError(f"Output path was created during export: {output}")
@@ -1587,7 +1627,7 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
 
     return AtifExportResult(
         output_dirpath=output,
-        trajectory_count=len(keys),
+        trajectory_count=sum(row.trajectory_fpath is not None for row in exported.values()),
         manifest_fpath=output / "manifest.jsonl",
         image_count=len(images.files),
     )
