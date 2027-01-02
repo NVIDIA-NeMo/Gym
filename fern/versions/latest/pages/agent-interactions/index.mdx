@@ -95,14 +95,18 @@ it from `nemo_gym.server_runtime`) and implements two methods:
 
 - `run()` runs one episode. It receives the episode request and a cleanup context. Register every session or
   sandbox you open with the context's `register_cleanup()`; the callbacks run in reverse order after the episode,
-  also when it fails, times out or is cancelled. Raise `HandledEpisodeError` with an `EpisodeFailure` to return a
-  failure that is terminal or retryable. Any other exception is terminal, except a timeout at the episode deadline,
-  which is retryable.
+  also when it fails, times out or is cancelled. To end the episode with a failure that is terminal or retryable,
+  raise the event that `handled_episode_failure(terminal=..., stage=..., failure_reason=...)` returns; import it from
+  `nemo_gym.server_runtime`. After cleanup, the base class turns it into the response's `EpisodeFailure`. Any other
+  exception is terminal, except a timeout at the episode deadline, which is retryable. For an example, see how
+  [`bird_interact`](https://github.com/NVIDIA-NeMo/Gym/blob/main/environment_servers/bird_interact/app.py) fails a
+  turn that timed out.
 - `aggregate_metrics()` turns the episode results into task-level metrics.
 
 It also sets the `request_model` and `response_model` class attributes to subclasses of `BaseEpisodeRequest` and
-`BaseEpisodeResponse`, which define the `/run` schema; the server does not start without them. Declare the server's
-own settings on a subclass of `BaseEnvironmentServerConfig`, which refuses unknown keys.
+`BaseEpisodeResponse` (import both from `nemo_gym.core`), which define the `/run` schema; the server does not start
+without them. Declare the server's own settings on a subclass of `BaseEnvironmentServerConfig`, which refuses unknown
+keys.
 
 The base class applies the episode limits above, so `run()` only orders the calls. The agents it drives must
 implement agent sessions; see [Agent Server and Environment Server](/main/agent-server/add-or-update-a-harness#agent-server-and-environment-server)
