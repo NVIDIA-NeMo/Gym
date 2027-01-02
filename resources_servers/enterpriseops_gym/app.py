@@ -136,6 +136,8 @@ class _TaskSession:
     task: TaskData
     # In the task's order: the first one is lent to the agent.
     gyms: Dict[str, _GymSandbox]
+    # A failed seed is retained only until its remaining sandboxes stop.
+    seed_failed: bool = False
     # Set by the first /verify, which stops the sandboxes; a repeated /verify reports the same results.
     verifier_results: Optional[List[VerifierResult]] = None
 
@@ -238,6 +240,11 @@ class EnterpriseOpsGymResourcesServer(SimpleResourcesServer):
                     raise ResourcesSessionConflictError(
                         "resources_session_id is already bound to another episode or task"
                     )
+                if session.seed_failed:
+                    await self._release(session)
+                    del self._sessions[session_id]
+                    session = None
+            if session is not None:
                 response = await self._seed_response(session_id, session)
             else:
                 # A task this server cannot run is a terminal 422; a failure to start its gyms is a retryable 5xx.
@@ -255,7 +262,14 @@ class EnterpriseOpsGymResourcesServer(SimpleResourcesServer):
                     await self._start_gyms(session)
                     response = await self._seed_response(session_id, session)
                 except BaseException:
-                    await self._release(session)
+                    session.seed_failed = True
+                    self._sessions[session_id] = session
+                    try:
+                        await self._release(session)
+                    except Exception:
+                        LOG.exception("Failed to stop the sandboxes of failed EnterpriseOps-Gym seed %s", session_id)
+                    else:
+                        del self._sessions[session_id]
                     raise
                 self._sessions[session_id] = session
             # Only on success: a refusal must not hand the caller a cookie for a session another episode holds.
@@ -367,7 +381,8 @@ class EnterpriseOpsGymResourcesServer(SimpleResourcesServer):
         self._sessions.clear()
 
     def _session(self, request: Request) -> Optional[_TaskSession]:
-        return self._sessions.get(request.session.get(SESSION_ID_KEY))
+        session = self._sessions.get(request.session.get(SESSION_ID_KEY))
+        return None if session is not None and session.seed_failed else session
 
     async def call_tool(
         self, request: Request, tool_name: str, arguments: Dict[str, Any] = Body(default_factory=dict)
