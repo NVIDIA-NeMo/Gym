@@ -48,6 +48,188 @@ def test_query_language_translation() -> None:
     assert translate_query("cyber*") == "cyber*"
 
 
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ('quantum -"net income"', 'quantum NOT "net income"'),
+        ('quantum -"net" OR "net"', '(quantum OR "net") NOT "net"'),
+        ('quantum -"net""" OR "net"', '(quantum OR "net") NOT "net"""'),
+        ('quantum -"net income" OR "guidance"', '(quantum OR "guidance") NOT "net income"'),
+        ('""', '""'),
+        ('quantum -""', 'quantum NOT ""'),
+        ('""""', '""""'),
+        ('"said ""hello"""', '"said ""hello"""'),
+        ('"Item 1A (Risk Factors)"', '"Item 1A (Risk Factors)"'),
+        ('revenue -"Item 1A (Risk Factors)"', 'revenue NOT "Item 1A (Risk Factors)"'),
+        ("OR*", '"OR"*'),
+        ("AND*", '"AND"*'),
+        ("NOT*", '"NOT"*'),
+        ("NEAR*", '"NEAR"*'),
+        ("liquidity -OR", 'liquidity NOT "OR"'),
+        ("liquidity -AND", 'liquidity NOT "AND"'),
+        ("liquidity -NOT", 'liquidity NOT "NOT"'),
+        ("liquidity -NEAR", 'liquidity NOT "NEAR"'),
+        ("liquidity NOT OR*", 'liquidity NOT "OR"*'),
+        ("liquidity NEAR", 'liquidity AND "NEAR"'),
+    ],
+)
+def test_translate_query_quotes_fts5_keywords_and_quoted_phrases(query: str, expected: str) -> None:
+    assert translate_query(query) == expected
+
+
+@pytest.mark.parametrize(
+    ("query", "message"),
+    [
+        ("(apple OR microsoft)", "Parentheses are not supported"),
+        ('("apple" OR "microsoft")', "Parentheses are not supported"),
+        ('"apple") OR "microsoft"', "Parentheses are not supported"),
+        ("revenue -(guidance)", "Parentheses are not supported"),
+        ('"net income"*', "Wildcards are not supported on quoted phrases"),
+        ('-"net income"*', "Wildcards are not supported on quoted phrases"),
+        ('"net inc*"', "Wildcards are not supported on quoted phrases"),
+        ('"net * income"', "Wildcards are not supported on quoted phrases"),
+        ('quantum NOT "net inc*"', "Wildcards are not supported on quoted phrases"),
+        ('quantum -"net inc*"', "Wildcards are not supported on quoted phrases"),
+        ('"net ""inc*"""', "Wildcards are not supported on quoted phrases"),
+        ('""*', "Wildcards are not supported on quoted phrases"),
+        ('-""*', "Wildcards are not supported on quoted phrases"),
+        ('quantum -"net"" OR "net"', "Malformed quoted phrase"),
+        ('quantum -"net"" OR "net* income"', "Malformed quoted phrase"),
+        ('quantum -"net"" OR "net""', "Malformed quoted phrase"),
+        ('quantum -"net"" OR " net"', "Malformed quoted phrase"),
+        ('quantum -"net"" OR ""', "Unterminated quoted phrase"),
+        ('quantum -"net""', "Unterminated quoted phrase"),
+        ('"""', "Unterminated quoted phrase"),
+        ('""foo', "Malformed quoted phrase"),
+        ('foo""', "Malformed quoted phrase"),
+        ('""-"net"', "Malformed quoted phrase"),
+        ('"net"-"income"', "Malformed quoted phrase"),
+        ('"net"OR"income"', "Malformed quoted phrase"),
+        ('OR"net"', "Malformed quoted phrase"),
+        ('NOT"net"', "Malformed quoted phrase"),
+        ('-"net"foo', "Malformed quoted phrase"),
+        ('foo"net"', "Malformed quoted phrase"),
+        ('quantum --"net income"', "Malformed quoted phrase"),
+        ('"net"" "income""', "Malformed quoted phrase"),
+        ('"net\x00 income"', "Query must not contain NUL characters"),
+        ('quantum -"net\x00 income"', "Query must not contain NUL characters"),
+        ('quantum -"net (inc)\x00ome"', "Query must not contain NUL characters"),
+        ("quantum\x00", "Query must not contain NUL characters"),
+        ("apple NOT OR banana", "NOT must be followed by a search term"),
+        ("apple NOT NOT banana", "NOT must be followed by a search term"),
+        ("-", "Exclusion '-' must be followed by a search term"),
+        ("revenue -", "Exclusion '-' must be followed by a search term"),
+    ],
+)
+def test_translate_query_rejects_invalid_syntax(query: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        translate_query(query)
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_accessions"),
+    [
+        ('quantum -"net income"', ["0000789019-25-000001"]),
+        ('quantum -"net" OR "net"', ["0000789019-25-000001"]),
+        ('quantum -"net""" OR "net"', ["0000789019-25-000001"]),
+        ('""', []),
+        ('quantum -""', ["0000789019-25-000001", "0000320193-24-000001"]),
+        ("quantum NOT inc*", ["0000789019-25-000001"]),
+        ("quantum -inc*", ["0000789019-25-000001"]),
+        ('"Item 1A (Risk Factors)"', ["0000320193-24-000003"]),
+        ('liquidity -"Item 1A (Risk Factors)"', []),
+        ("OR*", ["0000320193-24-000003"]),
+        ("AND*", ["0000320193-24-000003"]),
+        ("NOT*", ["0000320193-24-000003"]),
+        ("NEAR*", ["0000320193-24-000003"]),
+        ("liquidity NEAR", ["0000320193-24-000003"]),
+        ("liquidity -AND", []),
+        ("liquidity -OR", ["0000320193-24-000003"]),
+        ("liquidity -NOT", ["0000320193-24-000003"]),
+    ],
+)
+def test_search_executes_negated_phrases_quoted_parentheses_and_fts5_keywords(
+    tmp_path: Path, query: str, expected_accessions: list[str]
+) -> None:
+    index = build_index(tmp_path / "index.sqlite")
+    connection = sqlite3.connect(index)
+    body = "Item 1A (Risk Factors): NEAR term liquidity and ORION earnings NOTABLE ANDROMEDA"
+    connection.execute(
+        """
+        INSERT INTO documents (
+            id, accession_number, cik, company_name, ticker, description,
+            form_type, document_type, filing_date, url, canonical_url_key,
+            source_path, body
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            3,
+            "0000320193-24-000003",
+            "320193",
+            "Apple Inc.",
+            "AAPL",
+            "10-K",
+            "10-K",
+            "10-K",
+            "2024-11-02",
+            "https://www.sec.gov/Archives/edgar/data/320193/000032019324000003/aapl-rf.htm",
+            "320193:000032019324000003:aapl-rf.htm",
+            "/data/AAPL/10-K/2024/0000320193-24-000003/primary-document.html",
+            body,
+        ),
+    )
+    connection.execute("INSERT INTO documents_fts(rowid, body) VALUES (3, ?)", (body,))
+    connection.commit()
+    connection.close()
+
+    search = LocalEdgarSearch(index, max_end_date=V2_CUTOFF)
+
+    assert [row["accessionNo"] for row in search.search(query)] == expected_accessions
+
+
+@pytest.mark.parametrize(
+    ("query", "message"),
+    [
+        ('"net inc*"', "Wildcards are not supported on quoted phrases"),
+        ('"net * income"', "Wildcards are not supported on quoted phrases"),
+        ('quantum NOT "net inc*"', "Wildcards are not supported on quoted phrases"),
+        ('quantum -"net inc*"', "Wildcards are not supported on quoted phrases"),
+        ('quantum -"net\x00 income"', "Query must not contain NUL characters"),
+        ('quantum -"net (inc)\x00ome"', "Query must not contain NUL characters"),
+        ('"net\x00 income"', "Query must not contain NUL characters"),
+        ("quantum\x00", "Query must not contain NUL characters"),
+    ],
+)
+def test_search_rejects_quoted_wildcards_and_nul_characters(tmp_path: Path, query: str, message: str) -> None:
+    search = LocalEdgarSearch(build_index(tmp_path / "index.sqlite"), max_end_date=V2_CUTOFF)
+
+    with pytest.raises(ValueError, match=message):
+        search.search(query)
+
+
+@pytest.mark.parametrize(
+    ("query", "message"),
+    [
+        ('quantum -"net"" OR "net"', "Malformed quoted phrase"),
+        ('quantum -"net"" OR "net* income"', "Malformed quoted phrase"),
+        ('quantum -"net"" OR "net""', "Malformed quoted phrase"),
+        ('quantum -"net"" OR " net"', "Malformed quoted phrase"),
+        ('quantum -"net"" OR ""', "Unterminated quoted phrase"),
+        ('""foo', "Malformed quoted phrase"),
+        ('foo""', "Malformed quoted phrase"),
+        ('"net"-"income"', "Malformed quoted phrase"),
+        ('"net"OR"income"', "Malformed quoted phrase"),
+        ('OR"net"', "Malformed quoted phrase"),
+        ('quantum --"net income"', "Malformed quoted phrase"),
+    ],
+)
+def test_search_rejects_malformed_and_adjacent_quotes(tmp_path: Path, query: str, message: str) -> None:
+    search = LocalEdgarSearch(build_index(tmp_path / "index.sqlite"), max_end_date=V2_CUTOFF)
+
+    with pytest.raises(ValueError, match=message):
+        search.search(query)
+
+
 def test_search_contract_filters_and_cutoff(tmp_path: Path) -> None:
     search = LocalEdgarSearch(build_index(tmp_path / "index.sqlite"), max_end_date=V1_CUTOFF)
 
