@@ -12,6 +12,10 @@ from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 
+# Keep the archived read and search bits for group and other users.
+ARTIFACT_DIRECTORY_ACCESS = 0o055
+
+
 async def upload_file(sandbox, source, target):
     await sandbox.exec(f"mkdir -p {shlex.quote(str(PurePosixPath(target).parent))}", timeout_s=60)
     await sandbox.upload(Path(source), target)
@@ -56,7 +60,12 @@ def extract_safe_members(tar: tarfile.TarFile, target: Path) -> list[str]:
 
     def safe(member: tarfile.TarInfo, destination: str) -> tarfile.TarInfo | None:
         try:
-            return tarfile.data_filter(member, destination)
+            filtered = tarfile.data_filter(member, destination)
+            if member.isdir():
+                # The data filter ignores directory modes. Preserve verifier access
+                # independently of the host umask and keep the host owner able to repack.
+                filtered = filtered.replace(mode=0o700 | (member.mode & ARTIFACT_DIRECTORY_ACCESS))
+            return filtered
         except tarfile.FilterError as exc:
             refused.append(str(exc))
             return None

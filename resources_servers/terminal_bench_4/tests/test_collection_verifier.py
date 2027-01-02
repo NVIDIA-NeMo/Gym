@@ -472,6 +472,34 @@ async def test_transfer_fallbacks_preserve_file_bytes_and_empty_directories(tmp_
         await download_dir(box, "/app/missing", tmp_path / "missing")
 
 
+async def test_restore_preserves_directory_access_under_private_umask(tmp_path):
+    cfg = TaskSettings.model_validate(
+        {
+            "environment": {"docker_image": "a"},
+            "verifier": {"environment": {"docker_image": "v"}},
+            "artifacts": ["/app"],
+        }
+    )
+    agent, source, _ = environment(tmp_path / "agent", cfg)
+    verifier, target, _ = environment(tmp_path / "verifier", cfg)
+    source.path("/app").chmod(0o755)
+    source.path("/app/parityctl").mkdir(mode=0o755)
+    source.path("/app/parityctl/__init__.py").write_text("")
+    source.path("/app/private").mkdir(mode=0o700)
+
+    artifacts = tmp_path / "artifacts"
+    previous = os.umask(0o077)
+    try:
+        await collect(agent, artifacts, [])
+    finally:
+        os.umask(previous)
+    assert (artifacts / "app").stat().st_mode & 0o777 == 0o755
+    await restore(verifier, artifacts)
+    assert target.path("/app").stat().st_mode & 0o005 == 0o005
+    assert target.path("/app/parityctl").stat().st_mode & 0o777 == 0o755
+    assert target.path("/app/private").stat().st_mode & 0o777 == 0o700
+
+
 async def test_collection_skips_only_unsafe_entries_and_keeps_the_rest(tmp_path):
     cfg = TaskSettings.model_validate(
         {
