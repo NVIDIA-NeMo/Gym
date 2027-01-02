@@ -15,8 +15,9 @@ four pieces of behaviour:
    `nemo_skills/prompt/config/judge/physics.yaml`. To swap in a different
    judge prompt, override `judge_prompt_path` in the server config.
 2. **Verdict tokens `[Correct]` / `[Incorrect]`**, matched
-   case-insensitively, mirroring Skills'
-   `PhysicsMetrics.is_correct_judgement` regex semantics.
+   case-insensitively as in Skills' `PhysicsMetrics.is_correct_judgement`.
+   The last token in the reply is the verdict, so a reply that mentions
+   `[Correct]` before concluding `[Incorrect]` scores as incorrect.
 3. **Single judge call** — Skills' physics judge has a fixed
    `Question / Output sentence / Correct answer` role assignment, so the
    bidirectional A/B swap done by `math_with_judge` is skipped.
