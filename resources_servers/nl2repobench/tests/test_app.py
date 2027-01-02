@@ -4,6 +4,8 @@
 import asyncio
 import stat
 import subprocess
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -110,6 +112,25 @@ def test_parse_pytest_summary_takes_last_occurrence() -> None:
     # that look like a summary; only the last occurrence should be used.
     combined_output = "1 passed in the install step\n...\n7 passed, 2 failed in 3.00s"
     assert _parse_pytest_summary(combined_output) == (7, 2, 0)
+
+
+@pytest.mark.parametrize(
+    "count",
+    [
+        _parse_pytest_summary,
+        lambda output: app_module._parse_pytest_upstream([output]),
+        lambda output: app_module._parse_pytest_outer([output]),
+    ],
+    ids=["gym_strict", "upstream", "outer"],
+)
+def test_counting_stays_fast_on_a_long_run_of_digits(count: Callable[[str], tuple[int, int, int]]) -> None:
+    # tqdm's speed tests print a running sum without separators, and pytest repeats it when such a test fails.
+    digits = "1234567890" * 2_000
+    output = f"----- Captured stdout call -----\n{digits}\n== 2 failed, 139 passed, 1 error in 60.00s ==\n"
+
+    start = time.process_time()
+    assert count(output) == (139, 2, 1)
+    assert time.process_time() - start < 0.5  # milliseconds when linear, seconds when quadratic
 
 
 # --- reward formula ----------------------------------------------------------------------------

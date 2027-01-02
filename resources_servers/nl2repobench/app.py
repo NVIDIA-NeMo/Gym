@@ -397,9 +397,11 @@ def _collected_size(stdout: str | None) -> int | None:
 # model calls within ~8 minutes, with zero timeout/retry activity.
 _AGENT_SANDBOX_IMAGE = "ghcr.io/all-hands-ai/runtime:0.56-nikolaik"
 
-_PASSED_RE = re.compile(r"(\d+)\s+passed")
-_FAILED_RE = re.compile(r"(\d+)\s+failed")
-_ERROR_RE = re.compile(r"(\d+)\s+error")
+# (?<!\d): match only from the first digit of a run. Trying every digit takes time quadratic in the run's length, and the
+# regex engine holds the GIL, so one test log with millions of digits in a row would stall every rollout.
+_PASSED_RE = re.compile(r"(?<!\d)(\d+)\s+passed")
+_FAILED_RE = re.compile(r"(?<!\d)(\d+)\s+failed")
+_ERROR_RE = re.compile(r"(?<!\d)(\d+)\s+error")
 
 # grading_protocol="upstream": NL2RepoBench's own grader (data/cache/source/openhands/post_processor.py). It deletes these
 # agent-written files anywhere in the workspace (remove_package_files) and the agent's files at the task's test_files paths
@@ -433,9 +435,9 @@ _AGENT_STARTUP_HOOK_FILES = ("pytest.py", "sitecustomize.py", "usercustomize.py"
 # (remove_agent_conftest).
 _AGENT_CONFTEST = "conftest.py"
 _UPSTREAM_STAGE_DIR = "/tmp/nl2repobench_agent_workspace"
-_UPSTREAM_PASSED_RE = re.compile(r"(\d+) passed")
-_UPSTREAM_FAILED_RE = re.compile(r"(\d+) failed")
-_UPSTREAM_ERROR_RE = re.compile(r"(\d+) error")
+_UPSTREAM_PASSED_RE = re.compile(r"(?<!\d)(\d+) passed")
+_UPSTREAM_FAILED_RE = re.compile(r"(?<!\d)(\d+) failed")
+_UPSTREAM_ERROR_RE = re.compile(r"(?<!\d)(\d+) error")
 GradingProtocol = Literal["gym_strict", "upstream"]
 
 
