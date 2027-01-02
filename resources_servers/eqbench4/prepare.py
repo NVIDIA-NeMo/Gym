@@ -17,11 +17,15 @@ comparison; the policy's comparisons are added to it to place the policy on the 
 """
 
 import hashlib
+import http.client
 import importlib
 import json
+import random
 import re
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -39,6 +43,9 @@ NUM_TURNS = 8
 POLICY_TEMPERATURE = 0.7
 POLICY_MAX_OUTPUT_TOKENS = 10000
 DEFAULT_OPPONENTS_PER_SCENARIO = 4
+# GitHub refuses downloads for a while (HTTP 503) when many runs start at once.
+DOWNLOAD_RETRY_S = 300
+DOWNLOAD_MAX_WAIT_S = 60
 
 DATASET_FILE = "src/eqbench/datasets/test.json"
 SOURCE_SHA256 = {
@@ -120,6 +127,28 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _is_transient(error: Exception) -> bool:
+    """A 429, a 5xx or a broken connection. Any other HTTP status is final."""
+    return not isinstance(error, urllib.error.HTTPError) or error.code == 429 or error.code >= 500
+
+
+def _read_url(url: str) -> bytes:
+    """Download ``url``, trying again for up to ``DOWNLOAD_RETRY_S`` while the host is busy."""
+    deadline = time.monotonic() + DOWNLOAD_RETRY_S
+    wait = 2.0
+    while True:
+        try:
+            with urllib.request.urlopen(url, timeout=600) as response:
+                return response.read()
+        except (OSError, http.client.HTTPException) as error:
+            pause = wait * random.uniform(0.5, 1.5)
+            if not _is_transient(error) or time.monotonic() + pause > deadline:
+                raise RuntimeError(f"could not download {url}: {error}") from error
+            print(f"{url}: {error}; trying again in {pause:.0f} s")
+            time.sleep(pause)
+            wait = min(2 * wait, DOWNLOAD_MAX_WAIT_S)
+
+
 def load_source(path: str, *, source_dir: Path | None = None, cache_dir: Path | None = None) -> bytes:
     """Return a pinned upstream file, read from a local checkout, the cache, or GitHub, after checking its hash.
 
@@ -133,8 +162,7 @@ def load_source(path: str, *, source_dir: Path | None = None, cache_dir: Path | 
     elif cached is not None and cached.is_file():
         data = cached.read_bytes()
     else:
-        with urllib.request.urlopen(SOURCE_URL + path, timeout=600) as response:
-            data = response.read()
+        data = _read_url(SOURCE_URL + path)
     if _sha256(data) != expected and b"\r\n" in data and _sha256(data.replace(b"\r\n", b"\n")) == expected:
         data = data.replace(b"\r\n", b"\n")
     if _sha256(data) != expected:
