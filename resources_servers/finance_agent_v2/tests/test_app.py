@@ -1315,6 +1315,28 @@ class TestVerifyRubricJudge:
             assert placeholder not in prompt
 
     @pytest.mark.asyncio
+    async def test_placeholders_in_the_question_or_answer_reach_the_judge_as_written(self) -> None:
+        """The template is filled in one pass, so text that looks like a placeholder is never filled again."""
+        question = "Quote the {generated_answer} placeholder."
+        answer = "The {criterion} and {question} fields stay as written."
+        request = FinanceAgentV2VerifyRequest(
+            question=question,
+            rubric=_rubric(_C1),
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(
+                input=[{"role": "user", "content": question}]
+            ),
+            response=_make_response(_tool_call("submit_final_result", json.dumps({"final_result": answer}))),
+        )
+        server, stub = _rubric_server({_C1: [1, 1, 1]})
+
+        await server.verify(_mock_request(), request)
+
+        prompt = stub.prompts[0]
+        assert question in prompt
+        assert answer in prompt
+        assert prompt.count(_C1) == 1
+
+    @pytest.mark.asyncio
     async def test_no_submission_is_zero_without_judge_spend(self) -> None:
         server, stub = _rubric_server({_C1: [1, 1, 1]})
         request = _make_verify_request(
