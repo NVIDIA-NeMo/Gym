@@ -215,6 +215,8 @@ def _login_site(
         time.sleep(2)
         if site == "shopping":
             _verify_shopping_login(page, base_url=base_url, goto=goto)
+        elif site == "reddit":
+            _verify_reddit_login(page, base_url=base_url, username=username, goto=goto)
         LOG.info("event=webarena_site_login_complete site=%s", site)
     finally:
         page.close()
@@ -239,3 +241,17 @@ def _verify_shopping_login(page: Any, *, base_url: str, goto: Callable[[Any, str
         raise RuntimeError("WebArena shopping login did not reach the authenticated account page")
     page.get_by_role("heading", name="My Account", exact=True).wait_for(state="visible", timeout=10000)
     LOG.info("event=webarena_site_login_verified site=shopping")
+
+
+def _verify_reddit_login(page: Any, *, base_url: str, username: str, goto: Callable[[Any, str], None]) -> None:
+    """Require an authenticated Postmill session before exposing a task to the model."""
+
+    messages_url = f"{base_url}/messages"
+    goto(page, messages_url)
+    expected, actual = urlparse(messages_url), urlparse(page.url)
+    if (actual.scheme, actual.netloc) != (expected.scheme, expected.netloc) or actual.path.rstrip(
+        "/"
+    ) != expected.path.rstrip("/"):
+        raise RuntimeError("WebArena reddit login did not reach the authenticated messages page")
+    page.locator(".site-nav").get_by_text(username, exact=False).first.wait_for(state="visible", timeout=10000)
+    LOG.info("event=webarena_site_login_verified site=reddit")

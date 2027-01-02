@@ -26,6 +26,7 @@ visualwebarena_environment:
       # Stop on action failure and evaluate the live site, as in the reference.
       terminate_on_action_error: true
       max_tool_calls: null
+      max_scroll_amount: null
       # The maintained population includes task images larger than 25 MiB.
       # Both the agent reader and resource/evaluator reader must admit them.
       max_task_image_bytes: 33554432
@@ -43,6 +44,7 @@ visualwebarena_benchmark_agent:
       # Use model-server parser output without JSON or tool-alias repair.
       nano_omni_max_tool_calls: null
       nano_omni_max_computer_actions: 20
+      nano_omni_max_scroll_amount: null
       nano_omni_retry_invalid_tool_calls: false
       # Missing calls retain bounded retries without correction text or a
       # sampling override. Invalid calls instead end interaction and evaluate.

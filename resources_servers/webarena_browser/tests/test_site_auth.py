@@ -8,6 +8,7 @@ import pytest
 
 from nemo_gym.web import WebTask
 from resources_servers.webarena_browser.site_auth import (
+    _verify_reddit_login,
     _verify_shopping_login,
     configured_site_urls,
     login_sites,
@@ -136,6 +137,79 @@ def test_shopping_failed_auth_uses_bounded_setup_retries_and_closes_pages(monkey
         run_login()
     else:
         with pytest.raises(RuntimeError, match="authenticated account page"):
+            run_login()
+
+    attempts = 2 if recover else 3
+    assert context.new_page.call_count == attempts
+    for page in pages[:attempts]:
+        page.close.assert_called_once_with()
+    for page in pages[attempts:]:
+        page.close.assert_not_called()
+    assert sum("webarena_site_login_complete" in r.message for r in caplog.records) == int(recover)
+    assert sum("webarena_site_login_verified" in r.message for r in caplog.records) == int(recover)
+    assert task.model_dump() == original
+
+
+def test_reddit_login_requires_messages_page_and_visible_username() -> None:
+    page = MagicMock(url="http://sites.test:9999/messages")
+    goto = Mock()
+
+    _verify_reddit_login(page, base_url="http://sites.test:9999", username="MarvelsGrantMan136", goto=goto)
+
+    goto.assert_called_once_with(page, "http://sites.test:9999/messages")
+    page.locator.assert_called_once_with(".site-nav")
+    page.locator.return_value.get_by_text.assert_called_once_with("MarvelsGrantMan136", exact=False)
+    page.locator.return_value.get_by_text.return_value.first.wait_for.assert_called_once_with(
+        state="visible", timeout=10000
+    )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://sites.test:9999/login",
+        "http://sites.test:9999/",
+        "http://other.test:9999/messages",
+    ],
+)
+def test_reddit_login_rejects_login_redirect_or_unexpected_page(url) -> None:
+    page = MagicMock(url=url)
+
+    with pytest.raises(RuntimeError, match="authenticated messages page"):
+        _verify_reddit_login(page, base_url="http://sites.test:9999", username="MarvelsGrantMan136", goto=Mock())
+
+    page.locator.assert_not_called()
+
+
+def test_reddit_login_does_not_accept_messages_url_without_username_nav() -> None:
+    page = MagicMock(url="http://sites.test:9999/messages")
+    page.locator.return_value.get_by_text.return_value.first.wait_for.side_effect = TimeoutError("nav missing")
+
+    with pytest.raises(TimeoutError, match="nav missing"):
+        _verify_reddit_login(page, base_url="http://sites.test:9999", username="MarvelsGrantMan136", goto=Mock())
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_reddit_failed_auth_uses_bounded_setup_retries_and_closes_pages(monkeypatch, caplog, recover) -> None:
+    monkeypatch.setattr("resources_servers.webarena_browser.site_auth.time.sleep", Mock())
+    monkeypatch.setenv("WA_REDDIT_USERNAME", "fixture-reddit-user")
+    monkeypatch.setenv("WA_REDDIT_PASSWORD", "fixture-password")
+    caplog.set_level(logging.INFO, logger="nemo_gym.resources_servers.webarena_browser")
+    pages = [MagicMock(url="http://sites.test:9999/login") for _ in range(3)]
+    if recover:
+        pages[1].url = "http://sites.test:9999/messages"
+    context = Mock()
+    context.new_page.side_effect = pages
+    task = _task(sites=["reddit"], start_urls=["__REDDIT__"])
+    original = task.model_dump()
+
+    def run_login():
+        login_sites(task, context=context, site_urls={"reddit": "http://sites.test:9999"}, goto=Mock())
+
+    if recover:
+        run_login()
+    else:
+        with pytest.raises(RuntimeError, match="authenticated messages page"):
             run_login()
 
     attempts = 2 if recover else 3
