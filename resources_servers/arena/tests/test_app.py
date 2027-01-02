@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import tiktoken
 import yaml
+from aiohttp import ClientResponseError
 from openai.types.responses.response import IncompleteDetails
 from pydantic import ValidationError
 from pytest import approx, fixture, mark, raises
@@ -124,6 +125,9 @@ def _make_response(id: str, output_item: Any) -> dict[str, Any]:
 
 def _make_model_response(text: str, id: str = "model-resp") -> NeMoGymResponse:
     return NeMoGymResponse.model_validate(_make_response(id, _make_output_message(text)))
+
+
+_JUDGE_REFUSAL = "litellm.ContextWindowExceededError: litellm.BadRequestError: Context Window exceeded for given call."
 
 
 def _make_post_mock(response_json: str) -> MagicMock:
@@ -700,6 +704,158 @@ class TestArenaResourcesServer:
         assert result.games is None
         server.server_client.post.assert_not_called()
 
+    def _reference_length_server(self, config: ArenaResourcesServerConfig, **overrides) -> ArenaResourcesServer:
+        config = config.model_copy(
+            update={
+                "style_control_method": "reference_length",
+                "style_length_ratio_range": (0.5, 1.75),
+                "style_short_reference_max_tokens": 100,
+                "style_short_response_max_tokens": 175,
+                **overrides,
+            }
+        )
+        return ArenaResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+
+    def _reference_length_request(self, answer: str, reference_tokens: int | None, category: str = "lmarena_v3"):
+        request = self._make_verify_request(answer)
+        request.category = category
+        request.style_reference_token_count = reference_tokens
+        return request
+
+    @staticmethod
+    def _judge_error(message: str, *, status: int = 400, code: str | int = 400) -> ClientResponseError:
+        error = ClientResponseError(MagicMock(real_url="http://judge/v1/responses"), (), status=status)
+        error.response_content = json.dumps({"error": {"message": message, "code": code}}).encode()
+        return error
+
+    @mark.parametrize("category", ["lmarena_v3", "lmarena_v4"])
+    @mark.parametrize("reference_tokens", [10, 500])
+    @mark.parametrize(
+        "refusal",
+        [
+            {"message": f"{_JUDGE_REFUSAL} Max Input Tokens=1048576, Got=1200000"},
+            {"message": "Your input exceeds the context window of this model.", "code": "context_length_exceeded"},
+        ],
+        ids=["litellm", "openai"],
+    )
+    async def test_an_overlong_answer_the_judge_refuses_scores_zero_and_is_not_a_failure(
+        self, config: ArenaResourcesServerConfig, category, reference_tokens, refusal
+    ):
+        server = self._reference_length_server(config)
+        verdict = _make_post_mock(json.dumps(_make_response("judge-0", _make_output_message("[[A>B]]"))))
+        # One refused order is enough: the other one cannot give the row a complete grade.
+        server.server_client.post = AsyncMock(side_effect=[verdict, self._judge_error(**refusal)])
+
+        result = await judge_failsafe(server.verify)(
+            body=self._reference_length_request("word " * 2000, reference_tokens, category)
+        )
+
+        assert isinstance(result, ArenaVerifyResponse)
+        assert server.server_client.post.await_count == 2
+        assert result.reward == approx(0.0)
+        assert result.mask_sample is False
+        assert result.games is None
+        row = result.model_dump(mode="json")
+        assert is_failed_rollout(row) is False
+
+        win = self._rollout("[[A>B]]", "[[B>A]]", reward=1.0, category=category)
+        win["style_reference_token_count"] = 10
+        metrics = server.compute_metrics([[win], [row]])
+        assert metrics["answer_too_long_for_judge_rate"] == approx(0.5)
+        assert metrics["rollout_failure_rate"] == approx(0.0)
+        assert metrics["missing_judgment_rate"] == approx(0.0)
+        assert metrics["verbosity_acceptance_rate"] == approx(0.5)
+        assert metrics["win_rate"] == approx(0.5, abs=0.05)
+        assert metrics["win_rate_no_SC"] == approx(0.5, abs=0.05)
+
+    async def test_a_refused_overlong_answer_is_never_judged_again(self, config: ArenaResourcesServerConfig):
+        server = self._reference_length_server(config)
+        server.server_client.post = AsyncMock(side_effect=self._judge_error(_JUDGE_REFUSAL))
+        verify = observe_verifier(server.verify, enabled=True)
+
+        with rollout_context("refused"):
+            result = await verify(self._reference_length_request("word " * 2000, 10))
+
+        (invocation,) = result.ng_verifier_invocations
+        row = result.model_dump(mode="json") | {
+            "ng_trial_observations": {"verifier_invocations": [invocation.model_dump(mode="json")]}
+        }
+        assert row["answer_too_long_for_judge"] is True
+        # A fault of the answer, not of the evaluation.
+        assert classify_failure(failure_kind=row["failure_kind"]) == FailureClass.MODEL
+        assert reverification_cause(saved_row_evidence(row)) is None
+
+    async def test_an_answer_of_spaces_tiktoken_cannot_encode_is_scored_and_aggregated(
+        self, config: ArenaResourcesServerConfig
+    ):
+        answer = "a" + " " * 1_000_000 + "b"
+        with raises(ValueError):
+            _TEST_ENCODING.encode(answer, disallowed_special=())
+        server = self._reference_length_server(config)
+        server.server_client.post = AsyncMock(side_effect=self._judge_error(_JUDGE_REFUSAL))
+
+        row = (await server.verify(self._reference_length_request(answer, 10))).model_dump(mode="json")
+
+        assert row["reward"] == approx(0.0)
+        assert server.compute_metrics([[row]])["answer_too_long_for_judge_rate"] == approx(1.0)
+
+    @mark.parametrize(
+        "error",
+        [
+            {"error": TimeoutError("judge timed out")},
+            {"message": "Internal error", "status": 500},
+            {"message": "Invalid value for temperature"},
+            # The body quotes an answer that names the error.
+            {"message": f"Invalid request: word word {_JUDGE_REFUSAL}"},
+        ],
+        ids=["timeout", "server-error", "other-bad-request", "quoted-answer"],
+    )
+    async def test_another_judge_error_on_an_overlong_answer_is_a_judge_failure(
+        self, config: ArenaResourcesServerConfig, error, monkeypatch
+    ):
+        monkeypatch.setattr("nemo_gym.verification.judge._judge_retry_wait_s", lambda attempt: 0)
+        server = self._reference_length_server(config)
+        server.server_client.post = AsyncMock(side_effect=error.get("error") or self._judge_error(**error))
+
+        reply = await judge_failsafe(server.verify)(body=self._reference_length_request("word " * 2000, 10))
+
+        row = json.loads(reply.body)
+        assert row["_ng_failure_class"] == "judge_failed"
+        assert row["mask_sample"] is True
+
+    @mark.parametrize(
+        "reference_tokens, overrides",
+        [
+            (1900, {}),  # Within the length limit.
+            (5000, {}),  # Rejected for being too short.
+            (None, {}),
+            (10, {"style_control_method": "none"}),
+        ],
+    )
+    async def test_a_refused_answer_that_is_not_overlong_is_a_judge_failure(
+        self, config: ArenaResourcesServerConfig, reference_tokens, overrides
+    ):
+        server = self._reference_length_server(config, **overrides)
+        server.server_client.post = AsyncMock(side_effect=self._judge_error(_JUDGE_REFUSAL))
+
+        reply = await judge_failsafe(server.verify)(
+            body=self._reference_length_request("word " * 2000, reference_tokens)
+        )
+
+        row = json.loads(reply.body)
+        assert row["_ng_failure_class"] == "judge_failed"
+        assert row["mask_sample"] is True
+
+    async def test_an_overlong_answer_the_judge_can_read_keeps_its_verdict(self, config: ArenaResourcesServerConfig):
+        server = self._reference_length_server(config)
+        self._setup_judge_responses(server, ["[[A>B]]", "[[B>A]]"])
+
+        result = await server.verify(self._reference_length_request("word " * 2000, 10))
+
+        assert result.reward == approx(1.0)
+        assert len(result.games) == 2
+        assert result.answer_too_long_for_judge is False
+
     async def test_verify_v2_truncation_is_not_zeroed_by_style_setting(self, server: ArenaResourcesServer):
         server.config.style_control_method = "none"
         request = self._make_verify_request("Truncated answer")
@@ -1035,6 +1191,7 @@ class TestArenaResourcesServer:
                 "policy_answer",
                 "policy_reasoning",
                 "games",
+                "answer_too_long_for_judge",
                 "self_comparison",
                 "prompt_slices",
                 "is_lmarena_v2_prompt",

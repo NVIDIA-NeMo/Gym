@@ -118,9 +118,21 @@ _BOLD_STAR_RE = re.compile(r"\*\*[^*\n]+\*\*")
 _BOLD_UNDER_RE = re.compile(r"__[^_\n]+__")
 
 
+def count_text_tokens(text: str, encoding: Encoding) -> int:
+    """Count the tokens of a text of any length.
+
+    tiktoken raises on a very long run of spaces. Such a text is counted in parts, which can add a few tokens per cut.
+    """
+    try:
+        return len(encoding.encode(text, disallowed_special=()))
+    except ValueError:
+        parts = (text[start : start + 20_000] for start in range(0, len(text), 20_000))
+        return sum(len(encoding.encode(part, disallowed_special=())) for part in parts)
+
+
 def _extract_style_counts(text: str, encoding: Encoding) -> np.ndarray:
     """Count tokens, headers, lists, and bold spans for v2 style control."""
-    token_len = len(encoding.encode(text, disallowed_special=()))
+    token_len = count_text_tokens(text, encoding)
     stripped = _CODE_BLOCK_RE.sub("", text)
     header_count = sum(len(r.findall(stripped)) for r in _HEADER_RES)
     list_count = len(_ORDERED_LIST_RE.findall(stripped)) + len(_UNORDERED_LIST_RE.findall(stripped))

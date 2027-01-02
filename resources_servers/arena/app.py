@@ -13,15 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import json
 import logging
 import re
 from typing import Any, ClassVar, Literal
 
-from aiohttp import ClientTimeout
+from aiohttp import ClientResponseError, ClientTimeout
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from nemo_gym.config import Domain, ModelServerRef
 from nemo_gym.core import (
+    AGENT_INVALID_OUTPUT,
     JUDGE_NO_VERDICT,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
@@ -37,7 +39,12 @@ from nemo_gym.server_runtime import (
     observe_llm_judge_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import call_judge, record_parsed_judge_verdict, record_rejected_judge_reply
+from nemo_gym.verification import (
+    JUDGE_FAILURES,
+    call_judge,
+    record_parsed_judge_verdict,
+    record_rejected_judge_reply,
+)
 from resources_servers.arena.arena import (
     _extract_thinking_content,
     _extract_verdict,
@@ -50,6 +57,23 @@ from resources_servers.arena.taxonomy import get_prompt_slices
 
 
 logger = logging.getLogger(__name__)
+
+
+def _is_judge_context_refusal(error: BaseException) -> bool:
+    """Whether the judge's endpoint refused a call because the request does not fit the judge's context window.
+
+    Only the error's own code or the start of its message counts: a body can also quote the answer it refused.
+    """
+    cause = error.__cause__
+    if not isinstance(cause, ClientResponseError) or cause.status != 400:
+        return False
+    try:
+        details = json.loads(getattr(cause, "response_content", b""))["error"]
+        return details.get("code") == "context_length_exceeded" or details["message"].startswith(
+            "litellm.ContextWindowExceededError"
+        )
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 class ArenaResourcesServerConfig(BaseResourcesServerConfig):
@@ -151,6 +175,8 @@ class ArenaVerifyResponse(BaseVerifyResponse):
     # Retained in the rollout output; only policy_answer is sent to the judge.
     policy_reasoning: str | None = None
     games: list[ArenaGame] | None = None
+    # Set when the judge refused an answer over the reference-length limit as too long for its context window.
+    answer_too_long_for_judge: bool = False
     self_comparison: bool = False
     prompt_slices: dict[str, list[str]] = Field(default_factory=dict)
     is_lmarena_v2_prompt: bool = False
@@ -314,7 +340,25 @@ class ArenaResourcesServer(SimpleResourcesServer):
                 games=[game1, game2],
             )
 
-        return await observe_llm_judge_grading(grade)
+        try:
+            return await observe_llm_judge_grading(grade)
+        except JUDGE_FAILURES as error:
+            # Judging again sends the same request, and style control rejects the answer whatever the verdict.
+            # The kind says the answer is at fault, so recovery and the trial gate take the zero as final.
+            if not _is_judge_context_refusal(error) or not await self._is_over_reference_length(
+                policy_answer, body.style_reference_token_count
+            ):
+                raise
+            return ArenaVerifyResponse(
+                **body.model_dump(),
+                reward=0.0,
+                failure_kind=AGENT_INVALID_OUTPUT,
+                failure_reason="The answer is over the reference-length limit and too long for the judge to read",
+                policy_answer=policy_answer,
+                policy_reasoning=policy_reasoning,
+                games=None,
+                answer_too_long_for_judge=True,
+            )
 
     @staticmethod
     def _describe_missing_verdict(response: NeMoGymResponse) -> str:
@@ -326,6 +370,13 @@ class ArenaResourcesServer(SimpleResourcesServer):
         if not response.output:
             return "judge output empty"
         return "no verdict label in the judge output"
+
+    async def _is_over_reference_length(self, answer: str, reference_tokens: int | None) -> bool:
+        if self.config.style_control_method != "reference_length" or not reference_tokens:
+            return False
+        # Tokenizing a very long answer takes seconds, so it must not block the event loop.
+        answer_tokens = await asyncio.to_thread(self._metrics.count_tokens, answer)
+        return self._metrics.is_over_reference_length(answer_tokens, reference_tokens)
 
     def _is_self_comparison(self, body: ArenaVerifyRequest) -> bool:
         if not body.baseline_model:

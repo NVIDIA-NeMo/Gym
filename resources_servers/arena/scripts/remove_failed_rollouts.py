@@ -24,6 +24,8 @@ def is_failed_rollout(row: dict) -> bool:
     # Self-comparisons intentionally have no judgments.
     if row.get("self_comparison"):
         return False
+    if row.get("answer_too_long_for_judge"):
+        return False
     # Generation-limit and reasoning-only outputs are deliberate zeros, not failed judging.
     incomplete_reason = ((row.get("response") or {}).get("incomplete_details") or {}).get("reason")
     reasoning_only = bool(row.get("policy_reasoning")) and not row.get("policy_answer")
