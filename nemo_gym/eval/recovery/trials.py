@@ -514,8 +514,11 @@ def _observed_trial_operations(
             next_start = start
         if len(refusals) < 2:
             return {}
-        # A refusal's identifiers must not account for a different captured call earlier in the rollout.
-        for call in calls[: -len(refusals)]:
+        return claim_context_refusals(calls[: -len(refusals)], refusals, call_ids, operation_ids, attempt_ids)
+
+    def claim_context_refusals(other_calls, refusals, call_ids, operation_ids, attempt_ids):
+        """Claim verified context-limit refusals once, provided no other captured call shares their identifiers."""
+        for call in other_calls:
             if not isinstance(call, dict):
                 continue
             meta = call.get("response_metadata")
@@ -543,6 +546,88 @@ def _observed_trial_operations(
         populations[4].update(attempt_ids)
         context_refusal_event_ids.update(refusals)
         return refusals
+
+    def recovered_context_refusals(row, calls, *, ended_call=None):
+        """Join mid-run policy context-length refusals that a later completed call to the same policy model recovered."""
+        if not isinstance(calls, list) or len(calls) < 2:
+            return {}
+        saved = row.get(FAILURE_EVENTS, {})
+        if not isinstance(saved, dict):
+            return {}
+        refusals = {}
+        call_ids, operation_ids, attempt_ids, claimed_indices = set(), set(), set(), set()
+        for index, call in enumerate(calls):
+            if not isinstance(call, dict) or call is ended_call or not _policy_call(row, call):
+                continue
+            meta = call.get("response_metadata")
+            if _length_refusal_kind(meta) != MODEL_CONTEXT_LIMIT:
+                continue
+            model = meta.get("model_ref") if isinstance(meta, dict) else None
+            if not isinstance(model, dict) or not nonempty(model.get("type")) or not nonempty(model.get("name")):
+                return {}
+            if not any(
+                _is_completed_policy_call(row, later, model) and _later_call_followed(call, later)
+                for later in calls[index + 1 :]
+            ):
+                return {}
+            call_id = call.get("model_call_id")
+            operations, report = meta.get("model_operations"), meta.get("failure_report")
+            events = report.get("events") if isinstance(report, dict) else None
+            if (
+                not nonempty(call_id)
+                or not isinstance(operations, list)
+                or len(operations) != 1
+                or not isinstance(events, dict)
+                or len(events) != 1
+                or report.get("omitted") is not False
+            ):
+                return {}
+            (operation,) = operations
+            if not isinstance(operation, dict):
+                return {}
+            ((event_id, event),) = events.items()
+            op_id, attempt_id = operation.get("operation_id"), operation.get("final_attempt_id")
+            http_status = event.get("http_status") if isinstance(event, dict) else None
+            stage = event.get("stage") if isinstance(event, dict) else None
+            saved_event = saved.get(event_id)
+            if (
+                not nonempty(event_id)
+                or not ids_not_used(op_id, attempt_id)
+                or is_already_registered(call, event_id, op_id, attempt_id)
+                or not exactly_one_attempt(operation, http_status)
+                or not event_matches_operation(operation, report, event_id, event)
+                or not is_model_request_error(event, http_status)
+                or type(http_status) is not int
+                or not 400 <= http_status <= 499
+                or call_id in call_ids
+                or event_id in refusals
+                or op_id in operation_ids
+                or attempt_id in attempt_ids
+                or (
+                    event_id in saved
+                    and (
+                        not isinstance(saved_event, dict)
+                        or any(saved_event.get(key) != value for key, value in event.items())
+                    )
+                )
+                or classify_failure(
+                    failure_kind=MODEL_CONTEXT_LIMIT,
+                    stage=cast(FailureStage, stage) if stage in get_args(FailureStage) else None,
+                    http_status=http_status,
+                    config=classification,
+                )
+                != FailureClass.MODEL
+            ):
+                return {}
+            refusals[event_id] = event
+            call_ids.add(call_id)
+            operation_ids.add(op_id)
+            attempt_ids.add(attempt_id)
+            claimed_indices.add(index)
+        if not refusals:
+            return {}
+        other_calls = [other for index, other in enumerate(calls) if index not in claimed_indices]
+        return claim_context_refusals(other_calls, refusals, call_ids, operation_ids, attempt_ids)
 
     def register_failed_attempts(failed_attempts, grade, cut_reply):
         """Register each recovered attempt once in the run's populations and count it, or False on a repeated id.
@@ -1133,6 +1218,7 @@ def _observed_trial_operations(
                     fresh |= {key: event for key, event in events.items() if isinstance(event, dict)}
                 if ended[0] == MODEL_CONTEXT_LIMIT and recorded:
                     fresh |= terminal_context_refusals(row, calls, ended[1])
+            fresh |= recovered_context_refusals(row, calls, ended_call=ended[1] if ended is not None else None)
             if _unaccounted_failures(row, fresh):
                 return False
     except (KeyError, TypeError, ValueError, AttributeError):
@@ -1265,6 +1351,49 @@ def _policy_call(row: Mapping[str, Any], call: Any) -> bool:
     meta = call.get("response_metadata") if isinstance(call, dict) else None
     model = meta.get("model_ref") if isinstance(meta, dict) else None
     return not isinstance(policy, str) or (isinstance(model, dict) and model.get("name") == policy)
+
+
+def _is_completed_policy_call(row: Mapping[str, Any], call: Any, model: Mapping[str, Any]) -> bool:
+    """Whether ``call`` is a completed call to ``model`` (owned by the evaluated policy) with no failed outcome."""
+    if not isinstance(call, dict) or not _policy_call(row, call):
+        return False
+    meta = call.get("response_metadata")
+    if not isinstance(meta, dict) or meta.get("model_ref") != model:
+        return False
+    status = meta.get("status_code")
+    if type(status) is not int or not 200 <= status < 300:
+        return False
+    if meta.get("error_category") is not None or _is_failed(meta | {"has_response": call.get("has_response")}):
+        return False
+    operations = meta.get("model_operations")
+    report = meta.get("failure_report")
+    events = report.get("events") if isinstance(report, dict) else None
+    return (
+        isinstance(operations, list)
+        and bool(operations)
+        and isinstance(operations[-1], dict)
+        and operations[-1].get("outcome") == "completed"
+        and operations[-1].get("failure_id") is None
+        and isinstance(report, dict)
+        and report.get("omitted") is False
+        and report.get("failure_id") is None
+        and isinstance(events, dict)
+    )
+
+
+def _later_call_followed(earlier: Mapping[str, Any], later: Mapping[str, Any]) -> bool:
+    """Whether ``later`` started after ``earlier`` when timestamps are recorded, or both lack ``started_at``."""
+    earlier_start = earlier.get("started_at")
+    later_start = later.get("started_at")
+    if earlier_start is None and later_start is None:
+        return True
+    return (
+        type(earlier_start) in (int, float)
+        and type(later_start) in (int, float)
+        and math.isfinite(earlier_start)
+        and math.isfinite(later_start)
+        and later_start > earlier_start
+    )
 
 
 def _refitted_refusal(call: Any) -> tuple[str, dict[str, dict]] | None:
