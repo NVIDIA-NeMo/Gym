@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# blender_video through the single-agent-turn Environment Server. The policy may call run_script (served to the agent
+# over direct HTTP) up to max_script_runs times before its final reply. For the single-answer task set
+# max_script_runs: 0 and max_steps: 1, and leave the run_script tool out of the dataset rows.
+config_paths:
+  - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
+
+blender_video:
+  resources_servers:
+    blender_video:
+      entrypoint: app.py
+      domain: coding
+      verified: false
+      description: Recreate a short film shot or a rendered 3D scene as a Blender Python script, with up to 3 run_script tool calls, scored by a pixel-match reward on rendered frames.
+      value: Train visual-to-3D scene coding with a programmatic reward and no judge model.
+      # The example rows' reference frames ship in data/refs. Point this at the reference frames of your own rows.
+      reference_root: ${oc.env:BLENDER_VIDEO_REFERENCE_ROOT,resources_servers/blender_video/data/refs}
+      sandbox_provider: sandbox
+      sandbox_image: ${oc.env:BLENDER_VIDEO_SANDBOX_IMAGE,blender-video-box:5.2.5}
+      blender_path: ${oc.env:BLENDER_VIDEO_BLENDER_PATH,/opt/blender/blender}
+      # Optional: a Blender Linux .tar.gz uploaded into each box when the image has no Blender (box/make_blender_archive.sh).
+      blender_archive: ${oc.env:BLENDER_VIDEO_BLENDER_ARCHIVE,null}
+      render_save_dir: ${oc.env:BLENDER_VIDEO_RENDER_SAVE_DIR,null}
+      anchor: gray
+      max_script_runs: 3
+blender_video_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: blender_video
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      max_steps: 4
+      datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/blender_video/data/example.jsonl
+        num_repeats: 1
+      - name: blender_video
+        type: validation
+        # Rows come from openly licensed sources and each row records its own license, attribution and source URL.
+        license: TBD
+        jsonl_fpath: ${oc.env:BLENDER_VIDEO_DATASET,resources_servers/blender_video/data/validation.jsonl}
+blender_video_single_agent_turn:
+  _inherit_from: single_agent_turn_legacy
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: blender_video
+      agent_server:
+        type: responses_api_agents
+        name: blender_video_simple_agent
+      resources_tool_transports:
+      - direct_http
+      default_episode_timeout_seconds: 3600
+      cleanup_timeout_seconds: 300

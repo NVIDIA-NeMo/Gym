@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# deck_recon through the single-agent-turn Environment Server. The policy may call run_script (served to the agent
+# over direct HTTP) up to max_script_runs times before its final reply. For the single-answer task set
+# max_script_runs: 0 and max_steps: 1, and leave the run_script tool out of the dataset rows.
+config_paths:
+  - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
+
+deck_recon:
+  resources_servers:
+    deck_recon:
+      entrypoint: app.py
+      domain: coding
+      verified: false
+      description: Recreate a slide deck from images of its slides as a python-pptx script, with up to 3 run_script tool calls, scored by a pixel-match reward on LibreOffice renders.
+      value: Train visual-to-document coding with a programmatic reward and no judge model.
+      reference_root: ${oc.env:DECK_RECON_REFERENCE_ROOT,resources_servers/deck_recon/data/refs}
+      sandbox_provider: sandbox
+      # The plain image box/make_archive.sh was run in, by digest.
+      sandbox_image: ${oc.env:DECK_RECON_SANDBOX_IMAGE,"python:3.12-slim@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159"}
+      # LibreOffice, poppler and fonts as .debs plus python-pptx wheels (box/make_archive.sh), installed offline in
+      # each box: python-pptx in the box that runs the script, LibreOffice in the box that converts its deck.
+      deck_archive: ${oc.env:DECK_RECON_ARCHIVE,resources_servers/deck_recon/deck-box-archive.tar.gz}
+      render_save_dir: ${oc.env:DECK_RECON_RENDER_SAVE_DIR,null}
+      max_script_runs: 3
+deck_recon_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: deck_recon
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      max_steps: 4
+      datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/deck_recon/data/example.jsonl
+      - name: deck_recon
+        type: validation
+        # Each row records the license, attribution and source URL of its deck.
+        license: TBD
+        jsonl_fpath: ${oc.env:DECK_RECON_DATASET,resources_servers/deck_recon/data/validation.jsonl}
+deck_recon_single_agent_turn:
+  _inherit_from: single_agent_turn_legacy
+  environment_servers:
+    single_agent_turn_legacy:
+      resources_server:
+        type: resources_servers
+        name: deck_recon
+      agent_server:
+        type: responses_api_agents
+        name: deck_recon_simple_agent
+      resources_tool_transports:
+      - direct_http
+      default_episode_timeout_seconds: 3600
+      cleanup_timeout_seconds: 300
