@@ -720,6 +720,17 @@ class AgenticIFResourcesServer(SimpleResourcesServer):
             ) / len(graded)
         return metrics
 
+    def compute_repeat_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
+        """The instruction-following rates of one repeat.
+
+        Agentic IF overrides Gym's standard hook because Gym cannot get these rates for each repeat by itself: its
+        own per-repeat averages skip the nested ``if_result``, which all three rates need. Gym calls
+        ``compute_metrics`` only for the full run, so this override applies it to one repeat.
+
+        The ``if/`` counts stay out because Gym would average them over the repeats.
+        """
+        return {name: value for name, value in self.compute_metrics(tasks).items() if name.startswith("mean/")}
+
 
 # Full, zero and malformed cases on the session-less path, from fixed persisted episodes; no services start.
 VERIFIER_FIXTURE = VerifierFixture(
