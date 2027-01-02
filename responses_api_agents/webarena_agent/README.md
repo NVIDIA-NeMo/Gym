@@ -19,7 +19,7 @@ The agent:
 
 Configuration requires `resources_server` and `model_server`. The default
 rollout policy uses 50 environment steps, three recent browser screenshots,
-three model calls per step, and `return_transitions: false`.
+one model call per step, and `return_transitions: false`.
 
 ## Model server requirements
 
