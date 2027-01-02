@@ -43,12 +43,14 @@ from stirrup.core.models import (  # noqa: E402
     AssistantMessage,
     ImageContentBlock,
     Tool,
+    ToolCall,
     ToolMessage,
     ToolProvider,
     ToolResult,
     ToolUseCountMetadata,
 )
 from stirrup.tools.code_backends.base import CodeExecToolProvider, CommandResult, ViewImageParams  # noqa: E402
+from stirrup.utils.logging import AgentLogger  # noqa: E402
 
 from responses_api_agents.stirrup_agent.web_tools import (  # noqa: E402
     FetchArguments,
@@ -477,6 +479,31 @@ def _report_invalid_arguments() -> None:
     stirrup_agent.Agent.run_tool = run_tool_reporting_invalid_arguments  # type: ignore[method-assign]
 
 
+class _ToolCallLogger(AgentLogger):
+    """Keep malformed arguments in the transcript and escape them only for console output."""
+
+    @staticmethod
+    def _for_display(call: ToolCall) -> ToolCall:
+        raw = call.arguments
+        if not raw or not raw.strip():
+            return call
+        try:
+            # The parent logger pretty-prints decoded JSON to a UTF-8 console.
+            json.dumps(json.loads(raw), ensure_ascii=False).encode("utf-8")
+        except (ValueError, RecursionError):
+            escaped = raw.encode("utf-8", errors="backslashreplace").decode("utf-8")
+            return call.model_copy(update={"arguments": json.dumps(escaped)})
+        return call
+
+    def assistant_message(self, turn: int, max_turns: int, assistant_message: AssistantMessage) -> None:
+        calls = assistant_message.tool_calls
+        if calls:
+            assistant_message = assistant_message.model_copy(
+                update={"tool_calls": [self._for_display(c) for c in calls]}
+            )
+        super().assistant_message(turn, max_turns, assistant_message)
+
+
 # The episode's one agent invocation. Gym's agents name their top-level invocation "root"; the model-call capture
 # assigns a call to the invocation whose ID the call sends as x-session-id.
 INVOCATION_ID = "root"
@@ -705,6 +732,7 @@ async def run(
         agent = NeMoAgent(
             client=client,
             name="stirrup_agent",
+            logger=_ToolCallLogger(),
             max_turns=payload["max_turns"],
             tools=[
                 *([shell] if payload["code_exec"] else []),

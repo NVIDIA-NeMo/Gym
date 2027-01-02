@@ -20,6 +20,7 @@ import pytest
 import stirrup.core.agent as stirrup_agent
 from mcp import types
 from stirrup.clients.utils import to_openai_tools
+from stirrup.core.models import AssistantMessage, ToolCall
 
 from responses_api_agents.stirrup_agent import mcp_tools, sandbox_runner
 from responses_api_agents.stirrup_agent import nemo_agent as runner_agent
@@ -110,6 +111,35 @@ def test_a_conversation_runs_shell_commands_locally_and_task_tools_on_the_resour
     assert calls[1][2] == {"session": "after-search"}
     assert output["resources_cookies"] == {"session": "after-search"}
     assert len(model.requests) == 5
+
+
+def test_truncated_tool_json_reaches_the_agent_and_allows_a_retry(tmp_path, resources, calls):
+    incomplete = '{"query":'
+    model = _ModelServer([_call("web_search", incomplete), _call("finish", '{"reason":"done","paths":[]}')])
+    try:
+        payload = _payload(model.base_url, resources.base_url, tmp_path)
+        result = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    assert [name for name, *_ in calls] == ["finish"]
+    assert len(model.requests) == 2
+    messages = model.requests[1]["messages"]
+    assert any("Tool arguments are not valid" in str(message["content"]) for message in messages)
+    assert result["observations"]["status"] == "completed"
+
+
+@pytest.mark.parametrize("bad", ['{"x":', r'{"x":"\ud800"}', "\ud800"])
+def test_console_escaping_preserves_both_calls(bad, capsys):
+    calls = [ToolCall(name="broken", arguments=bad), ToolCall(name="other", arguments='{"x":42}')]
+    message = AssistantMessage(content="", tool_calls=calls)
+    before = message.model_dump()
+
+    sandbox_runner._ToolCallLogger().assistant_message(1, 2, message)
+
+    assert message.model_dump() == before
+    log = capsys.readouterr().out
+    assert "broken" in log and "other" in log and "42" in log
 
 
 def test_the_run_reports_its_model_calls_and_tool_executions(tmp_path, resources):
