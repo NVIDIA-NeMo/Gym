@@ -1784,6 +1784,18 @@ async def test_service_providers_must_name_services_and_every_provider_must_netw
 
 
 @pytest.mark.asyncio
+async def test_compose_network_error_names_provider_and_supported_providers():
+    class DockerNamedProvider(Provider):
+        name = "docker"
+
+    provider = DockerNamedProvider()
+    group = make_compose(provider, {"services": {"main": {"image": "img"}}})
+    with pytest.raises(NotImplementedError, match=r"(?i)'docker'.*networking between sandboxes.*'opensandbox'"):
+        await group.start()
+    assert not provider.created
+
+
+@pytest.mark.asyncio
 async def test_numeric_hook_users_reach_the_provider_as_integers_like_the_service_user():
     """A hook's ``user: 0`` or ``user: "0"`` reaches the provider's exec as the integer 0, the form the service's own
     decimal ``user`` takes in ``_prepare`` (OpenSandbox switches by ``uid`` for an int and by ``su <name>`` for a

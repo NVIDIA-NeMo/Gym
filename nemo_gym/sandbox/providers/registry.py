@@ -24,7 +24,7 @@ from collections.abc import Callable, Mapping
 from importlib.metadata import EntryPoint, entry_points
 from typing import Any, TypeAlias
 
-from nemo_gym.sandbox.providers.base import SandboxProvider
+from nemo_gym.sandbox.providers.base import SandboxProvider, SupportsSandboxNetwork
 
 
 LOGGER = logging.getLogger(__name__)
@@ -128,6 +128,28 @@ def provider_service_option_fields(name: str) -> frozenset[str]:
     without the attribute applies none of them.
     """
     return frozenset(getattr(get_provider_class(name), "SERVICE_OPTION_FIELDS", frozenset()))
+
+
+def provider_supports_network(name: str) -> bool:
+    """Whether provider ``name`` supports networking between sandboxes (:class:`SupportsSandboxNetwork`), read from
+    its class without instantiating it."""
+    return issubclass(get_provider_class(name), SupportsSandboxNetwork)
+
+
+def network_supporting_providers() -> list[str]:
+    """Registered provider names that support networking between sandboxes (:class:`SupportsSandboxNetwork`)."""
+    return [name for name in list_providers() if provider_supports_network(name)]
+
+
+def compose_network_error(provider_name: str, *, task_id: str | None = None, source: str | None = None) -> str:
+    """Format an actionable error when a Compose task is routed to a provider without sandbox networking."""
+    supported = ", ".join(repr(name) for name in network_supporting_providers()) or "'opensandbox'"
+    body = (
+        f"sandbox provider {provider_name!r} does not support networking between sandboxes for Compose tasks; "
+        f"use a provider that supports sandbox networking (available: {supported})"
+    )
+    prefix = ": ".join(part for part in (task_id, source) if part)
+    return f"{prefix}: {body}" if prefix else f"S{body[1:]}"
 
 
 def list_providers() -> list[str]:
