@@ -164,6 +164,8 @@ def exit_cleanly_on_config_error(fn):
             if isinstance(e, ConfigError):
                 # escape() so '[...]' in the message (e.g. config_paths examples) isn't eaten as rich markup.
                 rich.print(f"[red]Error:[/red] {escape(str(e))}")
+                for note in getattr(e, "__notes__", ()):
+                    print(note, file=sys.stderr)
                 raise SystemExit(1)
             code = getattr(e, "stop_exit_code", None) if isinstance(e, RuntimeError) else None
             if code is None:
