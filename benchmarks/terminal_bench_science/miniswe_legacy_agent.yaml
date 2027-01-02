@@ -37,6 +37,7 @@ terminal_bench_science_miniswe:
       harness:
         step_limit: ${oc.select:tbsci_max_steps,0}
         step_timeout_sec: ${oc.select:tbsci_step_timeout_sec,30}
+        context_window: ${oc.select:tbsci_context_window,null}
       agent_max_timeout_sec: ${oc.select:tbsci_agent_max_timeout_sec,null}
       artifacts_dir: ${oc.select:tbsci_agent_artifacts_dir,${oc.select:tbsci_jobs_dir,results/terminal_bench_science}/agent}
 

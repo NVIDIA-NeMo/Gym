@@ -21,6 +21,7 @@ from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
     HARNESS_TERMINATION_UNCONFIRMED,
+    MODEL_REQUEST_ERROR,
     PROVIDER_STATUS_UNAVAILABLE,
     FailureBoundary,
     FailureReportRow,
@@ -48,6 +49,20 @@ from responses_api_agents.miniswe_sandboxed_agent.bootstrap import bootstrap_ass
 
 
 LOGGER = logging.getLogger(__name__)
+# mini-SWE's exit status is the class of the exception that ended it. These are LiteLLM's for a model server's failure.
+_MODEL_SERVER_ERRORS = {"InternalServerError": 500, "BadGatewayError": 502, "ServiceUnavailableError": 503}
+
+
+def _used_context_window(trajectory: dict, context_window: int | None) -> bool:
+    """Whether the model's last answer used up the context window, by the token counts of its reply."""
+    for message in reversed(trajectory.get("messages") or []):
+        if (message.get("extra") or {}).get("response") is not None:
+            return False  # mini-SWE could not parse the last answer and leaves it out of the next request
+        if message.get("object") == "response":
+            usage = message.get("usage") or {}
+            used = (usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0)
+            return context_window is not None and used >= context_window
+    return False
 
 
 def responses_input(messages):
@@ -141,6 +156,12 @@ HARNESS_PATCHES = ("command_limit_holds_for_detached_processes",)
 class MiniSWEConfig(BaseModel):
     step_limit: int = Field(default=0, ge=0)
     step_timeout_sec: int = Field(default=600, gt=0)
+    context_window: int | None = Field(
+        default=None,
+        gt=0,
+        description="The model's context window in tokens. When the last answer used it up, a model server error on "
+        "the next request ends the run as a context overflow. Without it, that error is a server failure.",
+    )
 
 
 class HarnessOutcome(BaseModel):
@@ -475,6 +496,8 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                 or "maximum model length" in error.lower()
                 or ("max_tokens" in error and "too large" in error.lower())
             )
+            if status in _MODEL_SERVER_ERRORS:
+                context_overflow = _used_context_window(result, self.config.context_window)
             if context_overflow:
                 termination = HarnessOutcome(reason="nonzero_exit", detail="ContextWindowExceededError")
             elif status == "Submitted":
@@ -492,6 +515,16 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
                 termination = HarnessOutcome(
                     reason="infrastructure_error", detail=status or "mini-SWE produced no trajectory"
                 )
+                if status in _MODEL_SERVER_ERRORS and cleanup_termination is None:
+                    execution_failure = NgFailureEvent(
+                        boundary=FailureBoundary.AGENT,
+                        failure_kind=MODEL_REQUEST_ERROR,
+                        failure_reason="The model server failed while mini-SWE was working",
+                        exception_type=status,
+                        http_status=_MODEL_SERVER_ERRORS[status],
+                        operation="harness.run",
+                        stage="agent",
+                    )
         # The sandbox gave no command status until the provider's recovery deadline, while mini-SWE was working: it
         # records an exit status whenever its loop ends, a model-server error included. Without a saved trajectory it
         # may never have started. Any other failed request (credentials, protocol, one timeout) is no such evidence.

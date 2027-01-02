@@ -27,6 +27,7 @@ from nemo_gym.core import (
     SESSION_LOST,
     VERIFIER_ERROR,
     EpisodeId,
+    FailureEvent,
     FailureReportRow,
     NeMoGymResponse,
     OutcomeAction,
@@ -761,12 +762,20 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
             # caller sees of it.
             failure_reason = session.termination.detail[:_MAX_FAILURE_REASON]
         legacy = getattr(session, "resources_request", None) is None
-        cut_off = bool(failure) and retry
+        # The model server cut the agent off, so the grade is of unfinished work: the rollout runs again.
+        selected = _selected_failure(extra)
+        model_server_failed = (
+            selected is not None
+            and selected.failure_kind == failure_kinds.MODEL_REQUEST_ERROR
+            and (selected.http_status or 0) >= 500
+        )
+        cut_off = bool(failure) and (retry or model_server_failed)
         response = session.verify_body.response
         if cut_off:
             # Kept as evidence, not as the answer, so recovery runs the rollout again.
             response = response.model_copy(update={"status": "failed"})
-            failure_reason = f"The sandbox failed while the agent was working: {failure_reason}"[:_MAX_FAILURE_REASON]
+            failed = "model server" if model_server_failed else "sandbox"
+            failure_reason = f"The {failed} failed while the agent was working: {failure_reason}"[:_MAX_FAILURE_REASON]
         ungraded_verifier = bool(failure) and not completed and not agent_infrastructure_failed
         legacy_failure = {}
         if legacy and failure and not ungraded_verifier:
@@ -1003,9 +1012,13 @@ def _agent_failure_kind(termination: AgentTermination, harness_metadata: dict) -
 
 def _selected_failure_kind(harness_metadata: dict) -> str | None:
     """The kind of the failure the agent's harness selected for its result, if it reported one."""
-    report = FailureReportRow.report(harness_metadata)
-    selected = report.events.get(report.failure_id) if report.failure_id is not None else None
+    selected = _selected_failure(harness_metadata)
     return selected.failure_kind if selected is not None else None
+
+
+def _selected_failure(harness_metadata: dict) -> FailureEvent | None:
+    report = FailureReportRow.report(harness_metadata)
+    return report.events.get(report.failure_id) if report.failure_id is not None else None
 
 
 if __name__ == "__main__":

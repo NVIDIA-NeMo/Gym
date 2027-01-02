@@ -1514,6 +1514,142 @@ async def test_a_trial_that_lost_its_sandbox_is_graded_as_left_unless_the_run_re
     assert (decision.action.value, store.pending(), store.failures()) == ("noop", [], [])
 
 
+@pytest.mark.parametrize("graded", [True, False])
+@pytest.mark.parametrize("cleanup_fails", [True, False])
+@pytest.mark.parametrize(
+    "exit_status,http_status,action",
+    [
+        ("InternalServerError", 500, "resubmit"),
+        ("BadGatewayError", 502, "resubmit"),
+        ("ServiceUnavailableError", 503, "resubmit"),
+        ("BadRequestError", None, "stop"),
+        ("Submitted", None, "noop"),
+    ],
+)
+async def test_a_trial_that_the_model_server_cut_off_runs_again(
+    fixture, monkeypatch, tmp_path, exit_status, http_status, action, cleanup_fails, graded
+):
+    """The verifier grades what the agent left when a 5xx reply ended it, but that is not the agent's result.
+
+    A request the model server refused, an answer the agent submitted and a run whose processes may still be alive
+    are handled as before.
+    """
+    from nemo_gym.core import MODEL_REQUEST_ERROR, FailureReportRow
+    from responses_api_agents.miniswe_sandboxed_agent.harness import MiniSWEHarness
+    from tests.unit_tests.eval.recovery.test_recovery_saved_generation import persist_producer_result
+
+    f = fixture
+    output = {"type": "message", "id": "m", "role": "assistant", "status": "completed", "content": []}
+    turn = {"id": "r", "object": "response", "created_at": 0, "model": "model", "output": [output], "tools": []}
+    turn |= {"tool_choice": "auto", "parallel_tool_calls": False}
+    trajectory = {
+        "info": {"exit_status": exit_status},
+        "messages": [{"role": "user", "content": "work"}, turn],
+    }
+
+    def harness(**kwargs):
+        actual = MiniSWEHarness(**kwargs)
+        actual.directory.mkdir(parents=True, exist_ok=True)
+        actual.setup = AsyncMock()
+        actual.close = AsyncMock(side_effect=TimeoutError("cleanup timed out after 70s") if cleanup_fails else None)
+        actual.sandbox.upload = AsyncMock()
+        actual.sandbox.download = AsyncMock()
+        actual._download_artifact = AsyncMock(return_value=trajectory)
+        return_code = 0 if exit_status == "Submitted" else 1
+        actual.sandbox.exec = AsyncMock(
+            return_value=SimpleNamespace(return_code=return_code, stdout="", stderr="", error_type=None)
+        )
+        return actual
+
+    monkeypatch.setattr(module, "MiniSWEHarness", harness)
+    if not graded:
+        f.grade.side_effect = RuntimeError("no grade")
+    row = (await f.agent.run(f.request, f.body)).model_dump(mode="json")
+    decision, store, _ = await persist_producer_result(tmp_path / "persisted", monkeypatch, row)
+
+    if action == "resubmit" and not cleanup_fails:
+        assert decision.action.value == "resubmit" and len(store.pending()) == 1
+        assert store.selected("success") == [] and len(store.failures()) == 1
+        assert row["failure_kind"] == MODEL_REQUEST_ERROR and row["evaluation_completed"] is False
+        assert row[FailureReportRow.EVENTS][row[FailureReportRow.FAILURE_ID]]["http_status"] == http_status
+        assert row["failure_reason"].startswith("The model server failed while the agent was working")
+        return
+    assert row.get("failure_kind") != MODEL_REQUEST_ERROR and row["evaluation_completed"] is graded
+    assert store.pending() == []
+    if cleanup_fails:
+        assert row["failure_kind"] == "harness_termination_unconfirmed" and decision.action.value == "stop"
+    elif graded:
+        assert decision.action.value == action
+        assert len(store.selected("success")) == (action == "noop")
+
+
+@pytest.mark.parametrize(
+    "exit_status,used,context_window,parsed,action",
+    [
+        ("InternalServerError", 1000, 1000, True, "noop"),
+        ("ServiceUnavailableError", 900, 1000, True, "resubmit"),
+        ("InternalServerError", 1000, None, True, "resubmit"),
+        ("InternalServerError", None, 1000, True, "resubmit"),
+        ("InternalServerError", 1000, 1000, False, "resubmit"),
+    ],
+    ids=[
+        "window_used_up",
+        "cut_off_by_a_server_cap",
+        "window_not_configured",
+        "no_token_counts",
+        "answer_not_replayed",
+    ],
+)
+async def test_a_server_error_after_a_used_up_context_window_is_graded(
+    fixture, monkeypatch, tmp_path, exit_status, used, context_window, parsed, action
+):
+    """The model that used up its context window gets no second attempt. Any other server error gives one."""
+    from responses_api_agents.miniswe_sandboxed_agent.harness import MiniSWEHarness
+    from tests.unit_tests.eval.recovery.test_recovery_saved_generation import persist_producer_result
+
+    f = fixture
+    output = {"type": "message", "id": "m", "role": "assistant", "status": "completed", "content": []}
+    turn = {"id": "r", "object": "response", "created_at": 0, "model": "model", "output": [output], "tools": []}
+    turn |= {"tool_choice": "auto", "parallel_tool_calls": False}
+    last = turn | {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}
+    if used is not None:
+        last["usage"] = {"input_tokens": 400, "output_tokens": used - 400, "total_tokens": used}
+        last["usage"] |= {
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        }
+    if not parsed:
+        last = {"role": "user", "content": "format error", "extra": {"response": last}}
+    trajectory = {
+        "info": {"exit_status": exit_status},
+        "messages": [{"role": "user", "content": "work"}, turn, last, {"role": "exit", "extra": {}}],
+    }
+
+    def harness(**kwargs):
+        actual = MiniSWEHarness(**kwargs)
+        actual.config = actual.config.model_copy(update={"context_window": context_window})
+        actual.directory.mkdir(parents=True, exist_ok=True)
+        actual.setup = AsyncMock()
+        actual.close = AsyncMock()
+        actual.sandbox.upload = AsyncMock()
+        actual.sandbox.download = AsyncMock()
+        actual._download_artifact = AsyncMock(return_value=trajectory)
+        actual.sandbox.exec = AsyncMock(
+            return_value=SimpleNamespace(return_code=1, stdout="", stderr="", error_type=None)
+        )
+        return actual
+
+    monkeypatch.setattr(module, "MiniSWEHarness", harness)
+    row = (await f.agent.run(f.request, f.body)).model_dump(mode="json")
+    decision, store, _ = await persist_producer_result(tmp_path / "persisted", monkeypatch, row)
+    assert decision.action.value == action
+    assert row["evaluation_completed"] is (action == "noop")
+    assert len(store.selected("success")) == (action == "noop")
+    if action == "noop":
+        assert row["termination"]["detail"] == "ContextWindowExceededError"
+        assert row["infrastructure_error"] is None
+
+
 @pytest.mark.parametrize("evicted", [True, False], ids=["storage_eviction", "container_exit_143"])
 async def test_a_storage_eviction_found_by_process_cleanup_is_a_settled_zero_through_collection(
     fixture, monkeypatch, tmp_path, evicted
