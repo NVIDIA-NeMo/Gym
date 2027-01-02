@@ -123,7 +123,8 @@ With the servers up, collect rollouts:
 
 ```bash
 gym eval run --no-serve --config environments/ab_synth/config.yaml --model-type vllm_model \
-    --agent ab_synth --input environments/ab_synth/data/train.jsonl --output results/ab_synth.jsonl
+    --agent ab_synth --input environments/ab_synth/data/train.jsonl --output results/ab_synth.jsonl \
+    ++ab_synth.responses_api_agents.verifiers_agent.vf_env_args.tasks_path=$PWD/environments/ab_synth/data/train.jsonl
 ```
 
 ## Tests
