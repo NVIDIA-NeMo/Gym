@@ -3,6 +3,8 @@
 
 import pytest
 
+from nemo_gym.core import RequestFailureLog
+from resources_servers.officeqa.verifiers import officeqa_pro
 from resources_servers.officeqa.verifiers.officeqa_pro import extract_final_answer, score_answer
 
 
@@ -44,3 +46,40 @@ def test_final_extraction_uses_last_tag_without_reasoning_numbers():
 def test_tolerance_is_explicit_and_does_not_change_default_scoring():
     assert score_answer("100", "100.1") == 0
     assert score_answer("100", "100.1", tolerance=0.01) == 1
+
+
+def _recorded(log):
+    return [e for e in log.report.events.values() if e.operation == "scored_despite_failure"]
+
+
+def test_a_scorer_fault_is_still_scored_zero_and_is_recorded(monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("scorer bug")
+
+    monkeypatch.setattr(officeqa_pro, "fuzzy_match_answer", broken)
+    with RequestFailureLog.capture() as log:
+        assert score_answer("42", "42") == 0.0  # unchanged
+    (event,) = _recorded(log)
+    assert (event.boundary.value, event.failure_kind, event.stage) == (
+        "resources_server",
+        "verifier_error",
+        "verification",
+    )
+    assert "scorer bug" in event.failure_reason
+
+
+def test_an_answer_the_matcher_cannot_parse_is_a_wrong_answer_and_records_nothing(monkeypatch):
+    def unparseable(*args, **kwargs):
+        raise ValueError("Failed to extract numbers")
+
+    monkeypatch.setattr(officeqa_pro, "fuzzy_match_answer", unparseable)
+    with RequestFailureLog.capture() as log:
+        assert score_answer("42", "42") == 0.0
+    assert _recorded(log) == []
+
+
+def test_a_normal_answer_records_nothing():
+    with RequestFailureLog.capture() as log:
+        assert score_answer("42", "42") == 1.0
+        assert score_answer("42", "43") == 0.0
+    assert _recorded(log) == []

@@ -2,12 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from unittest.mock import MagicMock
 
 import pytest
 
+from nemo_gym.client import ServerClient
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, RequestFailureLog
+from resources_servers.image_tools import app as image_tools_app
 from resources_servers.image_tools.app import (
     FailureCode,
+    ImageToolsPivotResourcesServer,
     ImageToolsPivotResourcesServerConfig,
+    ImageToolsPivotVerifyRequest,
     _strip_ignored,
     canonical_tool_name,
     compute_argument_score,
@@ -239,3 +245,111 @@ def test_crop_expected_zoom_rollout_scores_on_iou():
     score, detail = compute_argument_score("bbox", {"bbox_2d": [105, 105, 305, 305]}, expected, TOL)
     assert detail == "iou"
     assert score > 0.5
+
+
+# --------------------------------------------------------------------------
+# verify(): scores are unchanged, and a task fault is recorded
+# --------------------------------------------------------------------------
+
+
+def _server():
+    config = ImageToolsPivotResourcesServerConfig(host="localhost", port=0, entrypoint="app.py")
+    return ImageToolsPivotResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+
+
+def _verify_body(expected_action, assistant_text):
+    response = NeMoGymResponse(
+        id="r",
+        created_at=0.0,
+        model="m",
+        object="response",
+        output=[
+            {
+                "id": "msg",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": assistant_text, "annotations": []}],
+            }
+        ],
+        parallel_tool_calls=False,
+        tool_choice="none",
+        tools=[],
+    )
+    return ImageToolsPivotVerifyRequest(
+        responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "q"}]),
+        response=response,
+        expected_action=expected_action,
+    )
+
+
+_EXPECTED = {"name": "image_zoom_in_tool", "arguments": {"bbox_2d": [100, 100, 300, 300], "img_idx": 0}}
+_CALL = '<tool_call>{"name": "image_zoom_in_tool", "arguments": {"bbox_2d": [100, 100, 300, 300], "img_idx": 0}}</tool_call>'
+
+
+def _recorded(log):
+    return [e for e in log.report.events.values() if e.operation == "scored_despite_failure"]
+
+
+@pytest.mark.asyncio
+async def test_verify_row_without_an_expected_action_is_scored_zero_and_recorded():
+    with RequestFailureLog.capture() as log:
+        result = await _server().verify(_verify_body(None, _CALL))
+    assert result.reward == 0.0 and result.mask_sample is False  # unchanged
+    assert result.failure_reason == FailureCode.EXPECTED_ACTION_INVALID
+    (event,) = _recorded(log)
+    assert (event.boundary.value, event.failure_kind, event.stage) == (
+        "resources_server",
+        "verifier_error",
+        "verification",
+    )
+
+
+@pytest.mark.asyncio
+async def test_verify_expected_action_that_cannot_be_scored_is_scored_zero_and_recorded(monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("scorer bug")
+
+    monkeypatch.setattr(image_tools_app, "compute_argument_score", broken)
+    with RequestFailureLog.capture() as log:
+        result = await _server().verify(_verify_body(_EXPECTED, _CALL))
+    assert result.reward == 0.0 and result.mask_sample is False  # unchanged
+    assert result.failure_reason == FailureCode.UNKNOWN_ERROR
+    (event,) = _recorded(log)
+    assert "scorer bug" in event.failure_reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        "[1]",  # arguments that are not an object
+        '"bbox"',
+        '{"bbox_2d": "abc", "img_idx": 0}',  # values of the wrong type
+        '{"bbox_2d": [1, 2], "img_idx": 0}',
+        '{"bbox_2d": [[1], [2], [3], [4]], "img_idx": "x"}',
+    ],
+)
+async def test_verify_malformed_model_call_is_a_zero_and_records_nothing(arguments):
+    call = f'<tool_call>{{"name": "image_zoom_in_tool", "arguments": {arguments}}}</tool_call>'
+    with RequestFailureLog.capture() as log:
+        result = await _server().verify(_verify_body(_EXPECTED, call))
+    assert result.reward == 0.0 and result.mask_sample is False
+    assert _recorded(log) == []
+
+
+@pytest.mark.asyncio
+async def test_verify_wrong_tool_is_a_real_zero_and_records_nothing():
+    wrong = _CALL.replace("image_zoom_in_tool", "color_at_tool")
+    with RequestFailureLog.capture() as log:
+        result = await _server().verify(_verify_body(_EXPECTED, wrong))
+    assert result.reward == 0.0 and result.failure_reason == FailureCode.TOOL_NAME_MISMATCH
+    assert _recorded(log) == []
+
+
+@pytest.mark.asyncio
+async def test_verify_correct_call_scores_one_and_records_nothing():
+    with RequestFailureLog.capture() as log:
+        result = await _server().verify(_verify_body(_EXPECTED, _CALL))
+    assert result.reward == 1.0 and result.mask_sample is False
+    assert _recorded(log) == []
