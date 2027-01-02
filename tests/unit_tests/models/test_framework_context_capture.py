@@ -151,6 +151,33 @@ def _chat_tool_turn(content):
     }
 
 
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+@pytest.mark.parametrize("tool_turn", [True, False])
+async def test_source_history_chains_an_echo_with_an_empty_reasoning_field(ledger, field, tool_turn):
+    # OpenCode with interleaved reasoning echoes the served message unchanged plus an empty field.
+    if tool_turn:
+        served = _chat_tool_turn("<think>Use the fixture. </think>")
+        follow_up = {"role": "tool", "tool_call_id": "call-1", "content": "result"}
+    else:
+        served = {"role": "assistant", "content": "<think>Use the fixture. </think>Done."}
+        follow_up = {"role": "user", "content": "Go on."}
+    _, first = await _serve(ledger, "first", _CHAT_PROMPT, served_message=served)
+    assert first.mode == "text"
+    echo = {**deepcopy(served), field: ""}
+    history = _CHAT_PROMPT + [echo, follow_up]
+    wire_history = deepcopy(history)
+    context, second = await _serve(ledger, "second", history, served_message=served, splice=True)
+    assert context.request_items == wire_history == history
+    assert second.mode == "candidate" and second.parent_call_id == "first"
+    assert second.root_reason is None
+    assert context.committed
+    # A changed reasoning field is still a different source.
+    edited = _CHAT_PROMPT + [{**deepcopy(served), field: "Edited."}, follow_up]
+    _, third = await _serve(ledger, "third", edited, served_message=served)
+    assert third.mode == "text" and third.parent_call_id is None
+    assert third.root_reason == "no_prefix_match"
+
+
 @pytest.mark.parametrize("mode", ["fingerprint", "source_history"])
 @pytest.mark.parametrize(
     "change",
@@ -542,6 +569,26 @@ def test_empty_chat_tool_calls_match_omission_without_mutating_source(tool_calls
     assert replay_context([message]) == replay_context([echoed])
     assert summarize_replay(replay_context([message])) == summarize_replay(replay_context([echoed]))
     assert "tool_calls" in echoed and echoed["tool_calls"] == tool_calls
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+@pytest.mark.parametrize("value", [None, ""])
+def test_empty_chat_reasoning_field_matches_omission_without_mutating_source(field, value):
+    message = {"role": "assistant", "content": "<think>plan</think>answer"}
+    echoed = {**message, field: value}
+    assert replay_context([message]) == replay_context([echoed])
+    assert summarize_replay(replay_context([message])) == summarize_replay(replay_context([echoed]))
+    assert echoed[field] == value
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+@pytest.mark.parametrize("role", ["user", "tool"])
+def test_nonempty_or_non_assistant_reasoning_fields_remain_distinct(field, role):
+    message = {"role": "assistant", "content": "answer"}
+    for value in ("plan", " "):
+        assert replay_context([message]) != replay_context([{**message, field: value}])
+    other = {"role": role, "content": "result"}
+    assert replay_context([other]) != replay_context([{**other, field: ""}])
 
 
 def test_nonempty_chat_tool_calls_and_nested_empty_arguments_remain_distinct():

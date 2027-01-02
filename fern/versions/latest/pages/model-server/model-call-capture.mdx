@@ -90,6 +90,9 @@ A compatible training framework can own exact-token prefix reuse and training-ro
 Set `token_id_capture.parent_resolution: source_history` to match source history and effective render
 options. Gym sends a root when they do not match or no unique parent can be identified. The default
 `fingerprint` mode continues to match assistant content against captured calls.
+The source comparison ignores item `id` and `status`, null fields, an empty `tool_calls` list, and an empty
+`reasoning_content` or `reasoning` field on an assistant message, and it compares tool-call arguments as parsed
+JSON. Edited reasoning text still gives a root.
 For a candidate parent, the inference worker verifies the converted-message boundary and any
 required null/empty tool-content equivalence before restoring exact tokens. The harness sends its chosen
 message history, including any compaction. It does not send tokens, segment IDs, or a parent header.
