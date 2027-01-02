@@ -86,6 +86,26 @@ class SandboxFailureDetails(BaseModel):
     provider: str | None = Field(default=None, max_length=256)
     provider_status_reason: str | None = Field(default=None, max_length=2000)
     exit_code: int | None = None
+    # What the provider last said about a lost sandbox, and that state's age when the failure was recorded.
+    # ``provider_state_error`` says why the latest state request got no answer: with a state beside it, the provider
+    # answered first and went silent later. ``container_exit_code`` is the sandbox container's, not a command's.
+    provider_state: str | None = Field(default=None, max_length=256)
+    provider_state_age_s: int | None = Field(default=None, ge=0)
+    provider_state_error: str | None = Field(default=None, max_length=256)
+    provider_status_message: str | None = Field(default=None, max_length=2000)
+    container_exit_code: int | None = None
+    # The command of the failed exec and the time since that exec began. A command can carry secrets and task
+    # content, so neither its text nor a hash of it, which confirms a guess, is saved: only its length and, when the
+    # first word is a plain name or path, the program name.
+    command_program: str | None = Field(default=None, max_length=32)
+    command_chars: int | None = Field(default=None, ge=0)
+    command_elapsed_s: int | None = Field(default=None, ge=0)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_evidence(self, handler: SerializerFunctionWrapHandler):
+        # A Gym version without the later fields rejects them, so only an event that has one carries it.
+        always = ("sandbox_id", "execution_id", "provider", "provider_status_reason", "exit_code")
+        return {key: value for key, value in handler(self).items() if value is not None or key in always}
 
 
 class ModelFailureDetails(BaseModel):
