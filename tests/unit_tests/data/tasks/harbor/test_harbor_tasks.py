@@ -72,6 +72,13 @@ from nemo_gym.data.tasks.harbor.task import discover_tasks, load_task, task_dige
 from tests.unit_tests.data.tasks.harbor.harbor_registry_fakes import IMAGE_PATH, FakeRegistryClient
 
 
+@pytest.fixture(autouse=True)
+def _skip_the_sandbox_block_check(monkeypatch):
+    """These tests drive task-folder runs without a sandbox provider to check later steps; the check that refuses
+    such a run is covered in tests/unit_tests/cli/test_cli_eval.py."""
+    monkeypatch.setattr("nemo_gym.cli.eval._require_sandbox_block", lambda args: None)
+
+
 HELLO_TOML = """
 schema_version = "1.4"
 
