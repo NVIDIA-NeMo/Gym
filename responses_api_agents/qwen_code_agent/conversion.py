@@ -36,7 +36,7 @@ def parse_stream(stdout: str) -> tuple[list[Any], dict[str, Any] | None]:
     """
     items: list[Any] = []
     result = None
-    for line in stdout.splitlines():
+    for line in stdout.split("\n"):
         try:
             event = json.loads(line)
         except (ValueError, RecursionError):
@@ -118,7 +118,7 @@ def summarize_subagents(sessions_archive: bytes) -> dict[str, int]:
                 # depth is 0 for a top-level subagent; report levels.
                 stats["qwen_subagent_max_depth"] = max(stats["qwen_subagent_max_depth"], meta.get("depth", 0) + 1)
             elif name.endswith(".jsonl"):
-                for line in data.splitlines():
+                for line in data.split("\n"):
                     # A child killed mid-write leaves a partial last line; skip unparseable lines.
                     usage = (_json_dict(line) or {}).get("usageMetadata") or {}
                     stats["qwen_subagent_input_tokens"] += usage.get("promptTokenCount", 0)

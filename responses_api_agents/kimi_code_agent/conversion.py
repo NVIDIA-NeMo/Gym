@@ -64,7 +64,7 @@ def parse_stream_json(stdout: str) -> list[Any]:
     """
     converter = ChatCompletionsConverter(return_token_id_information=False)
     output = []
-    for message in map(_json_or_none, stdout.splitlines()):
+    for message in map(_json_or_none, stdout.split("\n")):
         if not isinstance(message, dict):
             continue
         if message.get("role") == "assistant":
@@ -88,7 +88,7 @@ def parse_session(session_dir: Path) -> tuple[NeMoGymResponseUsage | None, list[
     """
     usages, subagents, missing = [], {}, False
     for wire in sorted(session_dir.glob("agents/*/wire.jsonl")):
-        for event in map(_json_or_none, wire.read_text(errors="replace").splitlines()):
+        for event in map(_json_or_none, wire.read_text(errors="replace").split("\n")):
             if not isinstance(event, dict):
                 continue
             kind = event.get("type")
@@ -149,7 +149,7 @@ def max_concurrency(subagents: list[dict[str, Any]]) -> int:
 
 def stream_session_id(stdout: str) -> str | None:
     """The session id Kimi prints in print mode; agents can start other kimi processes, so only this one counts."""
-    for message in map(_json_or_none, stdout.splitlines()):
+    for message in map(_json_or_none, stdout.split("\n")):
         if isinstance(message, dict) and message.get("session_id"):
             return message["session_id"]
     return None
