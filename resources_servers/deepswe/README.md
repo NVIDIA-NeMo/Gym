@@ -63,6 +63,22 @@ Then run all 113 oracle patches from another terminal:
 python resources_servers/deepswe/validate_golden.py +concurrency=113
 ```
 
+## Run Hermes rollouts
+
+`benchmarks/deepswe/hermes.yaml` gives Hermes the same three-hour agent budget, episode bound and verifier as
+OpenCode. The agent server stages the [Hermes runtime](../../responses_api_agents/hermes_agent/README.md) in the
+task sandbox, so the sandbox needs no network access for installation. The preset raises the shipped 30-turn
+limit to 1000 model calls. To use the same limit with OpenCode, set `opencode_config.agent.build.steps: 1000`.
+Hermes gets 180 seconds per command. Set `context_length` to match the serving window if it differs from 262144.
+
+```bash
+gym env start \
+  --config benchmarks/deepswe/hermes.yaml \
+  --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
+  --config responses_api_models/vllm_model/configs/vllm_model.yaml \
+  ++use_absolute_ip=true '++absolute_ip_server_types=[responses_api_models]'
+```
+
 ## Run OpenCode rollouts
 
 `benchmarks/deepswe/opencode.yaml` runs `opencode_agent` through the `single_agent_turn` Environment Server, routed by the `deepswe` taskset.
@@ -195,16 +211,17 @@ Select a harness with its preset (`--benchmark deepswe/<harness>`), not with `--
 These harnesses are session agents, which run only where a config binds them, and the preset also sets the harness's
 runtime, budget and concurrency for DeepSWE.
 
-To run `deepswe/opencode` in the same batch as another preset, add `++environment_routing_mode=agent`, or run the
-presets separately. `deepswe/opencode` sets `environment_routing_mode: taskset`, which refuses the other presets'
-rows: they carry no taskset and reach their Environment Server through their agent. With `agent`, the OpenCode rows
-still follow their taskset route and the other rows follow their agents.
+To run `deepswe/opencode` and `deepswe/hermes` in one batch, add `++environment_routing_mode=agent`.
+OpenCode rows follow the `deepswe` taskset route. Hermes uses the same tasks under `deepswe:hermes`, so its
+flat rows reach the environment server through the Hermes agent. Run the other presets separately from OpenCode
+because they share its `deepswe` taskset name.
 
 The agent sandbox cannot download a harness runtime, so each config gets one in without network:
 
 | Config (`--benchmark`) | Runtime in the agent sandbox | What to provide |
 | --- | --- | --- |
 | `deepswe/opencode` | The OpenCode binary (`sandbox_executable_path`) | A mounted copy, or `agent_runtime_path` (above) |
+| `deepswe/hermes` | Python, Hermes and wheels uploaded by the agent server | Host access to GitHub and the package index |
 | `deepswe/openclaw` | Node and OpenClaw, uploaded by the Agent Server host (`sandbox_runtime_upload`) | Nothing; the host needs HTTPS access until its cache is warm (above) |
 | `deepswe/pi`, `deepswe/codex` | Node and the harness package (`sandbox_runtime_dir`) | `DEEPSWE_PI_RUNTIME`, `DEEPSWE_CODEX_RUNTIME` |
 
