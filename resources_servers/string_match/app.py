@@ -191,8 +191,12 @@ def _normalize_float(text: str) -> str:
         return text
 
 
+# A comma that groups digits: 1,234 or 1,00,000. The comma in the pair "1,2" separates two numbers.
+_DIGIT_GROUP_COMMA_RE = re.compile(r"(?<=\d),(?=(?:\d{2},)*\d{3}(?!\d))")
+
+
 def _normalize_numbers(text: str) -> str:
-    text = re.sub(r"(\d+),(\d+)", r"\1\2", text)
+    text = _DIGIT_GROUP_COMMA_RE.sub("", text)
     return text.replace("\\%", "%")
 
 
@@ -332,8 +336,9 @@ _MATH_UNITS_RE = re.compile(r"\^\{?\\circ\}?|\\circ|°|cm[²³]?|mm|km|m[²³]?|
 
 
 def _strip_numeric(text: str) -> str:
-    for char in "$£€%,":
+    for char in "$£€%":
         text = text.replace(char, "")
+    text = _DIGIT_GROUP_COMMA_RE.sub("", text)
     text = _MATH_UNITS_RE.sub("", _normalize_unicode_math(text))
     return text.replace("\\%", "").replace("\\$", "").strip()
 

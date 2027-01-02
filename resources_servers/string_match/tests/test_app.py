@@ -38,6 +38,13 @@ class TestApp:
             ("oven", "Oven", 1.0),
             ("oven", "  oven  ", 1.0),
             ("oven", "stove", 0.0),
+            ("1234567", "1,234,567", 1.0),
+            ("1,234.5", "1234.5", 1.0),
+            ("100000", "1,00,000", 1.0),
+            ("1,2", "1, 2", 1.0),
+            ("12", "1,2", 0.0),
+            ("1,2", "12", 0.0),
+            ("123", "1,2,3", 0.0),
         ],
     )
     def test_grade_string_match(self, gt_answer: str, pred_answer: str, expected_score: float) -> None:
