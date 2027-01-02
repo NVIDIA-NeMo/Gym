@@ -2,8 +2,8 @@
 
 Serves ClusterGym version 2 games to agents that call tools over direct HTTP.
 [`environments/clustergym`](../../environments/clustergym/README.md) pairs it with `simple_agent` and has the commands to
-run it. `pyproject.toml` pins `clustergym==0.1.0` and takes it from a local checkout named `ClusterGym`, in the folder
-that holds this repository's parent folder.
+run it. `pyproject.toml` pins `clustergym==0.1.0` to one commit of
+[ClusterGym](https://github.com/YashDThapliyal/ClusterGym).
 
 - **`/seed_session`** builds the scenario of the task's `level` (`easy`, `medium` or `hard`) and `position` (0 to 999) in
   ClusterGym's train split. Each session has its own game.

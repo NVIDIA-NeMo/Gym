@@ -558,22 +558,7 @@ wheels = [
 [[package]]
 name = "clustergym"
 version = "0.1.0"
-source = { directory = "../../../../ClusterGym" }
-
-[package.metadata]
-requires-dist = [{ name = "numpy", marker = "extra == 'learned'" }]
-provides-extras = ["learned"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "hypothesis" },
-    { name = "mypy" },
-    { name = "numpy" },
-    { name = "pytest" },
-    { name = "pytest-cov" },
-    { name = "pytest-xdist", specifier = ">=3.9.0" },
-    { name = "ruff" },
-]
+source = { git = "https://github.com/YashDThapliyal/ClusterGym.git?rev=b1156935324806ad1f9a3b74d7f430ee88b56e91#b1156935324806ad1f9a3b74d7f430ee88b56e91" }
 
 [[package]]
 name = "colorama"
@@ -1097,7 +1082,7 @@ telemetry = [
 
 [package.metadata]
 requires-dist = [
-    { name = "clustergym", directory = "../../../../ClusterGym" },
+    { name = "clustergym", git = "https://github.com/YashDThapliyal/ClusterGym.git?rev=b1156935324806ad1f9a3b74d7f430ee88b56e91" },
     { name = "fastapi" },
     { name = "nemo-gym", extras = ["dev"], editable = "../../" },
     { name = "nemo-gym", extras = ["telemetry"], marker = "extra == 'telemetry'", editable = "../../" },
