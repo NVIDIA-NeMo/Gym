@@ -70,7 +70,7 @@ A submission has one state, rolled up from its benchmarks: running wins, then qu
 | `SUCCEEDED` | The run finished and exited with status 0. |
 | `FAILED` | The scheduler reports a failure, the run exited non-zero, or a chain of resumed jobs stopped before the run finished. The row says which. |
 | `CANCELLED` | Cancelled in the scheduler. |
-| `UNKNOWN` | The scheduler could not be reached, or no longer remembers the job. |
+| `UNKNOWN` | The scheduler could not be reached, no longer remembers the job, or never confirmed that it queued it. The row says which. |
 
 The state comes from two places. The scheduler says what happened to the job. The job also writes files into its directory, and they win over the scheduler for a job that has finished: a chain that stopped early (`.gym_chain_incomplete`, which holds the reason shown) makes it `FAILED`, and the exit code of the run (`eval.exit`) decides success or failure. That is how a result survives the scheduler forgetting the job. A `CANCELLED` job is never overridden by a file left by an earlier attempt.
 
@@ -123,6 +123,8 @@ ruler: cancel requested; still RUNNING (the scheduler can take a moment to repor
 ```
 
 `--all` stops every live benchmark of the submission. Cancelling a whole submission by accident costs more than typing its id, so it lists the live jobs and asks you to type the submission's id. `--confirm ID` supplies it for scripts; there is no `--yes`. Without a terminal and without `--confirm` it fails and cancels nothing, and a wrong id cancels nothing. A benchmark the scheduler refuses to stop (another user's job, say) is reported on its own, the others still proceed, and the exit code is 1.
+
+`cancel` also exits with 1 when Slurm never confirmed the job and has nothing queued or running for it, because nothing was stopped and the job may still appear. Check its status again.
 
 ## Read a log
 

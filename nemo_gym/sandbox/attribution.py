@@ -12,10 +12,10 @@ then (for ``user`` only) the OS login name and (for ``workload``) the server
 instance's config path. Fields that cannot be resolved are omitted rather than
 guessed.
 
-``run`` identifies one launch of the creating process so a run's sandboxes can
-be listed or garbage-collected exactly, even when the same user runs the same
-workload twice. It resolves from explicit configuration, then ``NEMO_GYM_RUN_ID``,
-then a per-process generated id.
+``run`` groups sandboxes for listing and cleanup. Processes in a Slurm job
+share the job ID unless the caller selects a more specific run ID. The lookup
+uses explicit configuration, then ``NEMO_GYM_RUN_ID``, then ``SLURM_JOB_ID``,
+then an ID generated per process.
 """
 
 import getpass
@@ -42,7 +42,7 @@ USER_ENV_VARS = ("NEMO_GYM_USER", "SLURM_JOB_USER")
 # here to keep this module dependency-free) and names the server instance,
 # which is the best automatic description of the workload.
 WORKLOAD_ENV_VARS = ("NEMO_GYM_WORKLOAD", "SLURM_JOB_NAME", "NEMO_GYM_CONFIG_PATH")
-RUN_ENV_VARS = ("NEMO_GYM_RUN_ID",)
+RUN_ENV_VARS = ("NEMO_GYM_RUN_ID", "SLURM_JOB_ID")
 
 # Container images default to running as root, so a "root" login attributes the
 # image, not a person. Treat it as unresolved instead of emitting a false identity.
@@ -120,12 +120,10 @@ def resolve_attribution(
 
 def resolve_run_id(run: str | None = None, environ: Mapping[str, str] | None = None) -> str:
     """Resolve the ``run`` attribution id: explicit value, then ``NEMO_GYM_RUN_ID``,
-    then an id generated once per process.
+    then ``SLURM_JOB_ID``, then an id generated once per process.
 
-    Unlike :func:`resolve_attribution` fields, ``run`` is always resolvable. It scopes
-    sandboxes to one launch of the creating process, so an interrupted run's sandboxes
-    can be listed and cleaned up exactly (``team`` / ``user`` / ``workload`` cannot
-    distinguish two runs of the same workload by the same user).
+    Unlike :func:`resolve_attribution` fields, ``run`` is always resolvable.
+    Set a distinct value for independent runs sharing one Slurm job.
     """
     global _process_run_id
     resolved = (run or "").strip() or _first_env(os.environ if environ is None else environ, RUN_ENV_VARS)
@@ -187,10 +185,9 @@ class AttributionConfig:
     environment variables first, then Slurm job env vars (``SLURM_JOB_ACCOUNT`` /
     ``SLURM_JOB_USER`` / ``SLURM_JOB_NAME``), then the OS login name for ``user`` (``root`` is
     ignored) and the gym CLI's ``NEMO_GYM_CONFIG_PATH`` server instance name for ``workload``.
-    Fields that cannot be resolved are omitted. ``run`` scopes sandboxes to one launch of the
-    creating process (``NEMO_GYM_RUN_ID``, else generated per process and logged) so a run's
-    sandboxes can be listed and cleaned up exactly. Explicit ``SandboxSpec.metadata`` keys
-    always take precedence over attribution keys.
+    Fields that cannot be resolved are omitted. For run-scoped cleanup, ``run`` defaults to
+    ``NEMO_GYM_RUN_ID``, then ``SLURM_JOB_ID``, then a generated process ID.
+    Explicit ``SandboxSpec.metadata`` keys always take precedence over attribution keys.
     """
 
     enabled: bool = True

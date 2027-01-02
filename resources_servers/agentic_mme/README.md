@@ -56,7 +56,8 @@ reasoning blocks are excluded.
 
 With the Agentic-MME agent, the result includes tool_trace, counts, overthink and process_scores_available=false,
 on /run and under an agent session alike. The agent reports the trace in response.metrics, which the model never
-sees, and verify moves it into the result.
+sees, and verify copies it into the result. The response itself is returned as it came, so that an answer whose judge
+failed can be judged again and settled.
 Overthink counts successful observable interactions relative to reference_tool_calls;
 failed requests are counted separately. It never changes the reward.
 Full S/V, V-tool and V-true checkpoint judging and published-score reproduction

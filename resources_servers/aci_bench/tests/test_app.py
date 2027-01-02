@@ -280,7 +280,8 @@ async def test_judges_are_asked_in_order_with_the_reference_sampling():
         params = call.kwargs["json"]
         assert call.kwargs["url_path"] == "/v1/chat/completions"
         assert call.kwargs["response_model"] is NeMoGymChatCompletion
-        assert (params.temperature, params.max_tokens) == (0.0, 4096)
+        assert call.kwargs["timeout"].total == 600
+        assert (params.temperature, params.max_tokens) == (0.0, 16384)
         assert [message["role"] for message in params.messages] == ["user"]
     # The shared template in the config is copied for each call, not filled in place.
     assert server.config.judge_chat_completion_params.messages == []
@@ -667,7 +668,8 @@ def test_shipped_config_declares_the_reference_jury_settings():
     config = yaml.safe_load((SERVER_DIR / "configs" / "aci_bench.yaml").read_text())
     settings = config["aci_bench_resources_server"]["resources_servers"]["aci_bench"]
     assert [judge["name"] for judge in settings["judges"]] == list(JUDGE_NAMES)
-    assert settings["judge_chat_completion_params"] == {"messages": [], "temperature": 0.0, "max_tokens": 4096}
+    assert settings["judge_chat_completion_params"] == {"messages": [], "temperature": 0.0, "max_tokens": 16384}
+    assert settings["judge_timeout_seconds"] == 600
     make_server(
         **{key: settings[key] for key in ("judges", "judge_chat_completion_params", "judge_max_attempts")},
         judge_timeout_seconds=settings["judge_timeout_seconds"],

@@ -14,9 +14,10 @@
 # limitations under the License.
 """Post-run exports of a submitted benchmark: which ones apply, with what settings, and whether they are valid."""
 
+import json
 from copy import deepcopy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from nemo_gym.artifacts.exporter_registry import RUN_EXPORTER_CONFIGS
 from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME, EXPORT_RESULT_SUFFIX, EXPORTS_DIRNAME
@@ -25,6 +26,7 @@ from nemo_gym.orchestration.jobs import ROLLOUTS_FILENAME
 
 if TYPE_CHECKING:
     from nemo_gym.orchestration.api import SubmitConfig
+    from nemo_gym.orchestration.executors.connection import Connection
 
 
 # Set per benchmark by the orchestrator, so a submit config may not set them.
@@ -51,6 +53,9 @@ def effective_exports(config: "SubmitConfig", benchmark_name: str) -> dict[str, 
     `job.export` gives every benchmark a default; a benchmark's own `export` override it setting by setting,
     and `null` for an exporter drops it for that benchmark. A benchmark that runs a `command` has no rollouts
     file for an exporter to read, so it takes none of the job-level defaults.
+
+    `atif` comes first, because it writes into the benchmark's directory, which `evalrdl` uploads. The rest keep the
+    order they were configured in.
     """
     benchmark = config.driver.benchmarks[benchmark_name]
     if benchmark.command is not None:
@@ -63,7 +68,25 @@ def effective_exports(config: "SubmitConfig", benchmark_name: str) -> dict[str, 
             effective.pop(name, None)
         else:
             effective[name] = _merge(effective.get(name, {}), settings)
-    return effective
+    return dict(sorted(effective.items(), key=lambda export: export[0] != "atif"))
+
+
+def pending_exports(conn: "Connection", job_dir: Path, names: list[str]) -> dict[str, Literal["pending", "failed"]]:
+    """Read the post-run result files together, matching the export step's terminal states."""
+    from nemo_gym.orchestration.executors.slurm_status import parse_read_files_output, render_read_files_script
+
+    paths = [job_dir / EXPORTS_DIRNAME / f"{name}{EXPORT_RESULT_SUFFIX}" for name in names]
+    files = parse_read_files_output(conn.run(render_read_files_script(paths)), paths)
+    pending: dict[str, Literal["pending", "failed"]] = {}
+    for name, path in zip(names, paths, strict=True):
+        try:
+            result = json.loads(files[path] or "null")
+        except ValueError:
+            result = None
+        state = result.get("state") if isinstance(result, dict) else None
+        if state not in ("succeeded", "skipped"):
+            pending[name] = "failed" if state == "failed" else "pending"
+    return pending
 
 
 def export_run_settings(
@@ -84,6 +107,7 @@ def export_run_settings(
         full.setdefault("wandb_name", run_name)
     elif name == "atif":
         submission = gym_job_id.removeprefix(_GYM_JOB_ID_PREFIX)
+        full.setdefault("agent_version", "auto")
         full.setdefault("session_id", f"gym-submit-{benchmark_name}-{submission}")
         full.setdefault("output_dirpath", str(bench_dir / EXPORTS_DIRNAME / name))
     elif name == "evalrdl":

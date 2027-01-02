@@ -1846,6 +1846,17 @@ def operator_verdict(
     delivery = _delivery_action(
         decision, gate_task.get("mlflow_delivery") or {}, gate_task.get("mlflow_export_due") is True
     )
+    unfinished = [
+        result for result in gate_task.get("exports") or [] if result["state"] not in ("succeeded", "skipped")
+    ]
+    if unfinished:
+        states = "exports: " + ", ".join(f"{result['exporter']} {result['state']}" for result in unfinished)
+        names = ", ".join(result["exporter"] for result in unfinished)
+        action = f"retry {names} exports with {_command(decision)}"
+        if delivery:
+            states = f"{delivery[0]}; {states}"
+            action = f"{delivery[1]}; {action}"
+        delivery = states, action
     if status == "UNVERIFIED":
         cause = gate_task.get("unverified_cause")
         export = f"; {delivery[1]}" if delivery else ""
@@ -1912,11 +1923,11 @@ def operator_verdict(
     reason = (
         f"{gate_task.get('scored_samples', 0)} of {expected} rollouts scored"
         + (f", {omitted} omitted by an accepted stage" if omitted else "")
-        + ", run health PASS, nothing to recover"
+        + ", run health PASS"
     )
     if delivery:
         return _verdict("accept", f"{reason}; {delivery[0]}", delivery[1])
-    return _verdict("accept", reason, "none")
+    return _verdict("accept", f"{reason}, nothing to recover", "none")
 
 
 def _delivery_action(
@@ -2092,8 +2103,15 @@ def _stop_verdict(decision: RecoveryDecision, expected: int, open_text: str) -> 
 
 def with_operator_verdict(outcome: RecoveryOutcome) -> RecoveryOutcome:
     """The outcome with ``operator_verdict`` set on it and, when there is a gate, inside ``gate_task``."""
-    verdict = operator_verdict(outcome.gate_task, outcome.decision, outcome.scheduler_refusal, outcome.walltime_plan)
-    gate_task = {**outcome.gate_task, "operator_verdict": verdict} if outcome.gate_task is not None else None
+    gate_task = outcome.gate_task
+    if gate_task is not None and outcome.exports:
+        gate_task = {
+            **gate_task,
+            "exports": [{"exporter": result["exporter"], "state": result["state"]} for result in outcome.exports],
+        }
+    verdict = operator_verdict(gate_task, outcome.decision, outcome.scheduler_refusal, outcome.walltime_plan)
+    if gate_task is not None:
+        gate_task = {**gate_task, "operator_verdict": verdict}
     return outcome.model_copy(update={"gate_task": gate_task, "operator_verdict": verdict})
 
 

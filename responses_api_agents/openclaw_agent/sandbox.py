@@ -8,6 +8,7 @@ import logging
 import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 from time import monotonic
 from uuid import uuid4
@@ -19,6 +20,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     SandboxCommand,
     SandboxSession,
+    SimpleResponsesAPIAgent,
     is_harness_termination_failure,
     shell_assignments,
 )
@@ -89,6 +91,11 @@ class OpenClawSandboxSession(AgentSessionState):
     # and the names of the skills in that directory.
     task_context: dict[str, JsonValue] = field(default_factory=dict)
     task_skills: list[str] = field(default_factory=list)
+
+    @cached_property
+    def agent_instance(self) -> str:
+        """Identify this session in both model requests and observations."""
+        return SimpleResponsesAPIAgent.session_agent_instance("openclaw", self.request.agent_session_id)
 
     async def upload_json(self, name: str, payload: JsonValue) -> None:
         """Stage adapter input using the shared text-transfer utility."""

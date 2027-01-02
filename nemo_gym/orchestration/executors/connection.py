@@ -47,6 +47,11 @@ class Connection(ABC):
         pass
 
 
+def _partial(remote: Path) -> Path:
+    """Where a file other readers use is written until it is complete."""
+    return remote.with_name(f".{remote.name}.partial")
+
+
 class LocalConnection(Connection):
     # run_with_input_held keeps the shell's stdin open until it exits (see _checked_holding_input).
     holds_input = True
@@ -70,9 +75,18 @@ class LocalConnection(Connection):
         if private:
             remote.touch(mode=0o600)
             remote.chmod(0o600)
-        remote.write_text(content, encoding="utf-8")
-        if readable:
-            remote.chmod(0o644)
+        if not readable:
+            remote.write_text(content, encoding="utf-8")
+            return
+        # A full disk must not leave a cut file in place of the one that was there.
+        partial = _partial(remote)
+        try:
+            partial.write_text(content, encoding="utf-8")
+            partial.chmod(0o644)
+            partial.replace(remote)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
 
 
 # Optional bounds on the SSH layer, read when a connection is created. Each is a positive number of seconds (the count
@@ -218,12 +232,20 @@ class SSHConnection(Connection):
         # and the two stores stop being byte-identical.
         payload = content.removesuffix("\n")
         umask = "umask 077\n" if private else ""
-        # With a chmod after it, the write's own status must stop the script: a short write would otherwise succeed.
-        stop = " || exit $?" if readable else ""
-        script = f"{umask}cat > {shlex.quote(str(remote))} <<'GYM_EOF'{stop}\n{payload}\nGYM_EOF\n"
+        target = partial = shlex.quote(str(remote))
+        stop = ""
+        if readable:
+            # Written aside and moved into place, so a full disk does not leave a cut file in place of the one that was
+            # there. With commands after it, the write's own status must stop the script.
+            partial = shlex.quote(str(_partial(remote)))
+            stop = f" || {{ rc=$?; rm -f {partial}; exit $rc; }}"
+        script = f"{umask}cat > {partial} <<'GYM_EOF'{stop}\n{payload}\nGYM_EOF\n"
         if readable:
             # The remote shell's umask may be 077; other readers of the run need this file.
-            script += f"chmod 644 {shlex.quote(str(remote))}\n"
+            script += f"chmod 644 {partial} && mv -f {partial} {target}\n"
+        # The braces make bash read the whole script before it runs any of it. Without them, a connection dropped while
+        # sending would end the heredoc early and leave a cut file in place of the one that was there.
+        script = f"{{\n{script}}}\n"
         _checked(
             ["ssh", *self._ssh_opts(), self._hostname, "bash", "-s"],
             input=script,

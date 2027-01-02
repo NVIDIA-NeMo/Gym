@@ -22,7 +22,7 @@ from responses_api_agents.mini_swe_agent import mcp_cli
 
 RUNTIME_PYTHON = os.environ.get("MINI_SWE_RUNTIME_PYTHON")
 needs_runtime = pytest.mark.skipif(
-    not RUNTIME_PYTHON, reason="set MINI_SWE_RUNTIME_PYTHON to a mini-SWE 2.4.6 runtime"
+    not RUNTIME_PYTHON, reason="set MINI_SWE_RUNTIME_PYTHON to a mini-SWE 3.1.0 runtime"
 )
 
 

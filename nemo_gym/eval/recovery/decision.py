@@ -210,6 +210,7 @@ class RecoveryOutcome(BaseModel):
     decision: "RecoveryDecision"
     ok: bool
     dispatched: str | None
+    exports: list[dict[str, Any]] | None = None
     job_id: str | None = None
     unsupported: str | None = None
     # The acceptance gate task entry (status, expected/scored samples, score, errors, warnings); None without evidence.

@@ -1,15 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import requests
 from omegaconf import OmegaConf
 
-from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
+from nemo_gym.config.global_config import (
+    GlobalConfigDictParser,
+    GlobalConfigDictParserConfig,
+    scoped_global_config_dict,
+)
 from nemo_gym.config.harness_version import agent_bundle_pin
+from nemo_gym.sandbox.providers.base import SandboxExecResult
+from nemo_gym.sandbox.testing import FakeSandboxProvider
+from nemo_gym.server_runtime.supervisor import harness_build
 from nemo_gym.server_runtime.supervisor import harness_version as versions
 from nemo_gym.utils import release_metadata
 
@@ -272,3 +280,100 @@ def test_cli_version_override_on_inherited_agent(agent, monkeypatch):
         )
     )
     assert OmegaConf.select(config, path) == "latest"
+
+
+@pytest.mark.parametrize("name, upstream", [("opencode", "anomalyco/opencode"), ("openclaw", "openclaw/openclaw")])
+def test_commit_builds_are_pinned_across_restarts_and_verified_on_reuse(tmp_path, monkeypatch, name, upstream):
+    monkeypatch.delenv("NEMO_GYM_BENCH_DIR", raising=False)
+    builds = []
+
+    def build(name, repo, commit, destination, provider):
+        builds.append((repo, commit))
+        data = f"{repo}@{commit}".encode()
+        destination.write_bytes(data)
+        return "1.2.3", hashlib.sha256(data).hexdigest()
+
+    monkeypatch.setattr(harness_build, "_build_in_sandbox", build)
+    settings = OmegaConf.create({"cache_dir": str(tmp_path)})
+    first, second = "a" * 40, "b" * 40
+    fork = "https://github.com/example/fork"
+    official = f"https://github.com/{upstream}"
+    for repo, sha in [(official, first), (fork, first), (fork, second), (fork, first)]:
+        config = OmegaConf.create({f"{name}_version": sha.upper()})
+        if repo == fork:
+            config[f"{name}_repo"] = fork + ".git"
+        with scoped_global_config_dict(settings):
+            versions.resolve_harness_version(f"{name}_agent", config)
+        assert config[f"{name}_version"] == config.harness_build.commit == sha
+        assert config[f"{name}_repo"] == config.harness_build.repo == repo
+        artifact = Path(config.harness_build.path)
+        assert artifact.is_relative_to(tmp_path / "harness_builds")
+        assert artifact.read_bytes() == f"{repo}@{sha}".encode()
+        assert config.harness_build.sha256 == hashlib.sha256(artifact.read_bytes()).hexdigest()
+    assert builds == [(official, first), (fork, first), (fork, second)]
+    artifact.write_bytes(f"{fork}@{second}".encode())
+    with scoped_global_config_dict(settings), pytest.raises(ValueError, match="digest"):
+        versions.resolve_harness_version(f"{name}_agent", config)
+
+
+def test_submitted_job_reuses_the_same_build_after_the_checkout_changes(tmp_path: Path, monkeypatch) -> None:
+    bench_dir = tmp_path / "job" / "benchmark"
+    monkeypatch.setenv("NEMO_GYM_BENCH_DIR", str(bench_dir))
+
+    def build(name, repo, commit, destination, provider):
+        destination.write_bytes(b"first build")
+        return "1.2.3", hashlib.sha256(destination.read_bytes()).hexdigest()
+
+    monkeypatch.setattr(harness_build, "_build_in_sandbox", build)
+    pin = {"opencode_repo": "https://github.com/example/fork", "opencode_version": "a" * 40}
+    initial = OmegaConf.create(pin)
+    with scoped_global_config_dict(OmegaConf.create({"cache_dir": str(tmp_path / "first" / "cache")})):
+        versions.resolve_harness_version("opencode_agent", initial)
+
+    monkeypatch.setattr(harness_build, "_build_in_sandbox", Mock(side_effect=AssertionError("unexpected rebuild")))
+    resumed = OmegaConf.create(pin)
+    with scoped_global_config_dict(OmegaConf.create({"cache_dir": str(tmp_path / "next" / "cache")})):
+        versions.resolve_harness_version("opencode_agent", resumed)
+    assert resumed.harness_build.sha256 == initial.harness_build.sha256
+    artifact = Path(resumed.harness_build.path)
+    assert artifact.is_relative_to(bench_dir / "harness_builds")
+    assert artifact.read_bytes() == b"first build"
+
+
+@pytest.mark.parametrize(
+    "repo, revision",
+    [
+        ("https://github.com/example/fork", "latest"),
+        ("https://token@github.com/example/fork", "a" * 40),
+        ("https://github.com/../fork", "a" * 40),
+        ("file:///local/repo", "a" * 40),
+        (None, "abc123"),
+        (None, "1" * 41),
+    ],
+)
+def test_invalid_source_never_falls_back_to_a_release(repo, revision):
+    config = OmegaConf.create({"opencode_version": revision, "opencode_repo": repo})
+    with pytest.raises(ValueError, match="opencode_repo"):
+        versions.resolve_harness_version("opencode_agent", config)
+
+
+@pytest.mark.parametrize("provider", ["sandbox", "harness_build_sandbox"])
+async def test_failed_build_does_not_publish_a_package(tmp_path, monkeypatch, provider):
+    settings = OmegaConf.create({"openclaw_version": "a" * 40})
+    config = OmegaConf.create({"cache_dir": str(tmp_path), provider: {"docker": {}}})
+    # serve_benchmark can start the supervisor inside a running event loop. Keep both sandbox wrappers.
+    builder = FakeSandboxProvider()
+    builder.create = AsyncMock(wraps=builder.create)
+    builder.exec = AsyncMock(
+        side_effect=[
+            SandboxExecResult(stdout="", stderr="remote: not our ref", return_code=128),
+            SandboxExecResult(stdout="", stderr="", return_code=0),
+        ]
+    )
+    monkeypatch.setattr("nemo_gym.sandbox.api.create_provider", lambda _: builder)
+    with scoped_global_config_dict(config), pytest.raises(ValueError, match="not our ref"):
+        versions.resolve_harness_version("openclaw_agent", settings)
+    assert builder.create.await_args.args[0].resources.memory_mib == 16 * 1024
+    assert len(builder.closed) == 1
+    assert "harness_build" not in settings
+    assert not list(tmp_path.rglob("openclaw.tgz"))

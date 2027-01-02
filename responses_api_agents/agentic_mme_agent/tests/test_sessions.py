@@ -39,7 +39,12 @@ from nemo_gym.core import (
     SdkErrorDetails,
 )
 from nemo_gym.rollouts import RolloutCollectionConfig, RolloutCollectionHelper
-from resources_servers.agentic_mme.app import AgenticMMEConfig, AgenticMMEServer, AgenticMMEVerifyRequest
+from resources_servers.agentic_mme.app import (
+    TOOL_TRACE_METRICS_KEY,
+    AgenticMMEConfig,
+    AgenticMMEServer,
+    AgenticMMEVerifyRequest,
+)
 from resources_servers.agentic_mme.tests.test_app import no_session, response
 from resources_servers.agentic_mme.tests.test_opencode_recipes import load
 from responses_api_agents.agentic_mme_agent.app import AgenticMMEAgent, AgenticMMEAgentConfig
@@ -481,10 +486,10 @@ async def test_a_collected_session_rollout_keeps_the_tool_trace_and_its_counts(m
     assert (row["tool_call_count"], row["successful_tool_calls"], row["tool_error_count"]) == (3, 2, 1)
     # Two successful calls against a reference of none.
     assert row["overthink"] == 2.0 and row["process_scores_available"] is False
-    # The model saw only the search context, and the row stores the trace once.
+    # The model saw only the search context, and verify returned the response with its trace.
     assert "provider-only answer" not in json.dumps(model_inputs)
     assert json.loads(model_inputs[1][-1]["output"]) == {"ok": True, "tool": "google_search", "context": "1. Red"}
-    assert row["response"].get("metrics") is None
+    assert row["response"]["metrics"] == {TOOL_TRACE_METRICS_KEY: row["tool_trace"]}
 
 
 @pytest.mark.asyncio
@@ -514,4 +519,4 @@ async def test_a_collected_context_limit_ending_scores_zero_with_its_cause(monke
     assert row["reward"] == 0.0 and row["evaluation_completed"] is True and not row.get("mask_sample")
     assert row["failure_reason"] == "policy_error" and "context_length_exceeded" in row["policy_error"]
     assert row["tool_call_count"] == 1 and [event["tool_name"] for event in row["tool_trace"]] == ["crop"]
-    assert row["response"].get("metrics") is None
+    assert row["response"]["metrics"] == {TOOL_TRACE_METRICS_KEY: row["tool_trace"]}
