@@ -771,8 +771,7 @@ def validate_instruction(
             upper_count = sum(1 for ch in response if ch.isupper())
 
             if lower_count == 0 and upper_count == 0:
-                print("Validation failed: No letters found in the string.")
-                return False
+                return (False, "Validation failed: No letters found in the string.")
 
             # The ratio variable will hold either a Fraction object or float('inf')
             if upper_count == 0:
@@ -833,7 +832,7 @@ def validate_instruction(
             last_word = last_word.strip("()[]{}\"'")
 
             if not last_word:
-                return False
+                return (False, "Empty last word")
 
             last_char = last_word[-1]
             valid = True
