@@ -1,0 +1,29 @@
+name: terminal_bench_science
+version: 0.1.0
+kind: benchmark
+description: The pinned 70-task Terminal-Bench-Science v0.1 dataset in its Harbor
+  task folders, run through the Harbor environment server with separate no-network
+  official verification. Three Compose tasks are unsupported on this route and must
+  be excluded (--exclude-tasks), and two tasks whose working directory is / are refused
+  at seed. terminal_bench_science/all_tasks covers every task and is scored separately.
+maintainers:
+- gwarmstrong
+capabilities:
+- coding
+- coding/scientific_coding
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+- tool_and_computer_use/env_feedback_interpretation
+- planning_and_autonomy
+- planning_and_autonomy/long_horizon_execution
+- knowledge
+- knowledge/expert_knowledge
+domains:
+- computer_science
+licensing: Apache-2.0
+requirements:
+  gpu: false
+  network: public
+primary_metric: mean/reward
+data_access: public
+intended_use: evaluation

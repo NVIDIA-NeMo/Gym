@@ -1,0 +1,499 @@
+{
+  "dataset_digest": "47de89d5fc0bb12fe824f852c7055c6945b10c124dac9abe9b619cb937678c21",
+  "schema_version": 1,
+  "source": "harbor:terminal-bench-science/terminal-bench-science@sha256:91531bf50016a7c64f6cc60794a17c64c6b2c14858a8ae0de39ca16f2abd611a",
+  "tasks": [
+    {
+      "digest": "e5850577fee2afb7ccc7acf7f3a415f8c19f05666ed8223c95b9d6c37def4979",
+      "executable_files": [],
+      "folder": "3x2pt-inference",
+      "folder_digest": "ac4d76da52625a15fe2be39620e45b1cf14857abab69bd70150c208b52ec16e9",
+      "task_id": "terminal-bench-science/3x2pt-inference"
+    },
+    {
+      "digest": "984f9675eb1ccc46bb23a4f7dcf83cd45db316e7e48f5857a04c5560f387cf1d",
+      "executable_files": [],
+      "folder": "ambient-rna-correction",
+      "folder_digest": "e1840cb89f6213c61b1ac74884ed382194f8b0b05b5d0768ff4e7620763331cd",
+      "task_id": "terminal-bench-science/ambient-rna-correction"
+    },
+    {
+      "digest": "8e7123b828e24336d144e19965d03948e421ad5b9416838f6503ff999b102a20",
+      "executable_files": [],
+      "folder": "amr-poisson-optimize",
+      "folder_digest": "fd1639a9333784522961ee9efc18bb2b6f0e7f0830e3d131780b036d2848c2e1",
+      "task_id": "terminal-bench-science/amr-poisson-optimize"
+    },
+    {
+      "digest": "4c07805990f61feaad290daae6a9e1111911822f969a07d49f16cdea124b3c1c",
+      "executable_files": [],
+      "folder": "animal-reid",
+      "folder_digest": "1804428d3dcc07ada7ce08bed7c2bfe921b6516a97488168a05824a2fd7eb2ee",
+      "task_id": "terminal-bench-science/animal-reid"
+    },
+    {
+      "digest": "75cce2bb18e6ebadc6768a881c6c3bc699c50a66143f3a2dbd7ab3d876794006",
+      "executable_files": [],
+      "folder": "ankle-mri-findings",
+      "folder_digest": "7bd51ef29342811693043f200babc9f09c8ff2b6faa3b4c7688ca2d535d3e176",
+      "task_id": "terminal-bench-science/ankle-mri-findings"
+    },
+    {
+      "digest": "bedfd833ce07668729c1589d6a58a66de64758feaf3f0ab2ef2d5d005af31b92",
+      "executable_files": [],
+      "folder": "baseline-free-localization",
+      "folder_digest": "f35349bcb083094b096a2400d9e98e55690b35f26e2b395796364ad109e91d57",
+      "task_id": "terminal-bench-science/baseline-free-localization"
+    },
+    {
+      "digest": "c541084ec404eb3f31444d0787b0e175f438ff5f6cb2c97d98e2fb6f368dded0",
+      "executable_files": [],
+      "folder": "betalactam-multimodal-transfer",
+      "folder_digest": "fbc19b1d725da785ebfe798eea113654b6f252819727b1aceb54a30f00a0b228",
+      "task_id": "terminal-bench-science/betalactam-multimodal-transfer"
+    },
+    {
+      "digest": "47c78b0c6b0bea7d9368a24203c2c5c8ca315a541b5f0c18ef689e91665c32c3",
+      "executable_files": [],
+      "folder": "cell-lineage-reconstruction",
+      "folder_digest": "1776c430c243a6be3877e3a57688af327727c9795da07efb965b5d6961f620fa",
+      "task_id": "terminal-bench-science/cell-lineage-reconstruction"
+    },
+    {
+      "digest": "7a85d6882cbd83fc37eef999db6d12c93f47d493bb7780cfd23ebc1f4d426951",
+      "executable_files": [],
+      "folder": "certified-sparse-regression",
+      "folder_digest": "719c1b13dfb99a043ea21c9eec60d83daefdb2781b642b7dea93616d99665886",
+      "task_id": "terminal-bench-science/certified-sparse-regression"
+    },
+    {
+      "digest": "b81ed2d9d8a140e64cc58cd5d1bfaf6b2c2e390459bf545d8f75b0dee7724f0c",
+      "executable_files": [],
+      "folder": "cilia-segmentation",
+      "folder_digest": "d61b3c0f6df6596fef2596edcb7883948a03740c5d9d4ea81b3c4de74613e5cc",
+      "task_id": "terminal-bench-science/cilia-segmentation"
+    },
+    {
+      "digest": "b08c4fec55d24a678d43f7ae50b9a3982cfd97ed4ac9bfbbddf765c9ff0c1a38",
+      "executable_files": [],
+      "folder": "clinical-metadata-recovery",
+      "folder_digest": "5ba8f9cb6fb5da7afa90e83b7a34917de4baedb07fdeaec016fed27e48d551e8",
+      "task_id": "terminal-bench-science/clinical-metadata-recovery"
+    },
+    {
+      "digest": "9344a9ed6b35b82f3c714964b1fac5f21294714fd8818aeeea4c33c72f2ffac0",
+      "executable_files": [],
+      "folder": "cmb-cross-inference",
+      "folder_digest": "855f6ef3034aa3900525329516be1733e06e0363bb51796d26d326a2ce2cd4d0",
+      "task_id": "terminal-bench-science/cmb-cross-inference"
+    },
+    {
+      "digest": "4c67d0d0cfe9b2e3c1d34afc12ebcb571a21624cce03146cc1ea78a800aabed6",
+      "executable_files": [],
+      "folder": "dapi-he-alignment",
+      "folder_digest": "a4291c3f09b0fc2a1c8713129d3afd1b46929482f6c03df630c25814b53b755e",
+      "task_id": "terminal-bench-science/dapi-he-alignment"
+    },
+    {
+      "digest": "1970636c1bb95ec21df9f0af3576f18115bd88595f5d25f81c25bb6d935ce188",
+      "executable_files": [],
+      "folder": "diag-chipseq",
+      "folder_digest": "437bfacaebda9ce9905d54bdfe7247aec9649038206512c64547021f42e3950b",
+      "task_id": "terminal-bench-science/diag-chipseq"
+    },
+    {
+      "digest": "63823d7d3a0471ef5bead03dc4cc7894eee1a3e249df1671d21c073225cd219e",
+      "executable_files": [],
+      "folder": "dna-storage-codec",
+      "folder_digest": "bde6852289db3f5474aedc96c54aca201d11be6c61f4fef019998b2b689e65ac",
+      "task_id": "terminal-bench-science/dna-storage-codec"
+    },
+    {
+      "digest": "b0f65147d59ada0979c2387d03a74f703227b1658e24c50d4e0ef84082213d76",
+      "executable_files": [],
+      "folder": "duan-thesis",
+      "folder_digest": "332e73bb5d534bfd698d4f0772dde3719bf60309f4062ebe90441f3e6e7b36a7",
+      "task_id": "terminal-bench-science/duan-thesis"
+    },
+    {
+      "digest": "62919ff6f10ef1a79277a8ce6b7eeee8a70b6be835394b03336488a676b1ec60",
+      "executable_files": [],
+      "folder": "eeg-erp-recovery",
+      "folder_digest": "491561942081ad3c9e4769bca4e98a2eaafcb5fa7a8809ea2064c7570505dc58",
+      "task_id": "terminal-bench-science/eeg-erp-recovery"
+    },
+    {
+      "digest": "4a5090a8af19d3c2062c7eaa1bd1e1db70f855810515e2c9deda458ac4267bfa",
+      "executable_files": [],
+      "folder": "energy-routing",
+      "folder_digest": "3a72c6a2427fa952eb51cdd44a03ed8becb35f692d7dac1e2da9a449723c7ced",
+      "task_id": "terminal-bench-science/energy-routing"
+    },
+    {
+      "digest": "bfeb3a206231967f0b43b76642a2427708752bdff45873c3c53921e4e5554146",
+      "executable_files": [],
+      "folder": "finite-free-stam",
+      "folder_digest": "27880ab19d400debb58ba3f2959e294450f69ad92ee69c5724b78168c18bdc2f",
+      "task_id": "terminal-bench-science/finite-free-stam"
+    },
+    {
+      "digest": "7d9d680da37196f9debb1701efa80afc98e5954186df0db29efab9a21a9ff6c0",
+      "executable_files": [],
+      "folder": "foraging-cognitive-model",
+      "folder_digest": "2a1abd12a6bb69c17f5af312b88f3029de3fcd9ba366808d1335a15ba458cef1",
+      "task_id": "terminal-bench-science/foraging-cognitive-model"
+    },
+    {
+      "digest": "f72063cd195ed10277e4389a3630eff5b24dc5cb897cde6628b51e4e8bc99fcc",
+      "executable_files": [],
+      "folder": "frustrated-heisenberg-nqs",
+      "folder_digest": "c3ebfdfec825351a185dfc7cd54d3e0fbee022db447a7926b4695c7214a61a49",
+      "task_id": "terminal-bench-science/frustrated-heisenberg-nqs"
+    },
+    {
+      "digest": "09311ecc12780f975c0fb7a4bac79c012a5fa6a481dffaa4e284391aa6957855",
+      "executable_files": [],
+      "folder": "gen-turan-paths",
+      "folder_digest": "cf650bffd15e1ff99f69a5ba032f55451a1e4637924717f162347ae67cfd9c60",
+      "task_id": "terminal-bench-science/gen-turan-paths"
+    },
+    {
+      "digest": "3bc41efde5e2c505ad9021a6d8af588cd18de1ceeb05b1607a8057c5337aa98a",
+      "executable_files": [],
+      "folder": "genomic-model-ranking",
+      "folder_digest": "214a7fbf37e1c99e1300856d4bcea1a56c3bd8ff298981f3c47f50998d7e17e5",
+      "task_id": "terminal-bench-science/genomic-model-ranking"
+    },
+    {
+      "digest": "b79183167945da90787870cdd1bc03654ddacad0d593e1b057831febd3fb90ae",
+      "executable_files": [],
+      "folder": "geometric-pharmacophore-alignment",
+      "folder_digest": "fa7bed4c7830b856c996f61831e5b1cc5cecbe8a0cb683a8c78866d5e1107cd2",
+      "task_id": "terminal-bench-science/geometric-pharmacophore-alignment"
+    },
+    {
+      "digest": "fadbdc451b418bf0170a410e6db3c7999ce9f79e747cffdcc8a4fff00875603e",
+      "executable_files": [],
+      "folder": "guided-wave-localization",
+      "folder_digest": "89881ce57c1db56f03c817382f84cefd7b938c46e593b90a50c0424a4a77d38d",
+      "task_id": "terminal-bench-science/guided-wave-localization"
+    },
+    {
+      "digest": "6c63334d8904a3f4cfa78d66eae00722bfc61d67905e7cdc965b8bf5aef6dbf8",
+      "executable_files": [],
+      "folder": "hbv-calibration-1",
+      "folder_digest": "2682710a3229c546c18fb4f0132410c2d8a8813618be05560266ff6c2e1b9eb7",
+      "task_id": "terminal-bench-science/hbv-calibration-1"
+    },
+    {
+      "digest": "99ffff95b1cafa41a3cb51d13523fd96f74395bc2300064587aecb770614717d",
+      "executable_files": [],
+      "folder": "highdim-mediation-debiasing",
+      "folder_digest": "9bdbaa358a1c2e93415a66158d4e4a92eabec8f4d48d143ff95459b01afe5f87",
+      "task_id": "terminal-bench-science/highdim-mediation-debiasing"
+    },
+    {
+      "digest": "d8875d292e3bc368a15cfec4b2cf356214b70b3ca60f2a1388825decbc91a32e",
+      "executable_files": [],
+      "folder": "hysteretic-aquifer-control",
+      "folder_digest": "681df0c3b2ada03a933ac4d2e11f07983676f87a9f26b61e416987904b880289",
+      "task_id": "terminal-bench-science/hysteretic-aquifer-control"
+    },
+    {
+      "digest": "e7374eabdd2e294a093e680f34ad59cbfb3a580135a2ee8c42a556eabedee27f",
+      "executable_files": [],
+      "folder": "inelastic-constitutive-discovery",
+      "folder_digest": "15d263523a164a8eba4247f5fc213771e6683e889a5e14da9645874d417cd55f",
+      "task_id": "terminal-bench-science/inelastic-constitutive-discovery"
+    },
+    {
+      "digest": "f743f09c1c0c5d85a19ac21c0f6cbab500991090566f0d51e828b27a71138878",
+      "executable_files": [],
+      "folder": "inverse-lithography",
+      "folder_digest": "8c4da4b5b3a00283335e83dda92584aaf9293ff773bc43f2bf95eb0e2c0f8530",
+      "task_id": "terminal-bench-science/inverse-lithography"
+    },
+    {
+      "digest": "2fb9e806f5045c014b8ab8f15a0c15788355a52aac22430a2d20998a3ca21168",
+      "executable_files": [],
+      "folder": "inverse-waveguide-shape",
+      "folder_digest": "2e798c88bc50bce23fead7e9ea6550a384a3735e0af2fe7674e704df449c8260",
+      "task_id": "terminal-bench-science/inverse-waveguide-shape"
+    },
+    {
+      "digest": "088a4d8792f3c9144bd7ca1c8c5950623b87db4713b2d56e8aab1f4db8a1949a",
+      "executable_files": [],
+      "folder": "koopman-mfg-id",
+      "folder_digest": "ba37bd6173cc7d21aff84b2124524ef2ec60cb85f5f9cef2c42e6111ad9ed18f",
+      "task_id": "terminal-bench-science/koopman-mfg-id"
+    },
+    {
+      "digest": "4e240e893b8d7f4427afcf15398373b8c509469d348a42489de2fa0c00e635dc",
+      "executable_files": [],
+      "folder": "leaky-bloch-meep",
+      "folder_digest": "a8f11e46c67ab81c62e475d016f8864585fe6f394fb7101ec7147791edbb8593",
+      "task_id": "terminal-bench-science/leaky-bloch-meep"
+    },
+    {
+      "digest": "a36fd6a90f1b0eded1b26487fe835c3b4913a5c3c97ec4aafaf1a97d46fc6b02",
+      "executable_files": [],
+      "folder": "linked-cell-suppression",
+      "folder_digest": "34d92f30b75011c93d55caced3a4a58c6f68a7bebdbb601b36cb6561ef4069c0",
+      "task_id": "terminal-bench-science/linked-cell-suppression"
+    },
+    {
+      "digest": "d0f1899f53202870883cdf1180352ebe0403f3312fb891f922355a0153d7b2dc",
+      "executable_files": [],
+      "folder": "localized-sspd-solver",
+      "folder_digest": "9b33184a3cb5951c6c10b38f3ae99c9687db46f381961ce3c257a21b960ebde9",
+      "task_id": "terminal-bench-science/localized-sspd-solver"
+    },
+    {
+      "digest": "e47286789b02710765e1a511ac2fafb85d9937e2c67ad7fc613c01b0529cf4ff",
+      "executable_files": [],
+      "folder": "longitudinal-clinical-agent",
+      "folder_digest": "e9a166b2173f7014d4f1559505397b221f94bc446eab031f94791b35e0e5f1c9",
+      "task_id": "terminal-bench-science/longitudinal-clinical-agent"
+    },
+    {
+      "digest": "1cb2676b1fd29d144d7802093ef48bbb9b7607cd081278fbcafc791e89d6fe4c",
+      "executable_files": [],
+      "folder": "masked-spherical-remap",
+      "folder_digest": "5cf09acc7262754001f2da0d7b8f16bf3d363c14915c9b5e92b707115f4a0944",
+      "task_id": "terminal-bench-science/masked-spherical-remap"
+    },
+    {
+      "digest": "9a3db02cad1c66ff8cf058ed6de21d0b437ac67ef28aacec02afe6865e2a583c",
+      "executable_files": [],
+      "folder": "mendota-ice-phenology",
+      "folder_digest": "4cbc2fee1983383051c4769b03d8d3282349d1f2f7861f275c9594dea9db0501",
+      "task_id": "terminal-bench-science/mendota-ice-phenology"
+    },
+    {
+      "digest": "6169ec4f3bdc8a01e875fe18512582012e542292a3474faf45b7da8ad5183251",
+      "executable_files": [],
+      "folder": "microarch-modeling",
+      "folder_digest": "356fc64e3430d6322cd1dcefa6c827b8db7719fe9a5a7ef0bd8c0028f6398983",
+      "task_id": "terminal-bench-science/microarch-modeling"
+    },
+    {
+      "digest": "a2c373e2e8aba677a3af0401fa8a9772f6f587fdea6e7251e9e757956741f303",
+      "executable_files": [],
+      "folder": "mri-harmonization",
+      "folder_digest": "8c5f397f05c402ad96621293313d645ace82bfb4a24865109337d39f04cb5dc4",
+      "task_id": "terminal-bench-science/mri-harmonization"
+    },
+    {
+      "digest": "6eab2f4110e917cbf97451219ac57bc75e79f6caf7b5c35eee3aa73113a6da5e",
+      "executable_files": [],
+      "folder": "nanoindentation-property-extraction",
+      "folder_digest": "43ece969b97a5c858183b722574150c411022927756f1b25e4bf72d8b8287989",
+      "task_id": "terminal-bench-science/nanoindentation-property-extraction"
+    },
+    {
+      "digest": "12f9afd2f46b930b47251c25dda30269ee86970ba78a95e74d7e226de2a5030b",
+      "executable_files": [],
+      "folder": "navigation-sensor-calibration",
+      "folder_digest": "0e559f50518c6bb5cf0a37e163dceecb61efc83fe151aada66b71554f5dfc8b0",
+      "task_id": "terminal-bench-science/navigation-sensor-calibration"
+    },
+    {
+      "digest": "f5ac1f0c5ff3304ee19079cd6cb9874f20995bea0581f0ff1772b75bed3d986e",
+      "executable_files": [],
+      "folder": "neo-orbit-determination",
+      "folder_digest": "b0038fd39395b57f2036b2c0271f37b508e1250fc97d12c899590b61e997cada",
+      "task_id": "terminal-bench-science/neo-orbit-determination"
+    },
+    {
+      "digest": "c320863307baad946f5aad5033dca435b5ffee9f1b7d5147cfee218770dcf2a3",
+      "executable_files": [],
+      "folder": "noisy-blackbox-optimization",
+      "folder_digest": "ac2182cfa5ce9b2fbe6bc6d1b1c0a25b77b0da2187e457fe104aa212c9d1e954",
+      "task_id": "terminal-bench-science/noisy-blackbox-optimization"
+    },
+    {
+      "digest": "1ce9a929f981dffef337c41243881187151d5c724d846e3a2aacafe4190f4e12",
+      "executable_files": [],
+      "folder": "ode-law-discovery",
+      "folder_digest": "767d16a0a6226f391208b1b4bb126a6f957e5d0c8156342b5c9410a755142d65",
+      "task_id": "terminal-bench-science/ode-law-discovery"
+    },
+    {
+      "digest": "a054a8ce6694644a2c504f7f8cbe4f8b7e0e8e42a7dc2a86986889bcdbabc52e",
+      "executable_files": [],
+      "folder": "onsager-ising-lean",
+      "folder_digest": "a72b7713688b757f6bea6e47448d894f6ddc1491aa5c8ed7a904fef9b6e46882",
+      "task_id": "terminal-bench-science/onsager-ising-lean"
+    },
+    {
+      "digest": "7d271b4355af3ecd970599b88c88daee49d15d81768c95b883eb090ebb95ef07",
+      "executable_files": [],
+      "folder": "ont-tn-qc",
+      "folder_digest": "dacfd350b20fd61f197a3acc4c4e1604b38cd60d298d5f81d7563420607e7da9",
+      "task_id": "terminal-bench-science/ont-tn-qc"
+    },
+    {
+      "digest": "ee4d98bcfb14d3f73952e897ffe95884cfbbe071dd9721fd0637961368cab2e4",
+      "executable_files": [],
+      "folder": "protein-active-learning",
+      "folder_digest": "d7e16b7c468551b468364cf2a86dba2383b007f3f2f01c6d2ce01d99ff30d48f",
+      "task_id": "terminal-bench-science/protein-active-learning"
+    },
+    {
+      "digest": "118f7059a4e266cb6beeb3a4007ec93537a6e7a2fdcac32aecf18fde2d5934c8",
+      "executable_files": [],
+      "folder": "qsm-reconstruction",
+      "folder_digest": "b5fc66e0544866280a287b75087777567cff2ca4f89c2fb5ff7970e02cf4e225",
+      "task_id": "terminal-bench-science/qsm-reconstruction"
+    },
+    {
+      "digest": "6d69922d793334ba1c5dd39fbab36a3f0ab0e1ea68384f23bbd68aaca7d08977",
+      "executable_files": [],
+      "folder": "rdkit-ic-constraints",
+      "folder_digest": "17e356ab255088712c7dfa9765bf077b33a3da221f4a03d4770576857f9c0b6f",
+      "task_id": "terminal-bench-science/rdkit-ic-constraints"
+    },
+    {
+      "digest": "ff35dcef49ac2ae1361860d317dc69e9abf1d8a3f499c6e47243c64e9770061f",
+      "executable_files": [],
+      "folder": "reactor-safety-control",
+      "folder_digest": "96c8c5764042dca01ba0b7bd127cf2587f8df538a335f36abf6b4c200f0bb669",
+      "task_id": "terminal-bench-science/reactor-safety-control"
+    },
+    {
+      "digest": "020bb98f66e35aa183a96279d15b5a82a5142d73fd277532304d006dc4f1721d",
+      "executable_files": [],
+      "folder": "regularized-game-proof",
+      "folder_digest": "34b246d10cf3ae74cca5a75e5930b1890625de0480236e49abef125068f1bd12",
+      "task_id": "terminal-bench-science/regularized-game-proof"
+    },
+    {
+      "digest": "65d14547088f0974766702ca8d2edfdf867e0d1fc57433cf1391f8e42a8af94f",
+      "executable_files": [],
+      "folder": "rolling-shutter-oma",
+      "folder_digest": "f98baab61e0c96ee4772af688f89c255e0e9b477021225b715b8a5a6c7d01fac",
+      "task_id": "terminal-bench-science/rolling-shutter-oma"
+    },
+    {
+      "digest": "80961b2af65fc8a4077c9b895d7f43a977b178711862b600a6d8838bbe5d08f8",
+      "executable_files": [],
+      "folder": "rv-astrometry-fitting",
+      "folder_digest": "8e086e1f7245067eaa9a67c259c1519204fa058d8664983066cd582ef258a1ea",
+      "task_id": "terminal-bench-science/rv-astrometry-fitting"
+    },
+    {
+      "digest": "93dad3669332c08204a5e76252bef91ceba8096b658c1086f3304f89de0aeb63",
+      "executable_files": [],
+      "folder": "si-fracture-fbc",
+      "folder_digest": "f6a0922de395d4495d566a45fbf7211d7378fcd1b9d011441d96e06917f70bcb",
+      "task_id": "terminal-bench-science/si-fracture-fbc"
+    },
+    {
+      "digest": "dbab15f3d282adcc1cbbb14f1e5a331498fa4af49bdef3a1aa60b4d57f5dcd77",
+      "executable_files": [],
+      "folder": "small-area-equivalence",
+      "folder_digest": "fdbf952fcc0b32a512a59f03c347b97ef6dea6694095dc7c191c37593f5a7d9e",
+      "task_id": "terminal-bench-science/small-area-equivalence"
+    },
+    {
+      "digest": "dbac3bb0cae10dc49b91eb4e2c4704643c679a1752e5410dc860a329f94f9088",
+      "executable_files": [],
+      "folder": "sparse-network-assimilation",
+      "folder_digest": "52ba7089dc32952df08c478af76b732fa82468c125431388adbf9798d869826f",
+      "task_id": "terminal-bench-science/sparse-network-assimilation"
+    },
+    {
+      "digest": "5dc91f89ed35799b8269ba496478e664cc3d17016e673e51904c3f4683b7755e",
+      "executable_files": [],
+      "folder": "spatial-cell-annotation",
+      "folder_digest": "f1e80120379ae53358526c61b798b09cc1601e996c70f35e8a230a28f57962b0",
+      "task_id": "terminal-bench-science/spatial-cell-annotation"
+    },
+    {
+      "digest": "3d0c1902e775567aff20cf8934d4b8f6e17d5d41d258e1ead7e3535fd1ca53de",
+      "executable_files": [],
+      "folder": "spin-glass-groundstate",
+      "folder_digest": "96373c8f043745cfe27f9eabdd17f28095a8b5297d48433d835650e868e78e72",
+      "task_id": "terminal-bench-science/spin-glass-groundstate"
+    },
+    {
+      "digest": "9930597123e88fe8bd08183c592b3642a2940f36fe806e13190b0151b237edca",
+      "executable_files": [],
+      "folder": "stacking-disorder-diffraction",
+      "folder_digest": "43e38f956a3b74f0e51885a5202bf7cb81c3409b5d84406b296884b9a0199265",
+      "task_id": "terminal-bench-science/stacking-disorder-diffraction"
+    },
+    {
+      "digest": "8773f2a51d7a0968ca12814df3663c843e5e0d1421179d7428d1722dbef6405c",
+      "executable_files": [],
+      "folder": "stereo-dem-icesat2",
+      "folder_digest": "323ef2f958383d240910eb08f02e7bc5720462d568d8d0a3a976afa6ad2e29b3",
+      "task_id": "terminal-bench-science/stereo-dem-icesat2"
+    },
+    {
+      "digest": "11020854115b4fdc422055d638376f5af75bb12202374b8f01be0cf042017c9a",
+      "executable_files": [],
+      "folder": "supraglacial-lake-classification",
+      "folder_digest": "4a57227f84340ff6e245c3f2efeb8dfb6fb44a89713223d8742433dd569f9e3a",
+      "task_id": "terminal-bench-science/supraglacial-lake-classification"
+    },
+    {
+      "digest": "14e09ee7c69c64e11ea15c902793e6e23055fdaeaa27c3612a2ee876af0b5bd5",
+      "executable_files": [],
+      "folder": "symbolic-regression",
+      "folder_digest": "eef0140e2832db2c03f9062913da924caa4edff519bd995571540c1eb38de235",
+      "task_id": "terminal-bench-science/symbolic-regression"
+    },
+    {
+      "digest": "ec666627327fccb1c94f1445c0ea2e91e68797c0fe378afc4a976fbd07cbcddb",
+      "executable_files": [],
+      "folder": "tamp-skill-planning",
+      "folder_digest": "012ff3c48d654d5b3414dcd2cfc1804303e10ff1e13793a2e0bdd38762e384a5",
+      "task_id": "terminal-bench-science/tamp-skill-planning"
+    },
+    {
+      "digest": "9c6edbdffa9652ba92cc20f6c2c3763981eb7628b4e03d416b9f9adde4aacc50",
+      "executable_files": [],
+      "folder": "tess-transit-vetting",
+      "folder_digest": "431eaa15ddb3c872e38db23b6d0605d6ab05cea04ab4a81f5d92db767da50f70",
+      "task_id": "terminal-bench-science/tess-transit-vetting"
+    },
+    {
+      "digest": "03a63c59428cb8467d137ffdd8435528d215d105c90ce807771e0e283e1a2288",
+      "executable_files": [],
+      "folder": "traffic-flux-inversion",
+      "folder_digest": "9003d54b9842f1b976b27dfe992a564252f6fe30f3aa44c5385db6cca1885ce0",
+      "task_id": "terminal-bench-science/traffic-flux-inversion"
+    },
+    {
+      "digest": "8ae1b14b29afc9eb9e852c6a6fc6f0c31d2e28cfa4ebb9c5dd0abaf38e8f67ca",
+      "executable_files": [],
+      "folder": "tumor-immune-interface",
+      "folder_digest": "0f8604b05bf7267dff257f68a4e9c9968fe6923ef965518df909dd6d2360f219",
+      "task_id": "terminal-bench-science/tumor-immune-interface"
+    },
+    {
+      "digest": "f8e5c559e98505db14182ad37728db888a29571ba29d8578981a0a65508181c5",
+      "executable_files": [],
+      "folder": "variable-star-vetting",
+      "folder_digest": "51bf2b9d8e87a428772d92c6765d83ad3edc7c24283d2ff75af5f050aaee0c67",
+      "task_id": "terminal-bench-science/variable-star-vetting"
+    },
+    {
+      "digest": "ed1f432c1ace1c7a02524ff40fe0e13c8b3172b6f2f9ab32330b402bed8f39ee",
+      "executable_files": [],
+      "folder": "virtual-baseline-localization",
+      "folder_digest": "18e64cb62b351e3861e1995bdc3ba08bba37f0ae3e645ee4b250714b6f0c00ee",
+      "task_id": "terminal-bench-science/virtual-baseline-localization"
+    },
+    {
+      "digest": "321679308534c565853382fbc63ffd22b47f2f8cd80b0cbfcbaa97309aef2fdb",
+      "executable_files": [],
+      "folder": "xrd-multiphase-qpa",
+      "folder_digest": "61e0ae760254b065856db374b6bbe071834801902043c7b984cf61298e0565dc",
+      "task_id": "terminal-bench-science/xrd-multiphase-qpa"
+    }
+  ],
+  "taskset_id": "terminal_bench_science",
+  "taskset_version": "0.1.0"
+}
