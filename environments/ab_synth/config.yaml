@@ -13,7 +13,7 @@ ab_synth:
       vf_env_args:
         # The Gym rows to run (verifiers builds its dataset from them). Required.
         tasks_path: ???
-        max_turns: 80
+        max_turns: 50
         # Multi-turn rows only: an OpenAI-compatible chat endpoint that plays the requester.
         requester_base_url: null
         requester_model: null
