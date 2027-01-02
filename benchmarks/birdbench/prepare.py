@@ -114,13 +114,36 @@ TRAIN_CORPUS_LIMIT_PER_COLUMN = 2000
 
 
 def output_fpath_for(
-    dialect: str, split: str = "dev", version: str = DEFAULT_VERSION, prompt_format: str = "default"
+    dialect: str,
+    split: str = "dev",
+    version: str = DEFAULT_VERSION,
+    prompt_format: str = "default",
+    *,
+    agent_context: bool = False,
 ) -> Path:
     """``data/birdbench_<dialect>_<split or version>[_schema_only].jsonl``: the split for the default version, else the
-    version, so a file prepared from one release is never read as another."""
+    version, so a file prepared from one release is never read as another. The rows with an agent context end in
+    ``_auto_ontology_agent``."""
     name = version if split == "dev" and version != DEFAULT_VERSION else split
     suffix = "" if prompt_format == "default" else f"_{prompt_format}"
+    if agent_context:
+        suffix += "_auto_ontology_agent"
     return DATA_DIR / f"birdbench_{dialect}_{name}{suffix}.jsonl"
+
+
+def agent_task(entry: dict, *, include_evidence: bool) -> dict:
+    """The task in an ``auto_ontology_agent`` row's agent context: the question, its evidence apart, and its database.
+
+    The agent writes its own prompts from it and reads it as its ``AutoOntologyTask``, which needs a question of its own:
+    evidence alone is no task.
+    """
+    if not (entry.get("question") or "").strip():
+        raise ValueError(f"BIRD question {entry.get('question_id')} has no question for the agent context")
+    return {
+        "question": entry["question"],
+        "evidence": (entry.get("evidence") or "") if include_evidence else "",
+        "database": entry["db_id"],
+    }
 
 
 # A table heading of a spark/postgres ``sql_context``: ``- `db_id`.`table`:`` (see build_db_values.render_sql_context).
@@ -310,6 +333,7 @@ def prepare(
     train_dir: Optional[str] = None,
     version: str = DEFAULT_VERSION,
     prompt_format: str = "default",
+    agent_context: bool = False,
 ) -> Path:
     """Download BIRD dev (or read local train), produce the prepared jsonl for ``split``/``dialect``. Returns its path.
 
@@ -334,6 +358,11 @@ def prepare(
         prompt_format: ``default``, or ``schema_only`` (SQLite only) for ``prompts/schema_only_sqlite.yaml``: the schema
             dump and column descriptions as ``sql_context``, and the question and its evidence (``evidence_section``)
             apart. See the module docstring.
+        agent_context: Write rows for ``auto_ontology_agent`` (``auto_ontology_agent.yaml``), which searches its own
+            catalog and writes its own prompts: each row gives the task in its agent context (the question, its
+            evidence and its database), with no ``sql_context``. These rows go to their own file, see
+            ``output_fpath_for``: an agent that takes no agent context, such as ``simple_agent``, refuses a seed that
+            carries one. SQLite only.
     """
     if dialect not in DIALECTS:
         raise ValueError(f"Unsupported dialect {dialect!r}; expected one of {DIALECTS}")
@@ -347,7 +376,11 @@ def prepare(
         raise ValueError(f"Unsupported prompt_format {prompt_format!r}; expected one of {PROMPT_FORMATS}")
     if prompt_format == "schema_only" and (dialect != "sqlite" or split != "dev"):
         raise ValueError("prompt_format='schema_only' is for BIRD dev on SQLite only")
-    output_fpath = output_fpath_for(dialect, split, version, prompt_format)
+    if agent_context and dialect != "sqlite":
+        raise ValueError("The Auto Ontology agent's catalog holds the SQLite databases; use dialect='sqlite'")
+    if agent_context and prompt_format != "default":
+        raise ValueError("The Auto Ontology agent writes its own prompts; use prompt_format='default'")
+    output_fpath = output_fpath_for(dialect, split, version, prompt_format, agent_context=agent_context)
     output_fpath.parent.mkdir(parents=True, exist_ok=True)
 
     databases_dir = databases_dir_for(split, train_dir)
@@ -358,9 +391,11 @@ def prepare(
     if prompt_format == "schema_only":
         return _write_schema_only(entries, databases_dir, db_ids, include_evidence, version, output_fpath)
 
-    print("Building per-db schemas (types, PK/FK, descriptions, BM25 indexes)...")
     db_handles: Dict[str, DbHandle] = {}
-    for db_id in db_ids:
+    if not agent_context:
+        print("Building per-db schemas (types, PK/FK, descriptions, BM25 indexes)...")
+    # The agent's rows show no schema, so they need no index.
+    for db_id in [] if agent_context else db_ids:
         print(f"Indexing {db_id} ...")
         db_path = databases_dir / db_id / f"{db_id}.sqlite"
         conn = sqlite3.connect(str(db_path))
@@ -390,7 +425,6 @@ def prepare(
                 "task_id": str(entry["question_id"]),
                 "question": question,
                 "gt_sql": entry["SQL"],
-                "sql_context": db_handles[db_id].sql_context_for_question(question),
                 # Train labels (ReViSQL's verified rows) carry no BIRD difficulty tag.
                 "difficulty": entry.get("difficulty"),
                 "db_id": db_id,
@@ -398,6 +432,11 @@ def prepare(
             }
             if version != DEFAULT_VERSION:
                 row.update(question_id=entry["question_id"], bird_version=version)
+            if agent_context:
+                row["responses_create_params"] = {"input": [{"role": "user", "content": question}]}
+                row["agent_context"] = {"agent": {"values": agent_task(entry, include_evidence=include_evidence)}}
+            else:
+                row["sql_context"] = db_handles[db_id].sql_context_for_question(question)
             f_out.write(json.dumps(row) + "\n")
             count += 1
 
@@ -446,6 +485,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--no-evidence", action="store_true", help="Do not prepend BIRD's `evidence` to the question")
     parser.add_argument("--version", choices=tuple(VERSIONS), default=DEFAULT_VERSION, help="Release of BIRD dev")
     parser.add_argument("--prompt-format", choices=PROMPT_FORMATS, default="default")
+    parser.add_argument("--agent-context", action="store_true", help="See prepare()'s `agent_context` argument")
     args = parser.parse_args(argv)
     prepare(
         include_evidence=not args.no_evidence,
@@ -455,6 +495,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         train_dir=args.train_dir,
         version=args.version,
         prompt_format=args.prompt_format,
+        agent_context=args.agent_context,
     )
 
 
